@@ -551,9 +551,11 @@ test("a patch's chip follows the Notion page set on the thread's project, with n
       await tick(6);
       await h.runner.patchesIdle();
     }
-    const sent = h.notes.filter((n) => n.method === 'thread.updated' && (n as any).params.thread.id === thread.id).at(-1) as any;
-    assert.deepEqual(checkSummary(sent.params.thread), []);
-    return ((sent.params.thread.actions ?? []) as Action[]).map((a) => [a.title, a.kind, a.url]);
+    type Sent = { thread: { id: string; actions?: Action[] } };
+    const sent = h.notes.map((n) => (n.method === 'thread.updated' ? (n.params as Sent) : undefined)).filter((p) => p?.thread.id === thread.id).at(-1);
+    assert.ok(sent);
+    assert.deepEqual(checkSummary(sent.thread), []);
+    return (sent.thread.actions ?? []).map((a) => [a.title, a.kind, a.url]);
   };
   // No page set: no chip.
   assert.deepEqual(await chips(), []);
