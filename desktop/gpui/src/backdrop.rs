@@ -72,7 +72,7 @@ pub(crate) fn load(cx: &mut App) {
             .background_executor()
             .spawn(async move { load_from(&home) })
             .await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             cx.global_mut::<Backdrop>().shown = made;
             cx.refresh_windows();
         });
@@ -200,13 +200,14 @@ pub(crate) fn choose(window: &mut Window, cx: &mut App) {
             let _ = cx.update(|window, cx| match used {
                 Ok(()) => load(cx),
                 Err(why) => {
-                    let _ = window.prompt(
+                    // Nothing to do with the answer: OK only closes it.
+                    drop(window.prompt(
                         PromptLevel::Warning,
                         "Couldn't use that picture",
                         Some(&why),
                         &["OK"],
                         cx,
-                    );
+                    ));
                 }
             });
         })
