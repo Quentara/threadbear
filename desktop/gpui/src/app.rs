@@ -2,9 +2,9 @@
 // window's shell around it (shell.rs, rails.rs, header.rs). The sidebar
 // (sidebar.rs) and the thread pane (thread.rs) draw from it.
 use crate::composer::Composer;
+use crate::highlights::SidePane;
 use crate::settings::Settings;
 use crate::shell::{self, ArchivedNote, InboxEndNote, NavPlace, SidebarMode};
-use crate::highlights::SidePane;
 use crate::thread::ThreadPane;
 use crate::{call, now_ms, ChannelSink, Seen, RT};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -28,7 +28,12 @@ use tokio::sync::mpsc;
 pub struct Threadbear {
     pub(crate) milestone: crate::milestones::Milestones,
     pub(crate) client: Arc<Client>,
-    pub(crate) status: Status,
+    /// The connection to the runner, one phase with its moves in
+    /// threadbear_core::connection, advanced only by `advance_connection`.
+    pub(crate) connection: threadbear_core::connection::ConnectionPhase,
+    /// Delivers the phase's next deadline (the drop's grace, a restart
+    /// run too long) as `Event::Clock`.
+    pub(crate) connection_clock: Option<Task<()>>,
     pub(crate) threads: crate::thread_map::ThreadMap,
     /// Why the thread list couldn't load, under the search box until a
     /// load works. Only that: it has no Dismiss, so a failed action (a
@@ -79,9 +84,6 @@ pub struct Threadbear {
     /// shortcuts.json's keys, and the chords bound to them so far.
     pub(crate) shortcuts: ShortcutBindings,
     pub(crate) bound_keys: HashMap<String, shell::Command>,
-    /// Whether Open Anything's keys were bound last time (`apply_shortcuts`):
-    /// its experiment turned on or off binds them again (render).
-    pub(crate) bound_open_anything: bool,
     pub(crate) shortcuts_watch: Option<Task<()>>,
     pub(crate) shortcuts_path: Option<PathBuf>,
     /// What the menu bar says, so it's rebuilt only when that changes.
@@ -98,6 +100,10 @@ pub struct Threadbear {
     /// The login each thread's limit box has picked in its Continue now on
     /// menu, when it isn't the first.
     pub(crate) limit_pick: HashMap<String, String>,
+    /// Each Claude login's cloud token card (token_card.rs).
+    pub(crate) token_cards: crate::token_card::TokenCards,
+    /// Logins a Use a reset is on its way for (`use_reset`).
+    pub(crate) resetting: std::collections::HashSet<String>,
     /// The Threads button's badge, kept until the app next changes (the same
     /// observer clears it), as working it out sorts every thread.
     pub(crate) inbox_count_cache: std::cell::Cell<Option<usize>>,
@@ -106,6 +112,12 @@ pub struct Threadbear {
     sections_cache: std::cell::RefCell<Option<SectionsCache>>,
     pub(crate) last_window_title: String,
     pub(crate) archived_note: Option<ArchivedNote>,
+    /// The last few threads archived here, newest last, for ⌘Z
+    /// (`shell::ARCHIVE_UNDO_DEPTH`). Kept after the note goes.
+    pub(crate) archive_history: Vec<ArchivedNote>,
+    /// How far a swipe has carried the archived note so far, while a
+    /// trackpad gesture is on it.
+    pub(crate) toast_swipe: gpui_kit::Point<gpui_kit::Pixels>,
     pub(crate) inbox_end_note: Option<InboxEndNote>,
     /// What came across from the Swift app, while its note's up (swift_import.rs).
     pub(crate) import_note: Option<String>,
@@ -132,14 +144,14 @@ pub struct Threadbear {
     /// Asks `runner.status` which threads a pending restart waits for, as
     /// they finish, once for a burst of updates (`refreshRunnerStatus`).
     pub(crate) restart_status_task: Option<Task<()>>,
-    /// Redraws the banner when a restart has gone on so long that the runner
-    /// looks down (`restartExpiry`).
-    pub(crate) restart_expiry: Option<Task<()>>,
     pub(crate) creating_investigation: bool,
     /// The title being renamed in the header, and its field.
     pub(crate) renaming: Option<String>,
     pub(crate) rename_field: Option<(Entity<InputState>, Subscription)>,
     pub(crate) share_popover: Option<String>,
+    /// The share popover's keyboard focus, and what had it before it opened.
+    pub(crate) share_focus: FocusHandle,
+    pub(crate) share_before: Option<FocusHandle>,
     /// ⌘K's box while it's up (open_anything.rs), what it calls Recent,
     /// and the patch panels showing last time the layout changed.
     pub(crate) anything: Option<crate::open_anything::OpenAnything>,
@@ -151,6 +163,10 @@ pub struct Threadbear {
     /// so the composer's chips that show them spin until the runner answers
     /// (`BusyKey.moving`, `BusyKey.movingFolder`).
     pub(crate) chip_busy: std::collections::HashSet<String>,
+    /// Moves picked from the menu that the runner hasn't shown yet: their
+    /// "Moving to …" is put back on every summary that comes in meanwhile
+    /// (threadbear_core::starting_moves).
+    pub(crate) starting_moves: threadbear_core::starting_moves::StartingMoves,
     pub(crate) continuing_refusal: Option<String>,
     /// The runner's website, from `runner.status` (`websiteURL`).
     pub(crate) website_url: Option<String>,
@@ -169,6 +185,8 @@ pub struct Threadbear {
     pub(crate) restoring_place: bool,
     /// The Librarian view (librarian.rs).
     pub(crate) librarian: crate::librarian::LibrarianState,
+    /// The Recipes view (recipes.rs), with the `recipes` experiment on.
+    pub(crate) recipes: crate::recipes::RecipesState,
     /// What the Librarian page's picture says when it's poked.
     pub(crate) librarian_pokes: crate::home_page::Pokes,
     /// The Usage panel's numbers and the honey pot (usage.rs).
@@ -180,7 +198,10 @@ pub struct Threadbear {
     /// librarian), from hello's `providers` (`ProviderInfo.smallJobs`).
     pub(crate) small_jobs: Vec<String>,
     /// The Settings window while it's open (settings_window.rs).
-    pub(crate) settings_window: Option<(AnyWindowHandle, Entity<crate::settings_window::SettingsWindow>)>,
+    pub(crate) settings_window: Option<(
+        AnyWindowHandle,
+        Entity<crate::settings_window::SettingsWindow>,
+    )>,
     /// The main window, for opening a thread from outside it (a
     /// notification's click).
     pub(crate) main_window: AnyWindowHandle,
@@ -210,25 +231,6 @@ pub struct Threadbear {
     /// The highlights fetch each pin request needs an answer from, so an
     /// older answer or a failed fetch cannot consume the request.
     pub(crate) pins_fetched: HashMap<String, u64>,
-    /// Why the connection last went, kept while it tries again, so the banner
-    /// says what's wrong rather than flicking to "Connecting" on each try
-    /// (`connection()`). Cleared when it's back, and by Try again.
-    pub(crate) last_drop: Option<(threadbear_client::runner::Disconnect, String)>,
-    /// When it stopped being connected (or the app started), for the grace
-    /// before the banner says anything about an unexpected drop
-    /// (`DROP_GRACE`), and the redraw at its end.
-    pub(crate) dropped_at: Option<std::time::Instant>,
-    pub(crate) drop_grace_task: Option<Task<()>>,
-    /// When the restart this outage belongs to began, kept from the drop
-    /// until this app sees itself connected again. The client clears its
-    /// own restart as soon as the new runner says hello, a moment before
-    /// that Connected reaches the app; read live in between, the banner saw
-    /// no restart, a runner down past the grace, and said "Can't reach the
-    /// runner." mid-restart (the connection spec, red on all three CI
-    /// systems, 13 Nov).
-    pub(crate) restart_outage: Option<std::time::Instant>,
-    /// Start runner is under way (runner_launcher.rs): its button spins.
-    pub(crate) starting_runner: bool,
     /// The checkout the runner follows main in (`runner.status`'s
     /// `update.checkout`), where Investigate starts its thread.
     pub(crate) runner_checkout: Option<String>,
@@ -239,7 +241,8 @@ pub struct Threadbear {
     /// A runner from before `settings.get`.
     pub(crate) settings_unsupported: bool,
     /// Standing instructions (`instructions.get`), None from a runner without them.
-    pub(crate) standing_instructions: Option<threadbear_core::runner_settings::StandingInstructions>,
+    pub(crate) standing_instructions:
+        Option<threadbear_core::runner_settings::StandingInstructions>,
     /// The runner's version, from hello (`runnerVersion`).
     pub(crate) runner_version: String,
     /// This copy checks for Mike's releases (hello's `updates.upstream`, on
@@ -252,6 +255,8 @@ pub struct Threadbear {
     /// The projects themselves, the page that's open and the views' own
     /// state (projects.rs).
     pub(crate) projects: crate::projects::ProjectsState,
+    /// The Feed's cards, folds and replies (inbox_feed.rs).
+    pub(crate) inbox_feed: crate::inbox_feed::FeedState,
 
     /// The new-thread page's box and what it's set to (new_thread.rs).
     pub(crate) new_thread: crate::new_thread::NewThreadState,
@@ -283,6 +288,8 @@ pub struct Threadbear {
     pub(crate) swipe_nav: crate::swipe_nav::SwipeNav,
     /// Pages on their way to the Archived and Hibernating headings (archive_flight.rs).
     pub(crate) flight: crate::archive_flight::Flights,
+    /// Confetti for the rare wins (confetti.rs).
+    pub(crate) confetti: crate::confetti::Confetti,
     /// How the next thread opens, and the new-thread page coming up (open_motion.rs).
     pub(crate) opening: crate::open_motion::Openings,
     /// The layer the sidebar's turning arcs are drawn in (spinner.rs).
@@ -291,17 +298,30 @@ pub struct Threadbear {
     pub(crate) tour: crate::tour::TourState,
     /// Finish setting up's devices (setup_panel.rs).
     pub(crate) setup: crate::setup_panel::SetupState,
+    /// The first launch's setup cards (hello.rs).
+    pub(crate) hello: crate::hello::HelloState,
     _events: Task<()>,
     _subs: Vec<Subscription>,
 }
 
 impl Threadbear {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "baselined at 342 lines when the lint was turned on (20 Nov 2026); split it when it's next worked on"
+    )]
     pub(crate) fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut settings = settings;
-        if settings.saved.thread_milestone_shown.is_none() && crate::installed::launch().installed && crate::installed::on_real_data() {
+        if settings.saved.thread_milestone_shown.is_none()
+            && crate::installed::launch().installed
+            && crate::installed::on_real_data()
+        {
             settings.saved.thread_milestone_shown = crate::swift_import::milestone_shown();
         }
-        let anything_recent = settings.saved.open_anything_recent.clone().unwrap_or_default();
+        let anything_recent = settings
+            .saved
+            .open_anything_recent
+            .clone()
+            .unwrap_or_default();
         // gpui-kit starts in its light theme whatever the system says; follow
         // the system's light or dark, and keep following it when it changes,
         // in the system's own window colours (style.rs). Scroll bars show only
@@ -313,7 +333,27 @@ impl Threadbear {
         Theme::set_scrollbar_mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling, cx);
         // Light or dark as Settings › General says, else the Mac's, followed
         // as it changes.
-        crate::style::set_appearance(crate::style::Appearance::from_name(settings.saved.appearance.as_deref().unwrap_or("system")), window, cx);
+        crate::style::set_appearance(
+            crate::style::Appearance::from_name(
+                settings.saved.appearance.as_deref().unwrap_or("system"),
+            ),
+            window,
+            cx,
+        );
+        // The rest of Appearance: accent, spacing and font.
+        crate::style::set_accent_choice(
+            crate::style::Accent::from_name(settings.saved.accent.as_deref().unwrap_or("system")),
+            cx,
+        );
+        crate::style::set_compact(settings.saved.compact.unwrap_or(false));
+        crate::style::set_font_choice(
+            settings
+                .saved
+                .font
+                .as_deref()
+                .map_or(crate::style::Font::DEFAULT, crate::style::Font::from_name),
+            cx,
+        );
         let appearance = window.observe_window_appearance(|window, cx| {
             crate::style::refresh_system_accent(cx);
             crate::style::refresh_system_contrast(cx);
@@ -333,7 +373,6 @@ impl Threadbear {
                 }
             }
         });
-        let status = client.status();
         let weak_app = cx.entity().downgrade();
         let side_client = client.clone();
         // BrowserBear's pages, before the pane that lists them.
@@ -343,7 +382,13 @@ impl Threadbear {
             b.watch_pane(move |cx| {
                 let app = watched.upgrade()?;
                 let app = app.read(cx);
-                (app.projects.open.is_none() && app.dock.read(cx).controller.is_showing(crate::agent_browser::BROWSER)).then(|| app.pane_thread().map(|t| t.id))?
+                (app.projects.open.is_none()
+                    && app
+                        .dock
+                        .read(cx)
+                        .controller
+                        .is_showing(crate::agent_browser::BROWSER))
+                .then(|| app.pane_thread().map(|t| t.id))?
             })
         });
         let browser_watch = cx.observe(&browser, |this, browser, cx| {
@@ -380,9 +425,15 @@ impl Threadbear {
         // A reply button's pill presses through here (reply_buttons.rs): the
         // kit draws it inside the reply's text, where there's no app to hand.
         let press_app = app.clone();
-        cx.set_global(crate::reply_buttons::PressHook(Rc::new(move |thread: String, id: String, window: &mut Window, cx: &mut App| {
-            press_app.update(cx, |this, cx| this.press_reply_button(thread, id, window, cx)).ok();
-        })));
+        cx.set_global(crate::reply_buttons::PressHook(Rc::new(
+            move |thread: String, id: String, window: &mut Window, cx: &mut App| {
+                press_app
+                    .update(cx, |this, cx| {
+                        this.press_reply_button(thread, id, window, cx)
+                    })
+                    .ok();
+            },
+        )));
         let dock = cx.new(|_| {
             let mut model = DockModel::new(layout);
             let app = app.clone();
@@ -403,7 +454,9 @@ impl Threadbear {
             let model = dock.clone();
             cx.new(|cx| DockView::new(model, content, options, cx))
         };
-        let frame = cx.observe_window_bounds(window, |this, window, cx| this.window_frame_changed(window, cx));
+        let frame = cx.observe_window_bounds(window, |this, window, cx| {
+            this.window_frame_changed(window, cx)
+        });
         // What's typed and not sent is written as the app quits (drafts.rs).
         let quitting = cx.on_app_quit(|this, cx| {
             // Handed over to the new build (handover.rs): the drafts and the
@@ -434,7 +487,11 @@ impl Threadbear {
         let looking = cx.observe_window_activation(window, |this, window, cx| {
             this.milestone.active = window.is_window_active();
             cx.notify();
-            this.looking_changed(crate::thread::window_key(window), window.is_window_active(), cx);
+            this.looking_changed(
+                crate::thread::window_key(window),
+                window.is_window_active(),
+                cx,
+            );
         });
         // A pin an agent asked to show may only be in Highlights once they've
         // been fetched: their coming is a moment to try it again.
@@ -456,22 +513,35 @@ impl Threadbear {
         });
         // Tabs opened beside the main panel for what it showed go when it
         // moves on (thread_panels.rs, `mainContextChanged`).
-        let main_context = cx.observe(&cx.entity(), |this: &mut Threadbear, _, cx| this.main_context_maybe_changed(cx));
+        let main_context = cx.observe(&cx.entity(), |this: &mut Threadbear, _, cx| {
+            this.main_context_maybe_changed(cx)
+        });
 
         let mut sidebar = crate::sidebar::SidebarState::new(cx);
         sidebar.order = settings.inbox_order();
-        let scheduled = crate::scheduled::ScheduledState::new(settings.saved.collapsed_schedule_sections.as_deref());
-        let usage = crate::usage::UsageState::new(settings.saved.usage_chart_range.as_deref(), settings.saved.usage_show_model_weeks);
+        let scheduled = crate::scheduled::ScheduledState::new(
+            settings.saved.collapsed_schedule_sections.as_deref(),
+        );
+        let usage = crate::usage::UsageState::new(
+            settings.saved.usage_chart_range.as_deref(),
+            settings.saved.usage_show_model_weeks,
+        );
         let settings_open_rows = settings.saved.projects_open_rows.clone();
         let folded: HashSet<&'static str> = match &settings.saved.collapsed_sections {
             // The section keys are the Swift enum's raw values.
-            Some(saved) => ["starred", "inbox", "running", "hibernating", "archived"].into_iter().filter(|k| saved.iter().any(|s| s == k)).collect(),
+            Some(saved) => ["starred", "inbox", "running", "hibernating", "archived"]
+                .into_iter()
+                .filter(|k| saved.iter().any(|s| s == k))
+                .collect(),
             None => HashSet::from(["hibernating", "archived"]),
         };
         let mut this = Threadbear {
             milestone: crate::milestones::Milestones::new(window.is_window_active()),
             client,
-            status,
+            connection: threadbear_core::connection::ConnectionPhase::opening(
+                std::time::Instant::now(),
+            ),
+            connection_clock: None,
             threads: Default::default(),
             list_error: None,
             selected: None,
@@ -481,7 +551,9 @@ impl Threadbear {
             search,
             folded,
             composers: HashMap::new(),
-            drafts: crate::drafts::Drafts::load(&threadbear_client::config::RunnerConfig::from_env().home),
+            drafts: crate::drafts::Drafts::load(
+                &threadbear_client::config::RunnerConfig::from_env().home,
+            ),
             logins: RunnerLogins::default(),
             sidebar,
             root_focus: cx.focus_handle(),
@@ -499,17 +571,20 @@ impl Threadbear {
             history: NavigationHistory::default(),
             shortcuts: ShortcutBindings::default(),
             bound_keys: HashMap::new(),
-            bound_open_anything: false,
             shortcuts_watch: None,
             shortcuts_path: None,
             menu_signature: String::new(),
             menus_stale: true,
             failed_on_account: HashMap::new(),
             limit_pick: HashMap::new(),
+            token_cards: Default::default(),
+            resetting: Default::default(),
             inbox_count_cache: Default::default(),
             sections_cache: Default::default(),
             last_window_title: String::new(),
             archived_note: None,
+            archive_history: Vec::new(),
+            toast_swipe: gpui_kit::Point::default(),
             inbox_end_note: None,
             import_note: None,
             updater: Default::default(),
@@ -524,27 +599,28 @@ impl Threadbear {
             done_task: None,
             dismissed_cli_failures: HashSet::new(),
             restart_status_task: None,
-            restart_expiry: None,
-            dropped_at: Some(std::time::Instant::now()),
-            drop_grace_task: None,
-            restart_outage: None,
             creating_investigation: false,
             renaming: None,
             rename_field: None,
             share_popover: None,
+            share_focus: cx.focus_handle(),
+            share_before: None,
             anything: None,
             anything_recent,
             anything_panels_shown: Default::default(),
             share_busy: false,
             chip_busy: Default::default(),
+            starting_moves: Default::default(),
             continuing_refusal: None,
             website_url: None,
             schedules_supported: false,
             scheduled,
             schedule_editor: None,
             shows_home: false,
+            inbox_feed: Default::default(),
             restoring_place: false,
             librarian: crate::librarian::LibrarianState::new(),
+            recipes: crate::recipes::RecipesState::new(),
             librarian_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Librarian),
             usage,
             runner_settings: None,
@@ -562,8 +638,6 @@ impl Threadbear {
             subagent_pane: None,
             subagent_events: None,
             pins_fetched: HashMap::new(),
-            last_drop: None,
-            starting_runner: false,
             runner_checkout: None,
             upstream_checkout: None,
             settings_error: None,
@@ -588,16 +662,35 @@ impl Threadbear {
             thread_panels: Default::default(),
             swipe_nav: Default::default(),
             flight: Default::default(),
+            confetti: Default::default(),
             opening: Default::default(),
             arc_layer: None,
             tour: crate::tour::TourState::new(),
             setup: Default::default(),
+            hello: Default::default(),
             _events: events,
-            _subs: vec![appearance, searching, frame, menus, looking, quitting, side_changed, main_context, browser_watch],
+            _subs: vec![
+                appearance,
+                searching,
+                frame,
+                menus,
+                looking,
+                quitting,
+                side_changed,
+                main_context,
+                browser_watch,
+            ],
         };
         // Records nothing unless it's switched on in Settings (activity.rs).
         let showing = crate::activity::showing(this.dock.read(cx).layout());
-        crate::activity::install(cx.entity().downgrade(), window.window_handle(), &RunnerConfig::from_env().home, this.settings.saved.activity_log == Some(true), showing, cx);
+        crate::activity::install(
+            cx.entity().downgrade(),
+            window.window_handle(),
+            &RunnerConfig::from_env().home,
+            this.settings.saved.activity_log == Some(true),
+            showing,
+            cx,
+        );
         // Following main, and back to where it was after a restart the app
         // made itself for an update (app_update.rs).
         this.start_updater(cx);
@@ -616,7 +709,13 @@ impl Threadbear {
     /// pressed yet: presses it, "…" until the runner answers, and a second
     /// click meanwhile does nothing. Pressed: opens the thread it started or
     /// messaged rather than pressing again.
-    pub(crate) fn press_reply_button(&mut self, from: String, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn press_reply_button(
+        &mut self,
+        from: String,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // `from` is the thread whose transcript the pill was drawn in, not a
         // guess from the id: a button presses only from its own thread's
         // transcript, so `[Go](button:<id>)` copied into another thread's
@@ -624,21 +723,35 @@ impl Threadbear {
         // beside it in a panel (Daybreak 107, 12 Nov 2026). `known` looks the
         // id up among `from`'s own buttons only.
         let Some(button) = crate::reply_buttons::known(&from, &id) else {
-            self.show_error("That button belongs to another thread, so it can't be pressed from here.".into(), cx);
+            self.show_error(
+                "That button belongs to another thread, so it can't be pressed from here.".into(),
+                cx,
+            );
             return;
         };
         // And that transcript is one on show: the main panel's thread, or one
         // in a panel of its own (thread_panels.rs).
-        if self.selected.as_deref() != Some(from.as_str()) && self.thread_panel_pane(&from).is_none() {
-            self.show_error("That button's thread isn't open, so it can't be pressed from here.".into(), cx);
+        if self.selected.as_deref() != Some(from.as_str())
+            && self.thread_panel_pane(&from).is_none()
+        {
+            self.show_error(
+                "That button's thread isn't open, so it can't be pressed from here.".into(),
+                cx,
+            );
             return;
         }
         let thread_id = from;
-        if let Some(pressed) = &button.pressed {
+        // A panel button opens its panel on every press (the runner puts it
+        // beside the thread and asks for it to be shown), so it's never spent.
+        if let Some(pressed) = button.pressed.as_ref().filter(|_| button.panel.is_none()) {
             if self.threads.contains_key(&pressed.thread_id) {
                 self.open(pressed.thread_id.clone(), window, cx);
             } else {
-                let what = if button.send.is_some() { "messaged" } else { "started" };
+                let what = if button.send.is_some() {
+                    "messaged"
+                } else {
+                    "started"
+                };
                 self.show_error(format!("The thread that button {what} isn't in your sidebar, so it can't open here. It was deleted, or it's archived on another machine."), cx);
             }
             return;
@@ -649,11 +762,18 @@ impl Threadbear {
         self.redraw_pane(cx);
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let res = call(client, "buttons.press", json!({ "threadId": thread_id, "buttonId": id })).await;
+            let res = call(
+                client,
+                "buttons.press",
+                json!({ "threadId": thread_id, "buttonId": id }),
+            )
+            .await;
             this.update(cx, |this, cx| {
                 match res {
                     Ok(v) => {
-                        if let Some(button) = threadbear_core::reply_buttons::ReplyButton::decode(&v["button"]) {
+                        if let Some(button) =
+                            threadbear_core::reply_buttons::ReplyButton::decode(&v["button"])
+                        {
                             crate::reply_buttons::receive([button], &thread_id);
                         }
                     }
@@ -686,7 +806,12 @@ impl Threadbear {
             crate::style::refresh_system_clock();
             // A script's explicit motion choice is independent of the test
             // host's setting, including when both happened to start equal.
-            if !cfg!(feature = "automation") || !matches!(std::env::var("THREADBEAR_REDUCE_MOTION").as_deref(), Ok("on" | "off")) {
+            if !cfg!(feature = "automation")
+                || !matches!(
+                    std::env::var("THREADBEAR_REDUCE_MOTION").as_deref(),
+                    Ok("on" | "off")
+                )
+            {
                 gpui_kit::base::apply_system_reduce_motion(cx);
             }
         }
@@ -714,10 +839,22 @@ impl Threadbear {
         if self.shows_home {
             return;
         }
-        let Some(thread) = self.open_thread().cloned() else { return };
-        let Some(request) = self.panel_gate.take(Some(&thread), crate::thread::is_looking()) else { return };
+        let Some(thread) = self.open_thread().cloned() else {
+            return;
+        };
+        let Some(request) = self
+            .panel_gate
+            .take(Some(&thread), crate::thread::is_looking())
+        else {
+            return;
+        };
         if let Some(pin) = request.highlight.clone() {
-            let item = self.side.read(cx).highlights.get(&thread.id).and_then(|h| h.highlights.iter().find(|x| x.id == pin).cloned());
+            let item = self
+                .side
+                .read(cx)
+                .highlights
+                .get(&thread.id)
+                .and_then(|h| h.highlights.iter().find(|x| x.id == pin).cloned());
             if item.is_none() {
                 let target = match self.pins_fetched.get(&request.id).copied() {
                     Some(target) => target,
@@ -739,35 +876,54 @@ impl Threadbear {
                     // needs a new fetch even when the thread stayed quiet.
                     if !self.side.read(cx).highlights_fetching(&thread.id) {
                         let id = thread.id.clone();
-                        self.side.update(cx, |side, cx| side.refresh_highlights(id, std::time::Duration::ZERO, cx));
+                        self.side.update(cx, |side, cx| {
+                            side.refresh_highlights(id, std::time::Duration::ZERO, cx)
+                        });
                     }
                     return;
                 }
             }
-            self.show_requested(&RequestedPanel::Section(requests::HIGHLIGHTS.to_owned()), &RequestedPlace::Usual, &thread, cx);
+            self.show_requested(
+                &RequestedPanel::Section(requests::HIGHLIGHTS.to_owned()),
+                &RequestedPlace::Usual,
+                &thread,
+                cx,
+            );
             // Only the pane: an agent showing a file never starts its app.
             // One unpinned since still opens Highlights.
-            if let Some((path, title)) = item.and_then(|i| i.path.clone().map(|p| (p, i.title.clone()))) {
+            if let Some((path, title)) =
+                item.and_then(|i| i.path.clone().map(|p| (p, i.title.clone())))
+            {
                 let (shown, side) = (thread.clone(), self.side.clone());
                 // Once this update is over: the pane reads the app to know its
                 // thread, which GPUI refuses while the app is the one being
                 // updated. Opening a thread whose agent had shown a pin
                 // crashed the app (Mike, 12 Nov).
-                cx.defer(move |cx| side.update(cx, |side, cx| side.preview_path(&path, Some(title), &shown, cx)));
+                cx.defer(move |cx| {
+                    side.update(cx, |side, cx| {
+                        side.preview_path(&path, Some(title), &shown, cx)
+                    })
+                });
             }
             self.tell_panel_shown(&request, &thread);
             return;
         }
         // One the thread hasn't got is left for the runner to clear with
         // Mike's next message.
-        let Some(panel) = requests::panel(&request, &thread) else { return };
+        let Some(panel) = requests::panel(&request, &thread) else {
+            return;
+        };
         if request.reload == Some(true) {
             crate::web_panels::reload_requested(&thread, &request.panel, cx);
             // A file opened over the panel from its page would still cover
             // what the agent changed.
             let (thread_id, from) = (thread.id.clone(), request.panel.clone());
             self.side.update(cx, |side, cx| {
-                if side.previews.get(&thread_id).is_some_and(|pv| pv.from == from) {
+                if side
+                    .previews
+                    .get(&thread_id)
+                    .is_some_and(|pv| pv.from == from)
+                {
                     side.close_preview(&thread_id, cx);
                 }
             });
@@ -779,13 +935,20 @@ impl Threadbear {
     /// Opens the panel at `place`, or brings it to the front where it is. A
     /// pane section becomes the thread's chosen one, as a click on its rail
     /// button makes it (`showRequested`).
-    fn show_requested(&mut self, panel: &threadbear_core::panel_requests::RequestedPanel, place: &threadbear_core::panel_requests::RequestedPlace, thread: &ThreadSummary, cx: &mut Context<Self>) {
+    fn show_requested(
+        &mut self,
+        panel: &threadbear_core::panel_requests::RequestedPanel,
+        place: &threadbear_core::panel_requests::RequestedPlace,
+        thread: &ThreadSummary,
+        cx: &mut Context<Self>,
+    ) {
         use threadbear_core::panel_requests::{RequestedPanel, RequestedPlace};
         use threadbear_dock::{DockDrop, DockEdge};
         let id = match panel {
             RequestedPanel::Section(section) => {
                 let (thread_id, section) = (thread.id.clone(), section.clone());
-                self.side.update(cx, |side, cx| side.choose_section(&thread_id, &section, cx));
+                self.side
+                    .update(cx, |side, cx| side.choose_section(&thread_id, &section, cx));
                 section
             }
             RequestedPanel::Usage => shell::USAGE.to_owned(),
@@ -793,7 +956,9 @@ impl Threadbear {
             RequestedPanel::Connectors => shell::CONNECTORS.to_owned(),
         };
         if self.dock.read(cx).layout().contains(&id) {
-            self.dock.update(cx, |m, cx| m.show(&id, &[], DockDrop::window(DockEdge::Right), cx));
+            self.dock.update(cx, |m, cx| {
+                m.show(&id, &[], DockDrop::window(DockEdge::Right), cx)
+            });
             return;
         }
         match place {
@@ -811,56 +976,74 @@ impl Threadbear {
                     "bottom" => DockEdge::Bottom,
                     _ => DockEdge::Right,
                 };
-                self.dock.update(cx, |m, cx| m.open(&id, DockDrop::window(edge), cx));
+                self.dock
+                    .update(cx, |m, cx| m.open(&id, DockDrop::window(edge), cx));
             }
-            RequestedPlace::Window => self.dock.update(cx, |m, cx| m.open_in_new_window(&id, threadbear_dock::Size::new(520.0, 640.0), cx)),
+            RequestedPlace::Window => self.dock.update(cx, |m, cx| {
+                m.open_in_new_window(&id, threadbear_dock::Size::new(520.0, 640.0), cx)
+            }),
         }
     }
 
     /// `threads.panelShown`, which clears the request on the runner.
-    fn tell_panel_shown(&self, request: &threadbear_core::panel_requests::PanelRequest, thread: &ThreadSummary) {
+    fn tell_panel_shown(
+        &self,
+        request: &threadbear_core::panel_requests::PanelRequest,
+        thread: &ThreadSummary,
+    ) {
         let client = self.client.clone();
         let params = json!({ "threadId": thread.id, "requestId": request.id });
         RT.spawn(async move { client.call("threads.panelShown", params).await });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "baselined at 241 lines when the lint was turned on (20 Nov 2026); split it when it's next worked on"
+    )]
     fn on_seen(&mut self, seen: Seen, cx: &mut Context<Self>) {
         match seen {
             Seen::Status(status) => {
                 let connected = matches!(status, Status::Connected { .. });
                 if let Status::Connected { hello, .. } = &status {
                     self.logins = RunnerLogins::from_hello(hello);
-                    self.remote.experiments = hello["experiments"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(str::to_owned)).collect();
+                    self.remote.experiments = hello["experiments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.as_str().map(str::to_owned))
+                        .collect();
+                    crate::live_pages::set_on(
+                        self.remote
+                            .experiments
+                            .iter()
+                            .any(|e| e == crate::live_pages::EXPERIMENT),
+                        self.main_window,
+                        cx,
+                    );
                     self.runner_version = hello["runnerVersion"].as_str().unwrap_or("").to_owned();
-                    self.upstream_on = hello["updates"]["upstream"]["state"].as_str().is_some_and(|s| s != "off");
-                    self.upstream_checkout = hello["updates"]["upstream"]["checkout"].as_str().filter(|c| !c.is_empty()).map(str::to_owned);
+                    self.upstream_on = hello["updates"]["upstream"]["state"]
+                        .as_str()
+                        .is_some_and(|s| s != "off");
+                    self.upstream_checkout = hello["updates"]["upstream"]["checkout"]
+                        .as_str()
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned);
                     // A runner from before `providers` has Claude's built in.
                     if let Some(providers) = hello["providers"].as_array() {
-                        self.small_jobs = providers.iter().filter(|p| p["smallJobs"].as_bool() == Some(true)).filter_map(|p| p["id"].as_str().map(str::to_owned)).collect();
+                        self.small_jobs = providers
+                            .iter()
+                            .filter(|p| p["smallJobs"].as_bool() == Some(true))
+                            .filter_map(|p| p["id"].as_str().map(str::to_owned))
+                            .collect();
                     }
                     // The runner's own update and the CLIs, for the Updates panel.
                     self.updates_from_hello(hello);
                 }
-                match &status {
-                    Status::Connected { .. } => {
-                        self.last_drop = None;
-                        self.dropped_at = None;
-                        self.drop_grace_task = None;
-                        self.restart_outage = None;
-                        self.clear_connection_error();
-                    }
-                    Status::Disconnected { kind, reason, .. } => {
-                        self.last_drop = Some((*kind, reason.clone()));
-                        self.note_restart_outage();
-                        self.watch_restart_expiry(cx);
-                        self.start_drop_grace(cx);
-                    }
-                    Status::Connecting { .. } => {
-                        self.note_restart_outage();
-                        self.start_drop_grace(cx);
-                    }
+                if connected {
+                    self.clear_connection_error();
                 }
-                self.status = status;
+                let event = self.connection_event(&status);
+                self.advance_connection(event, cx);
                 // Each time it's connected, the whole list again, and the
                 // open thread read again: thread.updated only says what changed.
                 if connected {
@@ -872,6 +1055,7 @@ impl Threadbear {
                     self.load_remote(cx);
                     self.load_clis(cx);
                     self.load_connectors(cx);
+                    self.load_recipes(cx);
                     self.load_setup_devices(cx);
                     self.side.update(cx, |side, cx| side.connected(cx));
                     for pane in self.pane.iter().chain(self.thread_panels.panes()) {
@@ -879,26 +1063,49 @@ impl Threadbear {
                     }
                     // Kept ones catch up from their last seq when next shown.
                     for pane in self.kept.panes() {
-                        pane.update(cx, |p, _| p.connection_back());
+                        pane.update(cx, |p, cx| p.connection_back(cx));
                     }
                 }
             }
             Seen::Note(method, params) => match method.as_str() {
                 "thread.updated" => {
-                    if let Some(mut t) = threadbear_core::wire::read::<ThreadSummary>(params["thread"].clone()) {
+                    if let Some(mut t) =
+                        threadbear_core::wire::read::<ThreadSummary>(params["thread"].clone())
+                    {
                         // Another runner's thread from this Mac's runner (the
                         // relay) stays marked as that runner's.
                         // Relay summaries carry runnerId. A local update for
                         // a row still labelled remote may be a move arriving;
                         // its moving flag can already have been cleared at
                         // claimed, so verify the local list regardless of it.
-                        let arriving = t.runner_id.is_none() && self.threads.get(&t.id).is_some_and(|old| old.is_remote() || self.remote.made.contains(&t.id));
-                        if let Some(old) = self.threads.get(&t.id) { t.runner_id = old.runner_id.clone(); }
+                        let arriving = t.runner_id.is_none()
+                            && self.threads.get(&t.id).is_some_and(|old| {
+                                old.is_remote() || self.remote.made.contains(&t.id)
+                            });
+                        if let Some(old) = self.threads.get(&t.id) {
+                            t.runner_id = old.runner_id.clone();
+                        }
+                        // An older runner's relay leaves another runner's
+                        // mode out, which the composer would read as Full
+                        // access (Codex's review, 18 Nov 2026).
+                        if t.is_remote() && t.permission_mode.is_empty() {
+                            t.permission_mode = "unknown".to_owned();
+                        }
                         if arriving {
                             // Relay and local updates share a notification. Verify
                             // ownership with the local list before replacing it.
-                            if t.moving.is_none() { t.moving = self.threads.get(&t.id).and_then(|old| old.moving.clone()); }
+                            if t.moving.is_none() {
+                                t.moving =
+                                    self.threads.get(&t.id).and_then(|old| old.moving.clone());
+                            }
                             self.load_list(cx);
+                        }
+                        // The other runners' list keeps the runner's own
+                        // word; everything shown gets a move just picked.
+                        let from_runner = t.clone();
+                        self.starting_moves.dress(&mut t, crate::now_ms());
+                        if let Some(b) = self.remote.box_of(t.runner_id.as_deref()) {
+                            threadbear_core::sidebar::dress_box(&mut t, b);
                         }
                         if let Some(pane) = &self.pane {
                             pane.update(cx, |p, cx| p.summary_changed(&t, cx));
@@ -916,13 +1123,19 @@ impl Threadbear {
                         // put back over these whenever this Mac's own list
                         // comes in (RemoteThreads::take_update).
                         if t.is_remote() {
-                            self.remote.index.take_update(&t);
-                            self.remote.recent.note(&t);
+                            self.remote.index.take_update(&from_runner);
+                            self.remote.recent.note(&from_runner);
                         }
+                        // The runner's word on it: a message it just took no
+                        // longer holds it under Running (`Outbox::sending`).
+                        crate::thread::summary_arrived(&t.id, cx);
                         let before = self.threads.insert(t.id.clone(), Arc::new(t.clone()));
                         self.note_failed_account(before.as_deref(), &t);
+                        self.note_failed_move(before.as_deref(), &t, cx);
                         self.thread_changed_outside(before.as_deref(), &t, cx);
-                        if t.panel_request.is_some() && self.selected.as_deref() == Some(t.id.as_str()) {
+                        if t.panel_request.is_some()
+                            && self.selected.as_deref() == Some(t.id.as_str())
+                        {
                             self.serve_panel_request(cx);
                         }
                         crate::terminal::thread_updated(&t, cx);
@@ -956,37 +1169,78 @@ impl Threadbear {
                     // go in the error bar (`notice`).
                     let message = params["message"].as_str().unwrap_or("");
                     if threadbear_client::restart::RunnerRestart::parse(message).is_some() {
-                        // Heard while it's still reconnecting: this outage is
-                        // the restart's now (`restart_outage`).
-                        if !matches!(self.status, Status::Connected { .. }) {
-                            self.note_restart_outage();
-                        }
+                        self.restart_news(cx);
                         self.refresh_restart(cx);
-                        self.watch_restart_expiry(cx);
-                    } else if params["level"].as_str().is_some_and(|l| l != "info") && !message.is_empty() {
+                    } else if params["level"].as_str().is_some_and(|l| l != "info")
+                        && !message.is_empty()
+                    {
                         self.show_error(message.to_owned(), cx);
                     }
                 }
-                "librarian.updated" => self.librarian.status = Some(threadbear_core::librarian::Status::decode(&params["librarian"])),
+                "librarian.updated" => {
+                    self.librarian.status = Some(threadbear_core::librarian::Status::decode(
+                        &params["librarian"],
+                    ))
+                }
+                "recipes.updated" => self.load_recipes(cx),
                 "settings.updated" => self.runner_settings = Some(params["settings"].clone()),
                 // A login appearing or going, its models once asked, its
                 // usage; and the pools after a save: both replace `hello`'s.
-                "accounts.updated" => self.logins.set_accounts(&params["accounts"]),
+                "accounts.updated" => {
+                    let before = std::mem::take(&mut self.logins.accounts);
+                    self.logins.set_accounts(&params["accounts"]);
+                    // Year-long token… done: confetti from the login's Usage
+                    // row, if it's in sight (confetti.rs).
+                    let tokens = self.logins.new_year_tokens(&before);
+                    for id in &tokens {
+                        self.throw_confetti(
+                            format!("token:{id}"),
+                            threadbear_core::confetti::TOKEN_BURST,
+                            cx,
+                        );
+                    }
+                    // Signed back in: from its Usage row, or the open
+                    // thread's sign-in line, whichever is in sight. A token
+                    // that signed it in has had its burst.
+                    for id in self
+                        .logins
+                        .signed_back_in(&before)
+                        .into_iter()
+                        .filter(|id| !tokens.contains(id))
+                    {
+                        self.throw_confetti_from(
+                            vec![format!("signed-in:{id}"), format!("sign-in-line:{id}")],
+                            threadbear_core::confetti::SIGNED_IN_BURST,
+                            cx,
+                        );
+                    }
+                }
                 "pools.updated" => self.logins.set_pools(&params["pools"]),
-                "instructions.updated" => self.standing_instructions = Some(threadbear_core::runner_settings::StandingInstructions::decode(&params["instructions"])),
+                "instructions.updated" => {
+                    self.standing_instructions = Some(
+                        threadbear_core::runner_settings::StandingInstructions::decode(
+                            &params["instructions"],
+                        ),
+                    )
+                }
                 "projects.updated" => {
-                    self.librarian.projects_made = crate::librarian::projects_made(&params["projects"]);
+                    self.librarian.projects_made =
+                        crate::librarian::projects_made(&params["projects"]);
                     self.sidebar.project_icons = crate::sidebar::project_icons(&params["projects"]);
                     self.sidebar.projects = crate::sidebar::project_briefs(&params["projects"]);
                     self.all_projects = project_list(&params["projects"]);
                     self.receive_projects(&params["projects"]);
-                    self.side.update(cx, |side, cx| side.projects_updated(&params["projects"], cx));
+                    self.side.update(cx, |side, cx| {
+                        side.projects_updated(&params["projects"], cx)
+                    });
                 }
                 "schedules.updated" => {
                     // The whole list, in order.
                     self.schedules_supported = true;
                     self.set_schedules(&params["schedules"]);
-                    self.side.update(cx, |side, cx| side.schedules_updated(&params["schedules"], cx));
+                    self.side.update(cx, |side, cx| {
+                        side.schedules_updated(&params["schedules"], cx)
+                    });
                 }
                 "remoteThreads.updated" => self.receive_remote(&params, cx),
                 "clis.updated" => self.clis_updated(&params),
@@ -1024,20 +1278,33 @@ impl Threadbear {
     /// notification if it's just come to need Mike and he isn't looking at
     /// it, the ding if it's just finished, and the Dock badge's count. Not
     /// another runner's thread, nor a scripted app's (notify.rs).
-    fn thread_changed_outside(&mut self, before: Option<&ThreadSummary>, t: &ThreadSummary, cx: &mut Context<Self>) {
-        let looking = crate::thread::is_looking() && self.selected.as_deref() == Some(t.id.as_str());
+    fn thread_changed_outside(
+        &mut self,
+        before: Option<&ThreadSummary>,
+        t: &ThreadSummary,
+        cx: &mut Context<Self>,
+    ) {
+        let looking =
+            crate::thread::is_looking() && self.selected.as_deref() == Some(t.id.as_str());
         if threadbear_core::inbox::should_notify(before, t, looking) {
             crate::notify::post(t, cx);
         }
         if t.runner_id.is_none() && crate::notify::enabled() {
-            crate::ding::thread_changed(before.map(|b| b.status.as_str()), &t.status, &self.settings);
+            crate::ding::thread_changed(
+                before.map(|b| b.status.as_str()),
+                &t.status,
+                &self.settings,
+            );
         }
         self.refresh_dock_badge();
     }
 
     /// The Dock badge: the threads waiting on Mike (`refreshDockBadge`).
     pub(crate) fn refresh_dock_badge(&mut self) {
-        let label = threadbear_core::inbox::dock_badge(threadbear_core::inbox::needs_you_count(self.threads.values().map(|t| &**t), now_ms()));
+        let label = threadbear_core::inbox::dock_badge(threadbear_core::inbox::needs_you_count(
+            self.threads.values().map(|t| &**t),
+            now_ms(),
+        ));
         if label != self.dock_badge {
             crate::notify::set_badge(label.as_deref());
             self.dock_badge = label;
@@ -1046,7 +1313,12 @@ impl Threadbear {
 
     /// A thread asked for from outside the window (a notification's click):
     /// the Inbox, with it open, or once the list has loaded.
-    pub(crate) fn open_from_outside(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_from_outside(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.activate_window();
         if !self.sidebar.loaded {
             self.pending_open = Some(id);
@@ -1071,14 +1343,17 @@ impl Threadbear {
                     .ok();
             });
         }
-        let Some(id) = self.pending_open.take() else { return };
+        let Some(id) = self.pending_open.take() else {
+            return;
+        };
         let (me, window) = (cx.entity().downgrade(), self.main_window);
         // Not from inside this update: opening needs the window, and the
         // window's update would come back to this entity.
         cx.defer(move |cx| {
             window
                 .update(cx, |_, window, cx| {
-                    me.update(cx, |this, cx| this.open_from_outside(id, window, cx)).ok();
+                    me.update(cx, |this, cx| this.open_from_outside(id, window, cx))
+                        .ok();
                 })
                 .ok();
         });
@@ -1087,29 +1362,67 @@ impl Threadbear {
     pub(crate) fn load_list(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let res = call(client, "threads.list", json!({ "include": ["inbox", "snoozed", "archived"] })).await;
+            let res = call(
+                client,
+                "threads.list",
+                json!({ "include": ["inbox", "snoozed", "archived"] }),
+            )
+            .await;
             this.update(cx, |this, cx| {
                 match res {
                     Ok(v) => {
                         let list = match threadbear_core::inbox::ThreadList::decode(&v) {
                             Ok(list) => list,
-                            Err(message) => { this.list_error = Some(message.into()); cx.notify(); return; }
+                            Err(message) => {
+                                this.list_error = Some(message.into());
+                                cx.notify();
+                                return;
+                            }
                         };
-                        let confirmed: std::collections::HashSet<_> = list.rows.iter().map(|t| t.id.clone()).collect();
+                        let confirmed: std::collections::HashSet<_> =
+                            list.rows.iter().map(|t| t.id.clone()).collect();
                         // An explicit, readable archive is still authoritative
                         // even when another row could not be read.
-                        for thread in &list.rows { crate::terminal::thread_updated(thread, cx); }
+                        for thread in &list.rows {
+                            crate::terminal::thread_updated(thread, cx);
+                            // Only a row that changed is news: a list asked
+                            // for before a send may answer after it lands.
+                            if this
+                                .threads
+                                .get(&thread.id)
+                                .is_none_or(|old| **old != *thread)
+                            {
+                                crate::thread::summary_arrived(&thread.id, cx);
+                            }
+                        }
                         let before = (*this.threads).clone();
                         let cleanup = list.apply(&mut *this.threads);
-                        let reload: std::collections::HashSet<_> = confirmed.iter().filter(|id| {
-                            this.remote.made.contains(*id) || before.get(*id).is_some_and(|t| t.is_remote())
-                        }).cloned().collect();
+                        // A move just picked stays shown over the new list.
+                        let now = crate::now_ms();
+                        for id in this.starting_moves.threads() {
+                            if let Some(t) = this.threads.get_mut(&id).map(Arc::make_mut) {
+                                this.starting_moves.dress(t, now);
+                            }
+                        }
+                        let reload: std::collections::HashSet<_> = confirmed
+                            .iter()
+                            .filter(|id| {
+                                this.remote.made.contains(*id)
+                                    || before.get(*id).is_some_and(|t| t.is_remote())
+                            })
+                            .cloned()
+                            .collect();
                         this.remote.made.retain(|id| !confirmed.contains(id));
                         // A destination's first index row can lag behind a
                         // reconnect. Keep known remote rows until the remote
                         // index reconciles them, including moves in flight.
-                        for old in before.values().filter(|t| t.is_remote() || this.remote.made.contains(&t.id)) {
-                            this.threads.entry(old.id.clone()).or_insert_with(|| old.clone());
+                        for old in before
+                            .values()
+                            .filter(|t| t.is_remote() || this.remote.made.contains(&t.id))
+                        {
+                            this.threads
+                                .entry(old.id.clone())
+                                .or_insert_with(|| old.clone());
                         }
                         // Open panes take the summaries as they are now: on
                         // a reconnect this list is the only word of what
@@ -1117,8 +1430,20 @@ impl Threadbear {
                         // finished then isn't sent again), and each pane's
                         // reload reads its own summary (Codex's review, 12 Nov).
                         this.sync_thread_panes(&reload, cx);
-                        if cleanup { crate::terminal::list_loaded(&this.threads, cx); }
+                        if cleanup {
+                            crate::terminal::list_loaded(&this.threads, cx);
+                        }
                         this.note_failed_accounts(&before);
+                        // A move that failed while the app only heard of it
+                        // through a new list (another runner's thread, or
+                        // while it was reconnecting) says why as well.
+                        let failed_move = this
+                            .threads
+                            .values()
+                            .find_map(|t| before.get(&t.id).and_then(|b| t.move_failure(b)));
+                        if let Some(message) = failed_move {
+                            this.show_error(message, cx);
+                        }
                         // Other runners' rows stay listed beside these (and
                         // kept threads no longer listed go, remote.rs).
                         this.apply_remote_index(cx);
@@ -1136,7 +1461,12 @@ impl Threadbear {
                     // closed" under the search box (Codex's review, 13 Nov).
                     // Not a timeout: the socket's still up then, and nothing
                     // would load the list again (Codex's second look).
-                    Err(e) if matches!(e.code, threadbear_client::runner::NOT_CONNECTED | threadbear_client::runner::CLOSED) => {}
+                    Err(e)
+                        if matches!(
+                            e.code,
+                            threadbear_client::runner::NOT_CONNECTED
+                                | threadbear_client::runner::CLOSED
+                        ) => {}
                     Err(e) => this.list_error = Some(e.message),
                 }
                 cx.notify();
@@ -1230,10 +1560,93 @@ impl Threadbear {
 
     /// Settings › General › Appearance: this app's own, kept in its settings
     /// file (`AppAppearance`).
-    pub(crate) fn set_appearance(&mut self, appearance: crate::style::Appearance, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_appearance(
+        &mut self,
+        appearance: crate::style::Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         crate::style::set_appearance(appearance, window, cx);
-        self.settings.saved.appearance = (appearance != crate::style::Appearance::System).then(|| appearance.name().to_owned());
+        self.settings.saved.appearance =
+            (appearance != crate::style::Appearance::System).then(|| appearance.name().to_owned());
         self.save_settings_soon(cx);
+        cx.notify();
+    }
+
+    /// A Settings section's bear button: a new thread in the main window,
+    /// in front, its box started with what it's about for the person to
+    /// finish and send. Words already in the new-thread box stay, with
+    /// these after them.
+    pub(crate) fn start_thread_about(
+        &mut self,
+        words: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+        self.set_mode(crate::shell::SidebarMode::Inbox, cx);
+        self.new_thread(cx);
+        let composer = self.ensure_new_composer(window, cx);
+        let input = composer.read(cx).input.clone();
+        input.update(cx, |state, cx| {
+            let had = state.value().to_string();
+            let text = if had.trim().is_empty() {
+                words
+            } else {
+                format!("{}\n\n{words}", had.trim_end())
+            };
+            state.set_value(text, window, cx);
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        crate::web_panels::keyboard_to_app(window);
+        cx.notify();
+    }
+
+    /// Appearance's accent (`style::Accent`), kept in this app's settings file.
+    pub(crate) fn set_accent(
+        &mut self,
+        accent: crate::style::Accent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::style::set_accent_choice(accent, cx);
+        self.settings.saved.accent =
+            (accent != crate::style::Accent::System).then(|| accent.name().to_owned());
+        self.look_changed(window, cx);
+    }
+
+    /// Appearance's Spacing: Compact or Roomy.
+    pub(crate) fn set_compact(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        crate::style::set_compact(on);
+        self.settings.saved.compact = on.then_some(true);
+        self.look_changed(window, cx);
+    }
+
+    /// Appearance's Font (`style::Font`).
+    pub(crate) fn set_font(
+        &mut self,
+        font: crate::style::Font,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::style::set_font_choice(font, cx);
+        // Only a choice other than the default is saved, so a change of default
+        // reaches everyone who never picked one.
+        self.settings.saved.font =
+            (font != crate::style::Font::DEFAULT).then(|| font.name().to_owned());
+        self.look_changed(window, cx);
+    }
+
+    /// After an accent, spacing or font change: saved, and the open thread's
+    /// rows measured again, as a zoom does (`set_zoom`).
+    fn look_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = &self.pane {
+            pane.update(cx, |p, cx| p.remeasure_rows(cx));
+        }
+        self.save_settings_soon(cx);
+        window.refresh();
+        cx.refresh_windows();
         cx.notify();
     }
 
@@ -1248,11 +1661,21 @@ impl Threadbear {
 
     /// `open`, with the pane of a thread brought back from a panel of its own
     /// (thread_panels.rs), which goes on reading it rather than reading it again.
-    pub(crate) fn open_with(&mut self, id: String, moved: Option<Entity<ThreadPane>>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_with(
+        &mut self,
+        id: String,
+        moved: Option<Entity<ThreadPane>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // How it comes in (open_motion.rs): taken now, so an open that goes
         // nowhere doesn't leave it for the next one. One brought back from a
         // panel of its own was on screen a moment ago.
-        let opening = if moved.is_some() { crate::open_motion::Opening::Still } else { self.opening.take() };
+        let opening = if moved.is_some() {
+            crate::open_motion::Opening::Still
+        } else {
+            self.opening.take()
+        };
         // A thread (its own row, say) in place of one of its sub-agents.
         self.close_subagent(cx);
         // A thread open in a panel of its own is shown there.
@@ -1263,6 +1686,7 @@ impl Threadbear {
             // Open already, behind a page (a schedule's target was clicked,
             // or a project's page): the page goes.
             if self.shows_home || self.projects.open.is_some() {
+                self.leave_feed_for_thread();
                 self.shows_home = false;
                 self.projects.open = None;
                 self.note_navigation();
@@ -1270,7 +1694,9 @@ impl Threadbear {
             }
             return;
         }
-        let Some(summary) = self.threads.get(&id).cloned() else { return };
+        let Some(summary) = self.threads.get(&id).cloned() else {
+            return;
+        };
         // Another runner's thread: its logins fill the pickers once they've
         // come (`openClient`'s `loadRelayLogins`).
         if let Some(runner) = summary.runner_id.clone() {
@@ -1280,27 +1706,53 @@ impl Threadbear {
         // caught up if it needs to be (pane_cache.rs). Taken out before the
         // open one goes in, which could otherwise push it out. A pane brought
         // from a panel is the thread's one, and a kept one can't be too.
+        // For the switch's line in the log (ThreadPane::log_read), before
+        // taking from and adding to the kept ones changes them.
+        let why = (
+            if self.kept.was_evicted(&id) {
+                "evicted"
+            } else {
+                "new"
+            },
+            self.kept.len(),
+        );
         let kept = self.kept.take(&id, cx).filter(|_| moved.is_none());
         // The thread that was open stays loaded, for switching back.
         self.leave_pane(cx);
         let client = self.client.clone();
         let composer = self.composer_for(&id, window, cx);
         self.selected = Some(id);
+        self.leave_feed_for_thread();
         self.shows_home = false;
         self.projects.open = None;
         let pane = match (moved, kept) {
             (Some(pane), _) => pane,
             (None, Some(pane)) => {
+                threadbear_client::log::write(
+                    "switch",
+                    &format!(
+                        "id={} from=kept up_s={}",
+                        crate::thread::short_id(&summary.id),
+                        crate::app_log::uptime_s()
+                    ),
+                );
                 pane.update(cx, |p, cx| {
                     p.summary_changed(&summary, cx);
                     p.shown_again(cx);
                 });
                 pane
             }
-            (None, None) => cx.new(|cx| ThreadPane::new(client, ThreadSummary::clone(&summary), composer.clone(), cx)),
+            (None, None) => cx.new(|cx| {
+                let mut pane =
+                    ThreadPane::new(client, ThreadSummary::clone(&summary), composer.clone(), cx);
+                pane.timing.why = Some(why);
+                pane
+            }),
         };
         let reduce = cx.reduce_motion();
-        pane.update(cx, |p, _| p.entering = crate::open_motion::Entering::new(opening, reduce));
+        pane.update(cx, |p, _| {
+            p.entering = crate::open_motion::Entering::new(opening, reduce)
+        });
         self.opening.last = self.selected.clone().map(|id| (id, opening));
         composer.update(cx, |c, cx| {
             c.attach(pane.downgrade());
@@ -1309,7 +1761,13 @@ impl Threadbear {
             cx.notify();
         });
         // A thread: link in the transcript opens that thread.
-        self.pane_events = Some(cx.subscribe_in(&pane, window, |this, _, event: &crate::rows::OpenThreadRequest, window, cx| this.open_thread_link(&event.0, window, cx)));
+        self.pane_events = Some(cx.subscribe_in(
+            &pane,
+            window,
+            |this, _, event: &crate::rows::OpenThreadRequest, window, cx| {
+                this.open_thread_link(&event.0, window, cx)
+            },
+        ));
         self.pane = Some(pane);
         self.note_navigation();
         cx.notify();
@@ -1320,8 +1778,18 @@ impl Threadbear {
     /// left Mike clicking a link to a thread archived on bruce (another
     /// machine's archived threads aren't listed here) and wondering why
     /// nothing opened (6 Nov; `openThreadLink`).
-    pub(crate) fn open_thread_link(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let matches: Vec<String> = self.threads.keys().filter(|k| *k == id || k.starts_with(id)).cloned().collect();
+    pub(crate) fn open_thread_link(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches: Vec<String> = self
+            .threads
+            .keys()
+            .filter(|k| *k == id || k.starts_with(id))
+            .cloned()
+            .collect();
         if let [only] = matches.as_slice() {
             // In the Inbox view, its section unfolded and its row in view,
             // as Swift's `openThread` has it.
@@ -1329,7 +1797,10 @@ impl Threadbear {
             return self.open(only.clone(), window, cx);
         }
         crate::composer_answers::beep();
-        self.show_error(threadbear_core::thread_link::unopened_link_message(matches.len()), cx);
+        self.show_error(
+            threadbear_core::thread_link::unopened_link_message(matches.len()),
+            cx,
+        );
     }
 
     /// The pane holding a thread now, if one does: the main panel's, the
@@ -1342,13 +1813,19 @@ impl Threadbear {
         });
         // A thread kept loaded (pane_cache.rs) hears too, so it's right
         // when it's shown again.
-        main.or_else(|| self.thread_panel_pane(id)).or_else(|| self.kept.get(id, cx))
+        main.or_else(|| self.thread_panel_pane(id))
+            .or_else(|| self.kept.get(id, cx))
     }
 
     /// A thread's message box, kept while others are open so what's typed
     /// stays with it, and made (with its words from before a quit) the first
     /// time it's wanted.
-    pub(crate) fn composer_for(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<Composer> {
+    pub(crate) fn composer_for(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Composer> {
         if let Some(composer) = self.composers.get(id) {
             return composer.clone();
         }
@@ -1364,16 +1841,41 @@ impl Threadbear {
     /// A sub-agent's transcript in the main panel, with its thread selected
     /// under it (`selectSubagent`): Back, or opening a thread, puts the
     /// thread back.
-    pub(crate) fn open_subagent(&mut self, thread_id: String, subagent_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_subagent(
+        &mut self,
+        thread_id: String,
+        subagent_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.selected.as_deref() != Some(thread_id.as_str()) || self.shows_home {
             self.open(thread_id.clone(), window, cx);
         }
         self.close_subagent(cx);
-        let (Some(summary), Some(composer)) = (self.threads.get(&thread_id).cloned(), self.composers.get(&thread_id).cloned()) else { return };
+        let (Some(summary), Some(composer)) = (
+            self.threads.get(&thread_id).cloned(),
+            self.composers.get(&thread_id).cloned(),
+        ) else {
+            return;
+        };
         let client = self.client.clone();
-        let pane = cx.new(|cx| ThreadPane::new_subagent(client, ThreadSummary::clone(&summary), subagent_id.clone(), composer, cx));
+        let pane = cx.new(|cx| {
+            ThreadPane::new_subagent(
+                client,
+                ThreadSummary::clone(&summary),
+                subagent_id.clone(),
+                composer,
+                cx,
+            )
+        });
         // A thread: link in its transcript opens that thread, as in a thread's.
-        self.subagent_events = Some(cx.subscribe_in(&pane, window, |this, _, event: &crate::rows::OpenThreadRequest, window, cx| this.open_thread_link(&event.0, window, cx)));
+        self.subagent_events = Some(cx.subscribe_in(
+            &pane,
+            window,
+            |this, _, event: &crate::rows::OpenThreadRequest, window, cx| {
+                this.open_thread_link(&event.0, window, cx)
+            },
+        ));
         self.subagent = Some((thread_id, subagent_id));
         self.subagent_pane = Some(pane);
         cx.notify();
@@ -1392,6 +1894,7 @@ impl Threadbear {
         self.close_subagent(cx);
         self.leave_pane(cx);
         self.selected = None;
+        self.leave_feed_for_thread();
         self.shows_home = false;
         self.projects.open = None;
         self.note_navigation();
@@ -1410,8 +1913,15 @@ impl Threadbear {
     /// `threads.update` for the open thread, with the summary changed here
     /// first: anything clicked shows at once, and the runner's answer (or its
     /// thread.updated) puts it right.
-    pub(crate) fn update_open(&mut self, change: impl FnOnce(&mut ThreadSummary), params: Value, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(id) = self.selected.clone() else { return Err("no thread open".into()) };
+    pub(crate) fn update_open(
+        &mut self,
+        change: impl FnOnce(&mut ThreadSummary),
+        params: Value,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(id) = self.selected.clone() else {
+            return Err("no thread open".into());
+        };
         let before = self.threads.get(&id).cloned();
         if let Some(t) = self.threads.get_mut(&id).map(std::sync::Arc::make_mut) {
             change(t);
@@ -1453,10 +1963,18 @@ impl Threadbear {
     }
 
     #[cfg(feature = "automation")]
-    pub(crate) fn snooze_open(&mut self, seconds: i64, cx: &mut Context<Self>) -> Result<(), String> {
+    pub(crate) fn snooze_open(
+        &mut self,
+        seconds: i64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let until = iso_time(now_ms() + seconds * 1000);
         let local = until.clone();
-        self.update_open(move |t| t.snoozed_until = Some(local), json!({ "snoozedUntil": until }), cx)
+        self.update_open(
+            move |t| t.snoozed_until = Some(local),
+            json!({ "snoozedUntil": until }),
+            cx,
+        )
     }
 
     pub(crate) fn stop_open(&mut self, cx: &mut Context<Self>) {
@@ -1468,12 +1986,22 @@ impl Threadbear {
     #[cfg(feature = "automation")]
     pub(crate) fn composer(&self, cx: &App) -> Option<Entity<Composer>> {
         // The open thread's box, or the new-thread page's.
-        self.pane.as_ref().map(|p| p.read(cx).composer.clone()).or_else(|| self.new_thread.composer.clone())
+        self.pane
+            .as_ref()
+            .map(|p| p.read(cx).composer.clone())
+            .or_else(|| self.new_thread.composer.clone())
     }
 
     #[cfg(feature = "automation")]
-    pub(crate) fn set_row_open(&mut self, row: &str, open: bool, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(pane) = &self.pane else { return Err("no thread open".into()) };
+    pub(crate) fn set_row_open(
+        &mut self,
+        row: &str,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(pane) = &self.pane else {
+            return Err("no thread open".into());
+        };
         pane.update(cx, |p, cx| p.set_row_open(row, open, cx))
     }
 
@@ -1486,8 +2014,14 @@ impl Threadbear {
 
     /// Runs `f` on the open pane, for the automation commands.
     #[cfg(feature = "automation")]
-    pub(crate) fn update_pane<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ThreadPane, &mut Context<ThreadPane>) -> R) -> Result<R, String> {
-        let Some(pane) = &self.pane else { return Err("no thread open".into()) };
+    pub(crate) fn update_pane<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut ThreadPane, &mut Context<ThreadPane>) -> R,
+    ) -> Result<R, String> {
+        let Some(pane) = &self.pane else {
+            return Err("no thread open".into());
+        };
         Ok(pane.update(cx, f))
     }
 
@@ -1510,15 +2044,14 @@ impl Threadbear {
     #[cfg(feature = "automation")]
     pub(crate) fn dump(&self, cx: &App) -> Value {
         // The Swift dump's names (`connectionName`).
-        let connection = match self.connection() {
-            Connection::Connected => "connected",
-            Connection::Connecting => "connecting",
-            Connection::Down(_) => "down",
-            Connection::Lost(_) => "lost",
-            Connection::Unauthorized(_) => "unauthorized",
-        };
+        let connection = self.connection.name();
         let pane = self.pane.as_ref().map(|p| p.read(cx));
-        let dock = self.dock.read(cx).layout().summary().replace("threadbear.", "");
+        let dock = self
+            .dock
+            .read(cx)
+            .layout()
+            .summary()
+            .replace("threadbear.", "");
         let mut sidebar = self.sidebar_dump(cx);
         sidebar["mode"] = json!(self.mode.name());
         // The Scheduled view in the thread shape, as the Swift app's dump has it.
@@ -1531,6 +2064,9 @@ impl Threadbear {
         }
         if self.mode == SidebarMode::Projects {
             sidebar["sections"] = self.projects_sidebar_dump();
+        }
+        if self.recipes_on() {
+            sidebar["recipes"] = self.recipes_dump();
         }
         let mut dump = json!({
             "connection": connection,
@@ -1549,6 +2085,7 @@ impl Threadbear {
             "homePage": match self.home_page() {
                 Some(SidebarMode::Scheduled) => self.scheduled_home_dump(),
                 Some(SidebarMode::Projects) => json!({ "title": "Projects" }),
+                Some(SidebarMode::Feed) => self.feed_dump(),
                 Some(_) => self.librarian_home_dump(),
                 None => Value::Null,
             },
@@ -1605,11 +2142,14 @@ impl Threadbear {
         // The typefaces and the picture behind the window (style.rs,
         // backdrop.rs).
         dump["look"] = crate::style::look_dump(cx);
+        // A virtual runner's thread waiting on a cloud token (token_card.rs).
+        dump["tokenCard"] = self.token_card_dump();
         // Panels pinned to their threads (pinned_panels.rs).
         dump["pinnedPanels"] = self.pinned_panels_dump(cx);
         // The tour or a page's intro on show, and Finish setting up (tour.rs, setup_panel.rs).
         dump["tour"] = self.tour_dump(cx);
         dump["setup"] = self.setup_dump(cx);
+        dump["hello"] = self.hello_dump();
         // Videos and PDFs up in the system's views, in any window (media_view.rs).
         dump["media"] = crate::media_view::dump();
         // The card a page swipe shows while it's under way (swipe_nav.rs).
@@ -1620,11 +2160,16 @@ impl Threadbear {
         // Whether motion is reduced (automation.rs): no flights or glides then.
         dump["reduceMotion"] = json!(cx.reduce_motion());
         dump["increaseContrast"] = json!(crate::style::increase_contrast(cx));
-        dump["sidebarSelectionAlpha"] = json!(crate::style::sidebar_selection(cx, self.milestone.active).a);
+        dump["sidebarSelectionAlpha"] =
+            json!(crate::style::sidebar_selection(cx, self.milestone.active).a);
         // How the last thread opened, and from the new-thread page, how far
         // its box dropped (open_motion.rs).
         dump["opening"] = self.opening.last.as_ref().map_or(Value::Null, |(id, how)| {
-            let dropped = self.pane.as_ref().filter(|_| self.selected.as_deref() == Some(id.as_str())).and_then(|p| p.read(cx).entering.box_drop());
+            let dropped = self
+                .pane
+                .as_ref()
+                .filter(|_| self.selected.as_deref() == Some(id.as_str()))
+                .and_then(|p| p.read(cx).entering.box_drop());
             json!({ "thread": id, "how": how.name(), "boxDrop": dropped })
         });
         dump["milestoneNote"] = json!(self.milestone.note.map(threadbear_core::milestones::title));
@@ -1635,6 +2180,13 @@ impl Threadbear {
         dump["juice"] = json!({
             "slidOff": self.sidebar.gestures.last_slid(),
             "cardArrived": self.composer(cx).and_then(|c| c.read(cx).card_arrival.last),
+            "confetti": self.confetti.dump(cx),
+            // The answer whose button last filled, as "ask:option", and how
+            // many pictures have dropped into the box (composer_card.rs,
+            // composer.rs); how long a reply's new words take to fade in.
+            "answerFilled": self.composer(cx).and_then(|c| c.read(cx).card.last_fill).map(|(ask, option)| format!("{ask}:{option}")),
+            "picturesDropped": self.composer(cx).map(|c| c.read(cx).pictures_dropped),
+            "replyFadeMs": if cx.reduce_motion() { 0 } else { threadbear_core::juice::REPLY_FADE.as_millis() as u64 },
         });
         // ⌘K's box, while it's up (open_anything.rs).
         dump["anything"] = self.open_anything_dump(cx);
@@ -1653,7 +2205,12 @@ impl Threadbear {
     /// (automation's `motion`).
     #[cfg(feature = "automation")]
     pub(crate) fn moving(&self, cx: &App) -> bool {
-        self.dock_view.read(cx).last_motion().is_some_and(|(_, _, moving)| moving) || self.flight.in_flight() || crate::open_motion::moving()
+        self.dock_view
+            .read(cx)
+            .last_motion()
+            .is_some_and(|(_, _, moving)| moving)
+            || self.flight.in_flight()
+            || crate::open_motion::moving()
     }
 
     /// The composer's part of the dump (AppDump.composer).
@@ -1672,7 +2229,11 @@ impl Threadbear {
             if let Some(t) = &data.summary {
                 out["cwd"] = json!(t.cwd);
                 out["account"] = json!(t.account_id);
-                out["mode"] = json!(if t.permission_mode.is_empty() { "full" } else { t.permission_mode.as_str() });
+                out["mode"] = json!(if t.permission_mode.is_empty() {
+                    "full"
+                } else {
+                    t.permission_mode.as_str()
+                });
             }
             if let Some(away) = &data.away {
                 out["runner"] = json!(away.name);
@@ -1686,19 +2247,42 @@ impl Threadbear {
             out["moving"] = json!(composer.moving_line(cx));
             // The refusal offer the box has over it (RefusalOffer), as its
             // button reads.
-            let refused = composer.thread_id.is_some() && self.open_thread().and_then(|t| self.refusal_target(t, cx)).is_some();
-            out["offerAbove"] = json!(refused.then_some(if self.continuing_refusal.is_some() { "Continuing…" } else { "Continue with Codex Sol" }));
+            let refused = composer.thread_id.is_some()
+                && self
+                    .open_thread()
+                    .and_then(|t| self.refusal_target(t, cx))
+                    .is_some();
+            out["offerAbove"] = json!(refused.then_some(if self.continuing_refusal.is_some() {
+                "Continuing…"
+            } else {
+                "Continue with Codex Sol"
+            }));
             // Whether the chips and the send button fit inside the box.
             let (row, send) = composer.controls_fit.get();
             out["chipsFit"] = json!(send <= row + 0.5);
             // The chips spinning while a login, pool or folder change lands.
             out["busy"] = json!(composer.busy_chips(cx));
+            // Whether the box's caret is scrolled into its view: after a long
+            // paste the end of it should show, not the start.
+            out["caretInView"] =
+                json!(composer.input.read(cx).cursor_layout().map(|(caret, _)| {
+                    let input = composer.input.read(cx);
+                    let view = input.input_bounds();
+                    let top = caret.origin.y - view.origin.y + input.scroll_offset().y;
+                    top >= gpui::px(-0.5)
+                        && top + caret.size.height <= view.size.height + gpui::px(0.5)
+                }));
             if let Some(card) = composer.card_lines(cx) {
                 out["card"] = json!(card);
             }
             // The picks shown as chips under a folded card (composer_answers.rs).
             if let Some(answers) = composer.answer_chip_lines(cx) {
                 out["answers"] = json!(answers);
+            }
+            // Changed drafts going with the message (composer_drafts.rs).
+            let drafts = composer.draft_chip_lines(cx);
+            if !drafts.is_empty() {
+                out["drafts"] = json!(drafts);
             }
         }
         out
@@ -1710,55 +2294,167 @@ impl Threadbear {
     /// ran out since: the list, its badge and the arrow keys each ask for it,
     /// every frame, and sorting all of Mike's threads each time was half a
     /// frame's work (thread_map.rs).
-    pub(crate) fn shown_sections(&self, cx: &App, now: i64) -> Rc<Vec<inbox::Section<Arc<ThreadSummary>>>> {
+    pub(crate) fn shown_sections(
+        &self,
+        cx: &App,
+        now: i64,
+    ) -> Rc<Vec<inbox::Section<Arc<ThreadSummary>>>> {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let wakes = inbox::wakes(&self.scheduled.list);
         let changes = self.threads.changes();
+        // A thread with a message on its way sorts under Running
+        // (`inbox::as_sending`), so the outbox changing counts too.
+        let outbox = crate::thread::outbox_changes(cx);
         // Nested threads (nested.rs) only with the experiment on, and not
         // while searching: a search lists what it found, each on its own row.
         let nested = query.is_empty() && self.nested_threads_on();
         if let Some(c) = self.sections_cache.borrow().as_ref() {
-            if c.changes == changes && c.query == query && c.order == self.sidebar.order && c.wakes == wakes && c.nested == nested && c.from <= now && now < c.until {
+            if c.changes == changes
+                && c.outbox == outbox
+                && c.query == query
+                && c.order == self.sidebar.order
+                && c.wakes == wakes
+                && c.nested == nested
+                && c.from <= now
+                && now < c.until
+            {
                 return c.sections.clone();
             }
         }
-        let nesting = nested.then(|| Rc::new(threadbear_core::nested::Nesting::build(self.threads.values(), now, &wakes)));
-        // Shared rows: working them out again copies pointers (thread_map.rs).
-        let shown = self.threads.values().filter(|t| query.is_empty() || inbox::matches(t, &query));
+        // A thread Mike has just sent a message to sorts as starting its turn
+        // while the message is on its way, so a slow runner doesn't leave it
+        // in the Inbox with a spinner on its bubble. Only these few are
+        // copied; the rest are shared rows, so working them out again copies
+        // pointers (thread_map.rs).
+        let sending: Vec<Arc<ThreadSummary>> = crate::thread::sending(cx)
+            .iter()
+            .filter_map(|id| self.threads.get(id))
+            .map(|t| Arc::new(inbox::as_sending(t)))
+            .collect();
+        let all = || {
+            self.threads
+                .values()
+                .filter(|t| !sending.iter().any(|s| s.id == t.id))
+                .chain(sending.iter())
+        };
+        // Groups sort by their members as the sections do, guesses included.
+        let nesting =
+            nested.then(|| Rc::new(threadbear_core::nested::Nesting::build(all(), now, &wakes)));
+        let shown = all().filter(|t| query.is_empty() || inbox::matches(t, &query));
         let sections = Rc::new(match &nesting {
             Some(n) => inbox::sections_nested(shown, now, self.sidebar.order, &wakes, n),
             None => inbox::sections_ordered(shown, now, self.sidebar.order, &wakes),
         });
         // Until the next snooze runs out, when a thread moves out of
         // Hibernating; nothing else in the sorting goes by the clock.
-        let until = self.threads.values().map(|t| &**t).filter_map(|t| t.snoozed_until_ms()).filter(|at| *at > now).min().unwrap_or(i64::MAX);
-        *self.sections_cache.borrow_mut() = Some(SectionsCache { changes, query, order: self.sidebar.order, wakes, nested, from: now, until, sections: sections.clone(), nesting });
+        let until = self
+            .threads
+            .values()
+            .map(|t| &**t)
+            .filter_map(|t| t.snoozed_until_ms())
+            .filter(|at| *at > now)
+            .min()
+            .unwrap_or(i64::MAX);
+        *self.sections_cache.borrow_mut() = Some(SectionsCache {
+            changes,
+            outbox,
+            query,
+            order: self.sidebar.order,
+            wakes,
+            nested,
+            from: now,
+            until,
+            sections: sections.clone(),
+            nesting,
+        });
         sections
     }
 
     /// Which threads nest under which, as the sections were last worked out:
     /// None with the experiment off or while searching.
-    pub(crate) fn shown_nesting(&self, cx: &App, now: i64) -> Option<Rc<threadbear_core::nested::Nesting>> {
+    pub(crate) fn shown_nesting(
+        &self,
+        cx: &App,
+        now: i64,
+    ) -> Option<Rc<threadbear_core::nested::Nesting>> {
         self.shown_sections(cx, now);
-        self.sections_cache.borrow().as_ref().and_then(|c| c.nesting.clone())
+        self.sections_cache
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.nesting.clone())
     }
 
-    /// The connection as the Swift app tells it (`ConnectionState`). While it
-    /// tries again after a drop it stays what the drop was, as the Swift
-    /// app's does, rather than "Connecting" on each try.
-    pub(crate) fn connection(&self) -> Connection<'_> {
+    /// Connected and signed in, as far as the app has heard.
+    pub(crate) fn connected(&self) -> bool {
+        self.connection.is_connected()
+    }
+
+    /// What a status from the client means for the phase, with the
+    /// client's restart as it is now: plain data, as core can't see the
+    /// client. The drop's reason in plain words (the raw one is in the log).
+    fn connection_event(&self, status: &Status) -> threadbear_core::connection::Event {
         use threadbear_client::runner::Disconnect;
-        let drop = match &self.status {
-            Status::Connected { .. } => return Connection::Connected,
-            Status::Disconnected { kind, reason, .. } => Some((*kind, reason.as_str())),
-            Status::Connecting { .. } => self.last_drop.as_ref().map(|(kind, reason)| (*kind, reason.as_str())),
-        };
-        match drop {
-            None => Connection::Connecting,
-            Some((Disconnect::Down, reason)) => Connection::Down(reason),
-            Some((Disconnect::Lost, reason)) => Connection::Lost(reason),
-            Some((Disconnect::Refused, reason)) => Connection::Unauthorized(reason),
+        use threadbear_core::connection::{Cause, Event, Gone};
+        let restart_ends = self.restart_ends();
+        match status {
+            Status::Connected { .. } => Event::Connected { restart_ends },
+            Status::Connecting { .. } => Event::Connecting { restart_ends },
+            Status::Disconnected { kind, reason, .. } => Event::Disconnected {
+                gone: Gone {
+                    cause: match kind {
+                        Disconnect::Lost => Cause::Lost,
+                        Disconnect::Down => Cause::Down,
+                        Disconnect::Refused => Cause::Refused,
+                    },
+                    // A refusal is the runner's own words, as they are.
+                    reason: match kind {
+                        Disconnect::Refused => reason.clone(),
+                        Disconnect::Lost | Disconnect::Down => {
+                            threadbear_client::runner::plain_reason(reason)
+                        }
+                    },
+                },
+                restart_ends,
+            },
         }
+    }
+
+    /// When the restart the client knows of stops being one: from when it
+    /// began, its patience on.
+    fn restart_ends(&self) -> Option<std::time::Instant> {
+        self.client
+            .restart()
+            .restarting_since()
+            .map(|since| since + threadbear_client::restart::PATIENCE)
+    }
+
+    /// The client's restart has news (a notice, `runner.status`'s answer).
+    pub(crate) fn restart_news(&mut self, cx: &mut Context<Self>) {
+        let ends = self.restart_ends();
+        self.advance_connection(threadbear_core::connection::Event::Restart { ends }, cx);
+    }
+
+    /// The one place the connection's phase moves: then a Clock at its
+    /// next deadline, and a redraw.
+    pub(crate) fn advance_connection(
+        &mut self,
+        event: threadbear_core::connection::Event,
+        cx: &mut Context<Self>,
+    ) {
+        use threadbear_core::connection::{ConnectionPhase, Event};
+        let now = std::time::Instant::now();
+        let phase = std::mem::replace(&mut self.connection, ConnectionPhase::Connecting);
+        self.connection = phase.next(event, now);
+        self.connection_clock = self.connection.deadline().map(|at| {
+            // A moment after, so the Clock finds the deadline passed.
+            let wait = at.saturating_duration_since(now) + std::time::Duration::from_millis(50);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |this, cx| this.advance_connection(Event::Clock, cx))
+                    .ok();
+            })
+        });
+        cx.notify();
     }
 
     /// "Start runner" kickstarts the installed runner's LaunchAgent, which
@@ -1768,53 +2464,78 @@ impl Threadbear {
         cfg!(target_os = "macos") && {
             let home = threadbear_client::config::RunnerConfig::from_env().home;
             let default = threadbear_client::config::default_home();
-            home == default || home.canonicalize().ok().zip(default.canonicalize().ok()).is_some_and(|(a, b)| a == b)
+            home == default
+                || home
+                    .canonicalize()
+                    .ok()
+                    .zip(default.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b)
         }
     }
 
     /// Start runner: launchctl, then a fresh try a moment later, as the
     /// service takes a little while to listen (`startRunner`).
     pub(crate) fn start_runner(&mut self, cx: &mut Context<Self>) {
-        if self.starting_runner || !self.can_start_runner() {
+        // Only from the banner's Start runner, and once: it spins until
+        // launchctl has answered and the app has tried again. The banner
+        // may be drawn past a deadline whose Clock hasn't come: catch up.
+        self.advance_connection(threadbear_core::connection::Event::Clock, cx);
+        if !matches!(
+            self.connection,
+            threadbear_core::connection::ConnectionPhase::Unreachable { .. }
+        ) || !self.can_start_runner()
+        {
             return;
         }
-        self.starting_runner = true;
-        cx.notify();
+        self.advance_connection(threadbear_core::connection::Event::StartRunner, cx);
         cx.spawn(async move |this, cx| {
-            let failure = cx.background_executor().spawn(async { crate::runner_launcher::start() }).await;
-            cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+            let failure = cx
+                .background_executor()
+                .spawn(async { crate::runner_launcher::start() })
+                .await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
             this.update(cx, |this, cx| {
-                this.starting_runner = false;
                 if let Some(failure) = failure {
                     this.error_message = Some(failure);
                 }
-                this.reconnect_now(cx);
+                this.advance_connection(threadbear_core::connection::Event::RunnerStarted, cx);
+                this.client.retry_now();
             })
             .ok();
         })
         .detach();
     }
-
-}
-
-/// `Threadbear::connection`: the Swift app's `ConnectionState`, each drop
-/// with what went wrong.
-pub(crate) enum Connection<'a> {
-    Connected,
-    Connecting,
-    Down(&'a str),
-    Lost(&'a str),
-    Unauthorized(&'a str),
 }
 
 /// `change`'s fields written over `into`'s, objects within objects too, as a
 /// `settings.update` changes only what it names.
 fn merge_json(into: &mut Value, change: &Value) {
     match (into, change) {
+        // `experiments` is a list of { id, on } but a change names them by
+        // id ({ "experiments": { id: on } }). Replacing the list with that
+        // emptied Experiments until the runner answered, so the page got
+        // shorter and the pane lost its place (21 Nov).
+        (Value::Array(list), Value::Object(change))
+            if list
+                .iter()
+                .all(|item| item.get("id").is_some_and(Value::is_string)) =>
+        {
+            for item in list.iter_mut() {
+                if let Some(on) = item["id"].as_str().and_then(|id| change.get(id)) {
+                    item["on"] = on.clone();
+                }
+            }
+        }
         (Value::Object(into), Value::Object(change)) => {
             for (key, value) in change {
                 match into.get_mut(key) {
-                    Some(existing) if existing.is_object() && value.is_object() => merge_json(existing, value),
+                    Some(existing)
+                        if (existing.is_object() || existing.is_array()) && value.is_object() =>
+                    {
+                        merge_json(existing, value)
+                    }
                     _ => {
                         into.insert(key.clone(), value.clone());
                     }
@@ -1826,43 +2547,73 @@ fn merge_json(into: &mut Value, change: &Value) {
 }
 
 pub(crate) fn project_list(projects: &Value) -> Vec<(String, String, bool)> {
-    projects.as_array().map_or_else(Vec::new, |list| list.iter().filter_map(|p| Some((p["id"].as_str()?.to_string(), p["title"].as_str()?.to_string(), p["archived"].as_bool().unwrap_or(false)))).collect())
+    projects.as_array().map_or_else(Vec::new, |list| {
+        list.iter()
+            .filter_map(|p| {
+                Some((
+                    p["id"].as_str()?.to_string(),
+                    p["title"].as_str()?.to_string(),
+                    p["archived"].as_bool().unwrap_or(false),
+                ))
+            })
+            .collect()
+    })
 }
-
 
 impl Render for Threadbear {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.menus_stale) {
-            // The openAnything experiment turned on or off: ⌘K and ⌘P with it.
-            if self.open_anything_on() != self.bound_open_anything {
-                self.apply_shortcuts(cx);
-            }
             self.sync_menus(cx);
         }
         let open_menu = self.render_open_menu();
         #[cfg(feature = "frame-stats")]
-        let open_menu = open_menu.into_iter().map(IntoElement::into_any_element).chain(self.frame_rate.clone().map(|f| f.into_any_element()));
+        let open_menu = open_menu
+            .into_iter()
+            .map(IntoElement::into_any_element)
+            .chain(self.frame_rate.clone().map(|f| f.into_any_element()));
         // The web panels' pages are native views: shown and placed once the
         // window's laid out, where their panels were drawn (web_panels.rs).
         // ⌘K's box covers them as the share popover does (open_anything.rs).
-        let pages = crate::web_panels::sweeper(self.open_menu_at(), self.share_popover.is_some() || self.anything.is_some());
+        // The picture viewer and the pane's own menu as well, as videos are
+        // below (a live page in the transcript drew over the viewer: Gemini's
+        // review, 19 Nov).
+        let pages = {
+            let side = self.side.read(cx);
+            crate::web_panels::sweeper(
+                self.open_menu_at()
+                    .or(side.menu.as_ref().map(|m| m.position)),
+                self.share_popover.is_some() || self.anything.is_some() || side.viewer.is_open(),
+            )
+        };
         // Videos and PDFs in the system's views the same way (media_view.rs),
         // hidden under the picture viewer and the pane's own menus too.
         let media = {
             let side = self.side.read(cx);
-            let everything = self.share_popover.is_some() || self.anything.is_some() || side.viewer.is_open();
-            let menus = self.open_menu_at().into_iter().chain(side.menu.as_ref().map(|m| m.position)).collect();
+            let everything =
+                self.share_popover.is_some() || self.anything.is_some() || side.viewer.is_open();
+            let menus = self
+                .open_menu_at()
+                .into_iter()
+                .chain(side.menu.as_ref().map(|m| m.position))
+                .collect();
             crate::media_view::sweeper(window, crate::media_view::Cover { everything, menus })
         };
         // Last: every press in the window, for the activity log (tips.rs).
         let anything = self.render_open_anything();
-        self.render_shell(window, cx).children(open_menu).children(anything).child(pages).child(media).child(crate::tips::window_presses())
+        self.render_shell(window, cx)
+            .children(open_menu)
+            .children(anything)
+            .child(pages)
+            .child(media)
+            .child(crate::tips::window_presses())
     }
 }
 
 /// What `shown_sections` last worked out, and from what.
 struct SectionsCache {
     changes: u64,
+    /// `thread::outbox_changes` when they were worked out.
+    outbox: u64,
     query: String,
     order: inbox::InboxOrder,
     wakes: HashMap<String, inbox::Wake>,
@@ -1873,4 +2624,26 @@ struct SectionsCache {
     /// Worked out with nested threads, and which nest under which.
     nested: bool,
     nesting: Option<Rc<threadbear_core::nested::Nesting>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_json;
+    use serde_json::json;
+
+    #[test]
+    fn an_experiment_switch_keeps_the_list() {
+        let mut settings = json!({ "experiments": [{ "id": "pages", "on": false, "name": "Prints" }, { "id": "voiceMode", "on": true }], "labReview": false });
+        merge_json(&mut settings, &json!({ "experiments": { "pages": true } }));
+        assert_eq!(
+            settings["experiments"],
+            json!([{ "id": "pages", "on": true, "name": "Prints" }, { "id": "voiceMode", "on": true }])
+        );
+        merge_json(
+            &mut settings,
+            &json!({ "labReview": true, "models": { "pool": "p1" } }),
+        );
+        assert_eq!(settings["labReview"], json!(true));
+        assert_eq!(settings["models"]["pool"], json!("p1"));
+    }
 }

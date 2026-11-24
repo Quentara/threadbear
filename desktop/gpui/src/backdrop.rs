@@ -21,7 +21,7 @@ use std::sync::Arc;
 use threadbear_client::config::RunnerConfig;
 
 /// The painting (Bierstadt, public domain), the same file the Swift app ships.
-const PAINTING: &[u8] = include_bytes!("../../../app/Sources/Threadbear/Resources/Art/window-backdrop.jpg");
+const PAINTING: &[u8] = include_bytes!("../../../shared/art/window-backdrop.jpg");
 
 /// How soft the picture goes, as frosted glass: the Gaussian blur's sigma in
 /// pixels of a picture `FROST_WIDTH` wide, as the Swift app's `frostRadius`
@@ -68,7 +68,10 @@ pub(crate) fn load(cx: &mut App) {
     }
     let home = RunnerConfig::from_env().home;
     cx.spawn(async move |cx| {
-        let made = cx.background_executor().spawn(async move { load_from(&home) }).await;
+        let made = cx
+            .background_executor()
+            .spawn(async move { load_from(&home) })
+            .await;
         let _ = cx.update(|cx| {
             cx.global_mut::<Backdrop>().shown = made;
             cx.refresh_windows();
@@ -80,21 +83,29 @@ pub(crate) fn load(cx: &mut App) {
 /// The picture chosen in `home`, frosted, else the painting. A chosen one
 /// that can't be read any more gives way to the painting.
 fn load_from(home: &Path) -> Option<Frosted> {
-    let own = own_picture(home).and_then(|path| read_picture(&path)).and_then(|picture| frost(&picture, true));
+    let own = own_picture(home)
+        .and_then(|path| read_picture(&path))
+        .and_then(|picture| frost(&picture, true));
     own.or_else(|| frost(&image::load_from_memory(PAINTING).ok()?, false))
 }
 
 /// The picture chosen in Settings, kept in `home`: the newest
 /// `window-backdrop.<ext>` there, if any.
 pub(crate) fn own_picture(home: &Path) -> Option<PathBuf> {
-    own_pictures(home).into_iter().max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    own_pictures(home)
+        .into_iter()
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }
 
 fn own_pictures(home: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(home) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
     entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.file_stem().is_some_and(|s| s == OWN_NAME) && p.extension().is_some())
+        .filter(|p| {
+            p.is_file() && p.file_stem().is_some_and(|s| s == OWN_NAME) && p.extension().is_some()
+        })
         .collect()
 }
 
@@ -102,7 +113,10 @@ fn own_pictures(home: &Path) -> Vec<PathBuf> {
 /// as the Swift app reads it) for what the image crate can't read (HEIC,
 /// TIFF), handed over as a PNG.
 fn read_picture(path: &Path) -> Option<image::DynamicImage> {
-    if let Some(picture) = std::fs::read(path).ok().and_then(|bytes| image::load_from_memory(&bytes).ok()) {
+    if let Some(picture) = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+    {
         return Some(picture);
     }
     #[cfg(target_os = "macos")]
@@ -118,23 +132,33 @@ fn mac_png(path: &Path) -> Option<Vec<u8>> {
     use objc2::AllocAnyThread as _;
     use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
     use objc2_foundation::{NSDictionary, NSString};
-    let picture = NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?))?;
+    let picture =
+        NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?))?;
     let tiff = picture.TIFFRepresentation()?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
     // SAFETY: no properties, so none of the wrong type.
-    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
+    let png = unsafe {
+        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }?;
     Some(png.to_vec())
 }
 
 /// Why a picture couldn't be used, in the alert's words.
-pub(crate) const NOT_A_PICTURE: &str = "It isn't a picture Threadbear can read. Try a JPEG, PNG or HEIC.";
+pub(crate) const NOT_A_PICTURE: &str =
+    "It isn't a picture Threadbear can read. Try a JPEG, PNG or HEIC.";
 
 /// Copies `source` into `home` as the background and lets go of the one
 /// before, whatever its extension. Refuses what isn't a picture, leaving the
 /// one before as it was.
 pub(crate) fn use_own(source: &Path, home: &Path) -> Result<(), String> {
-    read_picture(source).filter(|p| p.width() > 0 && p.height() > 0).ok_or(NOT_A_PICTURE)?;
-    let ext = source.extension().map(|e| e.to_string_lossy().to_lowercase()).filter(|e| !e.is_empty()).unwrap_or_else(|| "png".into());
+    read_picture(source)
+        .filter(|p| p.width() > 0 && p.height() > 0)
+        .ok_or(NOT_A_PICTURE)?;
+    let ext = source
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "png".into());
     std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let target = home.join(format!("{OWN_NAME}.{ext}"));
     // Copied to the side first, so a failed copy leaves the one before.
@@ -156,17 +180,33 @@ pub(crate) fn use_painting(home: &Path) {
 /// Settings' Choose…: the open panel, then the picture, shown straight
 /// away; an alert says why when it can't be used.
 pub(crate) fn choose(window: &mut Window, cx: &mut App) {
-    let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use as background".into()) });
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Use as background".into()),
+    });
     window
         .spawn(cx, async move |cx| {
-            let Ok(Ok(Some(mut paths))) = paths.await else { return };
+            let Ok(Ok(Some(mut paths))) = paths.await else {
+                return;
+            };
             let Some(path) = paths.pop() else { return };
             let home = RunnerConfig::from_env().home;
-            let used = cx.background_executor().spawn(async move { use_own(&path, &home) }).await;
+            let used = cx
+                .background_executor()
+                .spawn(async move { use_own(&path, &home) })
+                .await;
             let _ = cx.update(|window, cx| match used {
                 Ok(()) => load(cx),
                 Err(why) => {
-                    let _ = window.prompt(PromptLevel::Warning, "Couldn't use that picture", Some(&why), &["OK"], cx);
+                    let _ = window.prompt(
+                        PromptLevel::Warning,
+                        "Couldn't use that picture",
+                        Some(&why),
+                        &["OK"],
+                        cx,
+                    );
                 }
             });
         })
@@ -198,7 +238,11 @@ pub(crate) fn glass(cx: &App) -> Option<(Hsla, Hsla)> {
 /// The tint and the seam for each look. The seam is the same faint line as
 /// under the panels' bars (`Color.primary.opacity(0.07)`).
 pub(crate) fn glass_colours(dark: bool, foreground: Hsla) -> (Hsla, Hsla) {
-    let tint = if dark { hsla(0., 0., 0.07, 0.78) } else { hsla(0., 0., 0.98, 0.82) };
+    let tint = if dark {
+        hsla(0., 0., 0.07, 0.78)
+    } else {
+        hsla(0., 0., 0.98, 0.82)
+    };
     (tint, foreground.opacity(0.07))
 }
 
@@ -206,7 +250,11 @@ pub(crate) fn glass_colours(dark: bool, foreground: Hsla) -> (Hsla, Hsla) {
 /// the dock's tint is all there is between it and the painting, else the
 /// window's colour as before.
 pub(crate) fn ground(cx: &App) -> Hsla {
-    if shown(cx).is_some() { transparent_black() } else { cx.theme().background }
+    if shown(cx).is_some() {
+        transparent_black()
+    } else {
+        cx.theme().background
+    }
 }
 
 /// The tint alone, for the activity bar and the rail.
@@ -220,7 +268,11 @@ pub(crate) fn tint(cx: &App) -> Option<Hsla> {
 pub(crate) fn tiles(width: f32, height: f32, aspect: f32) -> [(f32, f32, bool); 3] {
     let w = height * aspect;
     let middle = (width - w) / 2.;
-    [(middle - w, w, true), (middle, w, false), (middle + w, w, true)]
+    [
+        (middle - w, w, true),
+        (middle, w, false),
+        (middle + w, w, true),
+    ]
 }
 
 /// The layer under everything in the main window: the window's colour, then
@@ -229,10 +281,28 @@ pub(crate) fn layer(window: &Window, cx: &App) -> Option<AnyElement> {
     let frosted = shown(cx)?;
     let size = window.viewport_size();
     let (width, height) = (f32::from(size.width), f32::from(size.height));
-    let mut layer = div().absolute().top_0().left_0().size_full().overflow_hidden().bg(cx.theme().background);
+    let mut layer = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .overflow_hidden()
+        .bg(cx.theme().background);
     for (x, w, mirrored) in tiles(width, height, frosted.aspect) {
-        let picture = if mirrored { frosted.mirrored.clone() } else { frosted.picture.clone() };
-        layer = layer.child(img(picture).absolute().top_0().left(px(x)).w(px(w)).h(px(height)).object_fit(ObjectFit::Fill));
+        let picture = if mirrored {
+            frosted.mirrored.clone()
+        } else {
+            frosted.picture.clone()
+        };
+        layer = layer.child(
+            img(picture)
+                .absolute()
+                .top_0()
+                .left(px(x))
+                .w(px(w))
+                .h(px(height))
+                .object_fit(ObjectFit::Fill),
+        );
     }
     Some(layer.into_any_element())
 }
@@ -243,18 +313,37 @@ pub(crate) fn layer(window: &Window, cx: &App) -> Option<AnyElement> {
 pub(crate) fn frost(picture: &image::DynamicImage, own: bool) -> Option<Frosted> {
     let (frosted, mirrored, aspect) = frost_pixels(picture)?;
     // The thumbnail: the picture filling `PREVIEW`, its middle kept.
-    let preview = picture.resize_to_fill(PREVIEW.0, PREVIEW.1, image::imageops::FilterType::Triangle).to_rgba8();
-    Some(Frosted { picture: png(&frosted)?, mirrored: png(&mirrored)?, aspect, preview: png(&preview)?, own })
+    let preview = picture
+        .resize_to_fill(PREVIEW.0, PREVIEW.1, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    Some(Frosted {
+        picture: png(&frosted)?,
+        mirrored: png(&mirrored)?,
+        aspect,
+        preview: png(&preview)?,
+        own,
+    })
 }
 
-fn frost_pixels(picture: &image::DynamicImage) -> Option<(image::RgbaImage, image::RgbaImage, f32)> {
+fn frost_pixels(
+    picture: &image::DynamicImage,
+) -> Option<(image::RgbaImage, image::RgbaImage, f32)> {
     use image::imageops::{self, FilterType};
     let (w, h) = (picture.width(), picture.height());
     if w == 0 || h == 0 {
         return None;
     }
     let aspect = w as f32 / h as f32;
-    let picture = if w > DRAWN_WIDTH { imageops::resize(picture, DRAWN_WIDTH, ((DRAWN_WIDTH as f32 / aspect).round() as u32).max(1), FilterType::Triangle) } else { picture.to_rgba8() };
+    let picture = if w > DRAWN_WIDTH {
+        imageops::resize(
+            picture,
+            DRAWN_WIDTH,
+            ((DRAWN_WIDTH as f32 / aspect).round() as u32).max(1),
+            FilterType::Triangle,
+        )
+    } else {
+        picture.to_rgba8()
+    };
     let frosted = imageops::fast_blur(&picture, frost_sigma(w, picture.width()));
     let mirrored = imageops::flip_horizontal(&frosted);
     Some((frosted, mirrored, aspect))
@@ -263,20 +352,32 @@ fn frost_pixels(picture: &image::DynamicImage) -> Option<(image::RgbaImage, imag
 /// The blur for a picture `original` pixels wide, kept `kept` wide: as soft
 /// as the Swift app makes it at the picture's own size, scaled to the copy.
 pub(crate) fn frost_sigma(original: u32, kept: u32) -> f32 {
-    let at_own_size = (FROST * original.min(FROST_WIDTH as u32) as f32 / FROST_WIDTH).max(MIN_FROST);
+    let at_own_size =
+        (FROST * original.min(FROST_WIDTH as u32) as f32 / FROST_WIDTH).max(MIN_FROST);
     at_own_size * kept as f32 / original.min(FROST_WIDTH as u32).max(1) as f32
 }
 
 fn png(picture: &image::RgbaImage) -> Option<Arc<Image>> {
     let mut bytes = Vec::new();
-    picture.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).ok()?;
-    Some(Arc::new(Image::from_bytes(gpui_kit::ImageFormat::Png, bytes)))
+    picture
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .ok()?;
+    Some(Arc::new(Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        bytes,
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     // By name: a glob would bring in GPUI's own `test` attribute in place of Rust's.
-    use super::{frost_pixels, frost_sigma, load_from, own_pictures, tiles, use_own, use_painting, DRAWN_WIDTH, NOT_A_PICTURE, PAINTING};
+    use super::{
+        frost_pixels, frost_sigma, load_from, own_pictures, tiles, use_own, use_painting,
+        DRAWN_WIDTH, NOT_A_PICTURE, PAINTING,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -296,10 +397,15 @@ mod tests {
 
     #[test]
     fn the_painting_loads_frosted_and_mirrored() {
-        let (frosted, mirrored, aspect) = frost_pixels(&image::load_from_memory(PAINTING).expect("the painting decodes")).unwrap();
+        let (frosted, mirrored, aspect) =
+            frost_pixels(&image::load_from_memory(PAINTING).expect("the painting decodes"))
+                .unwrap();
         assert_eq!(frosted.width(), DRAWN_WIDTH);
         assert!((aspect - 2400. / 1543.).abs() < 0.001);
-        assert_eq!(frosted.get_pixel(0, 10), mirrored.get_pixel(DRAWN_WIDTH - 1, 10));
+        assert_eq!(
+            frosted.get_pixel(0, 10),
+            mirrored.get_pixel(DRAWN_WIDTH - 1, 10)
+        );
     }
 
     #[test]
@@ -312,7 +418,6 @@ mod tests {
         assert!((frost_sigma(800, 800) - 10. / 3.).abs() < 0.001);
         assert_eq!(frost_sigma(200, 200), 1.5);
     }
-
 
     fn temp_home(name: &str) -> PathBuf {
         let home = std::env::temp_dir().join(format!("tb-backdrop-{name}-{}", std::process::id()));
