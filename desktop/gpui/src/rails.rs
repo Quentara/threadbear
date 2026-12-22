@@ -489,7 +489,6 @@ impl Threadbear {
             SidebarMode::Projects => "rail-projects",
             SidebarMode::Librarian => "rail-librarian",
             SidebarMode::Recipes => "rail-recipes",
-            SidebarMode::Feed => "rail-feed",
         }
         .into();
         let sliding = lit(Some(lit_id.clone()), cx.reduce_motion());
@@ -515,18 +514,6 @@ impl Threadbear {
             },
             cx,
         ));
-        // The Feed (experiment `feed`, inbox_feed.rs): the Inbox as cards in
-        // the main panel, the list staying as it is.
-        if self.feed_on() {
-            let mut button = view_button(RailButton::new(
-                "rail-feed",
-                "text.alignleft",
-                "Feed",
-                mode == SidebarMode::Feed,
-            ));
-            button.tip = "Feed: your Inbox as cards, one after another".into();
-            views.push(rail_button(button, |this, _, cx| this.show_feed(cx), cx));
-        }
         if self.schedules_supported {
             let mut button = view_button(RailButton::new(
                 "rail-scheduled",
@@ -696,7 +683,7 @@ impl Threadbear {
         // Usage, as a honey pot filled to the room the next thread would get,
         // its tooltip each pool's best room (usage.rs). Toggles its panel
         // under the threads, as VS Code's bar does its views.
-        let usage_shown = self.dock.read(cx).controller.is_showing(shell::USAGE);
+        let usage_shown = self.dock.read(cx).is_showing(shell::USAGE);
         let (pot, tip) = self.honey_pot();
         let mut button = RailButton::new(
             "rail-usage",
@@ -706,9 +693,10 @@ impl Threadbear {
         );
         button.face = Some(pot);
         button.tip = tip;
-        // A login signed out, or whose sign-in ends within days: its row in
-        // the panel says which, with Sign in… (usage.rs).
-        button.dot = threadbear_core::usage::sign_in_needed(&self.logins.accounts, crate::now_ms());
+        // A login signed out, or whose sign-in ends within days, or with a
+        // usage reset worth using: its row in the panel says which, with
+        // Sign in… or Use a reset (usage.rs).
+        button.dot = threadbear_core::usage::usage_dot(&self.logins.accounts, crate::now_ms());
         let usage = rail_button(
             button,
             |this, _, cx| this.toggle_under_threads(shell::USAGE, cx),
@@ -781,7 +769,7 @@ impl Threadbear {
             return div().into_any_element();
         };
         let dock = self.dock.read(cx);
-        let showing = |panel: &str| dock.controller.is_showing(panel);
+        let showing = |panel: &str| dock.is_showing(panel);
         let highlights_shown = showing(shell::HIGHLIGHTS);
         let files_shown = showing(shell::FILES);
         let patches_shown = showing(shell::PATCHES);
@@ -798,10 +786,8 @@ impl Threadbear {
             .into_iter()
             .map(|p| {
                 // Or the thread's pinned copy of it (pinned_panels.rs).
-                let shown = dock.controller.is_showing(&p.id)
-                    || dock
-                        .controller
-                        .is_showing(&crate::pinned_panels::pinned_panel(&thread.id, &p.id));
+                let shown = dock.is_showing(&p.id)
+                    || dock.is_showing(&crate::pinned_panels::pinned_panel(&thread.id, &p.id));
                 (p, shown)
             })
             .collect();
@@ -922,9 +908,6 @@ impl Threadbear {
         let mut activity = vec![
             json!({ "title": "Threads", "badge": self.inbox_count(cx), "active": mode == SidebarMode::Inbox }),
         ];
-        if self.feed_on() {
-            activity.push(json!({ "title": "Feed", "active": mode == SidebarMode::Feed }));
-        }
         if self.schedules_supported {
             activity.push(json!({ "title": "Scheduled", "badge": self.scheduled.active_count(), "active": mode == SidebarMode::Scheduled }));
         }
@@ -951,7 +934,7 @@ impl Threadbear {
         if let Some(thread) = self.pane_thread() {
             let project_page = self.projects.open.is_some();
             let dock = self.dock.read(cx);
-            let showing = |p: &str| dock.controller.is_showing(p);
+            let showing = |p: &str| dock.is_showing(p);
             let open_ask = thread
                 .asks
                 .iter()

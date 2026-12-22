@@ -88,13 +88,16 @@ impl ReviewDraft {
         {
             return false;
         }
-        if self.images.len() > crate::reducer::REVIEW_REPLY_IMAGES_MAX {
+        if self.images.len() > crate::reducer::REVIEW_REPLY_IMAGES_MAX
+            || self.marks.len() > crate::reducer::REVIEW_MARKS_MAX
+        {
             return false;
         }
         !self.picked_ids.is_empty()
             || self.none
             || self.has_reply()
             || !self.images.is_empty()
+            || !self.marks.is_empty()
             || self.has_notes()
     }
 
@@ -102,9 +105,26 @@ impl ReviewDraft {
     /// copies of the ones pasted (runner/reviews.ts keepReplyImages), so the
     /// draft it saved names them there.
     pub fn same_but_picture_copies(&self, other: &ReviewDraft) -> bool {
+        let cut_outs = |d: &ReviewDraft| {
+            d.marks
+                .iter()
+                .map(|m| m.image.is_some())
+                .collect::<Vec<_>>()
+        };
         self.images.len() == other.images.len()
+            && cut_outs(self) == cut_outs(other)
             && ReviewDraft {
                 images: other.images.clone(),
+                marks: self
+                    .marks
+                    .iter()
+                    .zip(&other.marks)
+                    .map(|(mine, theirs)| crate::reducer::UserMark {
+                        image: theirs.image.clone(),
+                        ..mine.clone()
+                    })
+                    .chain(self.marks.iter().skip(other.marks.len()).cloned())
+                    .collect(),
                 ..self.clone()
             } == *other
     }
@@ -144,6 +164,12 @@ impl ReviewDraft {
         if self.none {
             out.insert("none".into(), json!(true));
         }
+        // Always, empty too, as with pictures: a runner keeps the saved marks
+        // for a draft without the key, so taking the last one away says [].
+        out.insert(
+            "marks".into(),
+            Value::Array(self.marks.iter().map(mark_json).collect()),
+        );
         Value::Object(out)
     }
 
@@ -163,8 +189,27 @@ impl ReviewDraft {
             reply: (!reply.is_empty()).then(|| reply.to_owned()),
             images: self.images.clone(),
             none: self.none,
+            marks: self.marks.clone(),
         }
     }
+}
+
+/// One of Mike's marks as `reviews.save` takes it.
+pub fn mark_json(mark: &crate::reducer::UserMark) -> Value {
+    let mut out = json!({
+        "n": mark.n,
+        "kind": mark.kind.name(),
+        "optionId": mark.option_id,
+        "shot": mark.shot,
+        "box": mark.bbox,
+    });
+    if !mark.path.is_empty() {
+        out["path"] = json!(mark.path);
+    }
+    if let Some(image) = &mark.image {
+        out["image"] = crate::inline_chips::image_json(image);
+    }
+    out
 }
 
 // ---------------------------------------------------------------- options and shots
@@ -190,6 +235,7 @@ impl ReviewOption {
                 title: None,
                 image: self.image.clone(),
                 media: None,
+                marks: Vec::new(),
             }]
         } else {
             self.shots.clone()
@@ -216,6 +262,15 @@ impl ReviewShot {
         self.media
             .as_ref()
             .filter(|m| m.media_type.starts_with("video/"))
+            .map(|m| m.path.as_str())
+    }
+
+    /// The sound to play, when the shot is one (MP3, M4A, AAC or WAV): its
+    /// image is then its waveform.
+    pub fn audio(&self) -> Option<&str> {
+        self.media
+            .as_ref()
+            .filter(|m| m.media_type.starts_with("audio/"))
             .map(|m| m.path.as_str())
     }
 
@@ -709,6 +764,48 @@ impl ReviewSession {
         let mut next = self.draft.clone();
         next.reply = (!text.is_empty()).then(|| text.to_owned());
         next.images = images;
+        self.edit(next)
+    }
+
+    /// The reply box's words and pictures, and which of Mike's marks still
+    /// have their chip in it: a mark whose chip was deleted goes.
+    pub fn set_reply_with_marks(
+        &mut self,
+        text: &str,
+        images: Vec<ImageRef>,
+        marks_kept: &[u32],
+    ) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let mut next = self.draft.clone();
+        next.reply = (!text.is_empty()).then(|| text.to_owned());
+        next.images = images;
+        next.marks.retain(|m| marks_kept.contains(&m.n));
+        self.edit(next)
+    }
+
+    /// One of Mike's marks, drawn on the canvas.
+    pub fn add_mark(&mut self, mark: crate::reducer::UserMark) -> bool {
+        if !self.editable() || self.draft.marks.len() >= crate::reducer::REVIEW_MARKS_MAX {
+            return false;
+        }
+        let mut next = self.draft.clone();
+        next.marks.push(mark);
+        self.edit(next)
+    }
+
+    /// A mark's cut-out, once the runner has it.
+    pub fn set_mark_image(&mut self, n: u32, image: ImageRef) -> bool {
+        if !self.editable() || !self.draft.marks.iter().any(|m| m.n == n) {
+            return false;
+        }
+        let mut next = self.draft.clone();
+        for m in &mut next.marks {
+            if m.n == n {
+                m.image = Some(image.clone());
+            }
+        }
         self.edit(next)
     }
 
@@ -1258,26 +1355,19 @@ impl GalleryLayout {
     }
 }
 
-/// Where a review's window opens (`ReviewWindowController.frame`): 90% of
-/// the screen, centred, so a border of the desktop shows round it; no bigger
-/// than `REVIEW_WINDOW_MOST` on a huge display, where 90% would be a wall of
-/// image. Beside the thread as a tab the images were too small to compare
-/// (Mike, 30 Oct).
-pub const REVIEW_WINDOW_MOST: (f64, f64) = (2400., 1500.);
+/// Where a review's window opens: all of the screen's room (inside the menu
+/// bar and Dock), as an ordinary window you can still move, resize and dock,
+/// not a full-screen Space. It used to be 90% with the desktop showing round
+/// it, capped on huge displays; Mike wanted the most room to compare in
+/// (25 Nov). Beside the thread as a tab the images were too small (30 Oct).
 pub const REVIEW_WINDOW_LEAST: (f64, f64) = (780., 650.);
 
 pub fn window_frame(visible: Rect) -> Rect {
-    let width = (visible.width * 0.9).min(REVIEW_WINDOW_MOST.0);
-    let height = (visible.height * 0.9).min(REVIEW_WINDOW_MOST.1);
-    let (mid_x, mid_y) = (
-        visible.x + visible.width / 2.,
-        visible.y + visible.height / 2.,
-    );
     Rect {
-        x: (mid_x - width / 2.).round(),
-        y: (mid_y - height / 2.).round(),
-        width: width.round(),
-        height: height.round(),
+        x: visible.x.round(),
+        y: visible.y.round(),
+        width: visible.width.round(),
+        height: visible.height.round(),
     }
 }
 
@@ -2062,6 +2152,7 @@ mod tests {
             title: title.map(str::to_owned),
             image: image(name),
             media: None,
+            marks: Vec::new(),
         }
     }
 
@@ -2199,7 +2290,7 @@ mod tests {
         .to_json();
         assert_eq!(
             none,
-            json!({ "notes": {}, "pickedIds": [], "images": [], "none": true })
+            json!({ "notes": {}, "pickedIds": [], "images": [], "none": true, "marks": [] })
         );
     }
 
@@ -2248,14 +2339,27 @@ mod tests {
             title: None,
             image: image("a"),
             media: Some(ImageRef::new("/a.mp4", "video/mp4")),
+            marks: Vec::new(),
         };
         let page = ReviewShot {
             title: None,
             image: image("p"),
             media: Some(ImageRef::new("/p/index.html", "text/html")),
+            marks: Vec::new(),
+        };
+        let sound = ReviewShot {
+            title: None,
+            image: image("s"),
+            media: Some(ImageRef::new("/bed.m4a", "audio/mp4")),
+            marks: Vec::new(),
         };
         assert_eq!((video.video(), video.page()), (Some("/a.mp4"), None));
         assert_eq!((page.video(), page.page()), (None, Some("/p/index.html")));
+        assert_eq!(
+            (sound.audio(), sound.video(), sound.page()),
+            (Some("/bed.m4a"), None, None)
+        );
+        assert_eq!((video.audio(), page.audio()), (None, None));
         assert_eq!(
             page.image.path, "/nonexistent/p.png",
             "the still stays the image, for thumbnails"
@@ -2867,29 +2971,21 @@ mod tests {
     }
 
     #[test]
-    fn the_window_opens_on_ninety_percent_of_the_screen_centred_and_capped() {
-        let laptop = window_frame(Rect {
+    fn the_window_opens_filling_the_screens_room() {
+        let laptop = Rect {
             x: 0.,
-            y: 0.,
+            y: 25.,
             width: 1512.,
-            height: 944.,
-        });
-        assert_eq!((laptop.width, laptop.height), (1361., 850.));
-        assert!(
-            (laptop.x + laptop.width / 2. - 756.).abs() <= 1.
-                && (laptop.y + laptop.height / 2. - 472.).abs() <= 1.
-        );
-        let huge = window_frame(Rect {
+            height: 919.,
+        };
+        assert_eq!(window_frame(laptop), laptop);
+        let huge = Rect {
             x: -1000.,
             y: 200.,
             width: 5120.,
             height: 2160.,
-        });
-        assert_eq!((huge.width, huge.height), REVIEW_WINDOW_MOST);
-        assert!(
-            (huge.x + huge.width / 2. - 1560.).abs() <= 1.
-                && (huge.y + huge.height / 2. - 1280.).abs() <= 1.
-        );
+        };
+        assert_eq!(window_frame(huge), huge, "no cap on a big display");
     }
 
     // The shot zoomed in, after ReviewWindowTests' stage tests. A phone's

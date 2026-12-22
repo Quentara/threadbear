@@ -2,6 +2,8 @@
 // file in step with it. Both sides ignore unknown fields, so extra internal
 // fields never leak out: summaries are built explicitly by toSummary().
 
+import type { WaitState } from './wait-state.ts';
+
 export const PROTOCOL_VERSION = 1;
 
 // cursor, opencode and grok run over ACP (adapters/acp/); each turns up as a
@@ -108,7 +110,15 @@ export type AccountUsage = {
 
 // A Codex login's free "Full reset" credits, each of which restores its
 // 5-hour and weekly limits at once. nextExpiresAt: the soonest one to expire.
-export type UsageResets = { available: number; nextExpiresAt?: string };
+// readAt: when this count was read, on whichever runner read it, so the
+// newest read wins wherever the login is signed in.
+export type UsageResets = { available: number; nextExpiresAt?: string; readAt?: string };
+
+// A usage reset worth using now (docs/protocol/settings.md, "Telling Mike
+// about resets"), worked out by reset-hint.ts alone. out: the login is out
+// of room. expiring: the soonest reset expires within 3 days and the week
+// is used enough that a reset buys something back.
+export type ResetHint = { why: 'out' | 'expiring'; available: number; nextExpiresAt?: string };
 
 export type Account = {
   id: string;
@@ -140,6 +150,9 @@ export type Account = {
   // not its 28-day sign-in. madeAt, when known, is when; loginEndsAt is
   // then a year on. The token itself never leaves the runner.
   yearToken?: { madeAt?: string };
+  // A usage reset worth using now (reset-hint.ts); absent when there's
+  // nothing to say.
+  resetHint?: ResetHint;
 };
 
 export type CliPolicy = 'auto' | 'notify' | 'off';
@@ -216,6 +229,11 @@ export type ArchivedBy = 'mike' | 'agent' | 'threadbear';
 // whether he needed to see the thread at all, from the Archive menu.
 export type ArchiveVerdict = 'worked' | 'didntWork' | 'notNeeded' | 'didntNeedToSee' | 'gladISaw' | 'notSure';
 export const ARCHIVE_VERDICTS: readonly ArchiveVerdict[] = ['worked', 'didntWork', 'notNeeded', 'didntNeedToSee', 'gladISaw', 'notSure'];
+// Mike's word as he brings a thread back out of the archive: the
+// quietInboxMine experiment archived it and he should have been shown it
+// (runner/inbox-guess.ts, docs/protocol/threads.md "Inbox guess").
+export type UnarchiveVerdict = 'shouldHaveShown';
+export const UNARCHIVE_VERDICTS: readonly UnarchiveVerdict[] = ['shouldHaveShown'];
 
 // What fills a thread's context, in Claude's own words (threads.contextUsage,
 // docs/protocol/threads.md "Context breakdown"). Rows are the CLI's /context rows:
@@ -258,6 +276,9 @@ export type ThreadSummary = {
   needs?: NeedsWho;
   asks?: OpenAsk[];
   asksSeq?: number;
+  // The agent said those asks wait until its own shell jobs end (end_turn's
+  // askWhen "jobsEnd"): while one runs the thread isn't waiting on Mike.
+  asksAfterJobs?: true;
   pendingReviews?: number;
   createdAt: string;
   updatedAt: string;
@@ -273,12 +294,22 @@ export type ThreadSummary = {
   awaitingApp?: { commit?: string; short?: string }; // waiting to hear the app restarted onto this commit (wait_for_app_restart), for the Updates panel
   woke?: { at: string; since?: string }; // woke from hibernating by itself, not looked at yet
   onOldRunner?: boolean; // finishing a turn on a runner that handed over (Handovers)
+  // What it's waiting on, worked out by the runner for every app to draw
+  // (docs/protocol/needs-you.md, "Wait state"; runner/src/wait-state.ts).
+  // Absent from runners before 23 Nov: apps fall back to their own rule.
+  waitState?: WaitState;
   archivedAt?: string;
   // Who archived it and, from the done card's Archive menu, the user's word
   // on how it went; only while archivedAt is set (Who archived a thread).
   archivedBy?: ArchivedBy;
   archiveVerdict?: ArchiveVerdict;
+  // Archived by the quietInboxMine experiment, as a model guessed Mike
+  // didn't need to see it: when, and the model's one-line why. Only while
+  // it's still archived by Threadbear (docs/protocol/threads.md, "Inbox guess").
+  quietlyArchived?: { at: string; why: string };
   starredAt?: string; // in the Starred section above the Inbox, unless archived
+  /** This thread coordinates the project; absent for ordinary threads. */
+  coordinatorProjectId?: string;
   preview: string;
   lastSeq: number;
   lastSeenSeq: number;
@@ -318,9 +349,6 @@ export type ThreadSummary = {
   // Mike's last message to it, one line, for the sidebar's "You: ..."
   // (docs/protocol/threads.md, "What Mike last asked"). Absent until he's sent one.
   asked?: string;
-  // His first message to it, one line of up to 200 chars, for the Feed's
-  // card (docs/protocol/threads.md, "What Mike first asked"). It stays once set.
-  request?: string;
   // The librarian's search words for it, space-separated (docs/protocol/threads.md,
   // "Search"): searches match them as well as the title and preview.
   keywords?: string;
@@ -687,8 +715,10 @@ export type BackgroundTask = {
 // card it left open isn't his to answer yet (docs/protocol/needs-you.md, "Needs you";
 // Mike, 2 Nov). Shells and monitors don't count: one is often a watcher
 // waiting for Mike to do what he was asked, as with the SD card on 1 Nov.
-export function agentsStillWorking(tasks: BackgroundTask[] | undefined): boolean {
-  return Boolean(tasks?.some((t) => t.kind === 'agent' || t.kind === 'other'));
+// A shell counts only when the agent said its asks wait for its jobs
+// (`afterJobs`: end_turn's askWhen "jobsEnd", the summary's asksAfterJobs).
+export function agentsStillWorking(tasks: BackgroundTask[] | undefined, afterJobs = false): boolean {
+  return Boolean(tasks?.some((t) => t.kind === 'agent' || t.kind === 'other' || (afterJobs && t.kind === 'shell')));
 }
 
 // "2 sub-agents, 1 shell job in the background" for tb list's flags; '' with none.
@@ -794,12 +824,28 @@ export type CodexTurnUsage = {
 // images: pictures pasted into the reply, each placed by a [Picture N] marker
 // in reply, as a message's are (Mike, 17 Nov: a picture pasted in the review
 // window went in as its file path).
-export type ReviewDraft = { pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; images?: ImageRef[]; none?: true };
+// marks: Mike's own marks on the pictures,
+// each placed by a [Mark N] marker in reply.
+export type ReviewDraft = { pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; images?: ImageRef[]; none?: true; marks?: ReviewUserMark[] };
+
+// Marks on a picture (docs/protocol/events.md
+// "Marks: the canvas"). box: x0, y0, x1, y1 as fractions of the picture
+// from its top left. An agent's mark rides on its shot; Mike's on the draft,
+// naming its option and shot (0-based), with the stroke he drew and a
+// cut-out of the picture there (image), kept as reply pictures are.
+export type MarkBox = [number, number, number, number];
+export type ReviewMarkKind = 'circle' | 'underline' | 'highlight' | 'arrow';
+export type ReviewMarkInk = 'yellow' | 'green' | 'rose';
+export type AgentMark = { kind: ReviewMarkKind; box: MarkBox; note?: string; ink?: ReviewMarkInk };
+export type ReviewUserMarkKind = 'circle' | 'highlight' | 'pin';
+export type ReviewUserMark = { n: number; kind: ReviewUserMarkKind; optionId: string; shot: number; box: MarkBox; path?: [number, number][]; image?: ImageRef };
 
 // One picture of an option: its first, or another screen or state of it.
-// media: a video (video/mp4, video/quicktime) or page (text/html) the
-// window plays or shows in place of image, which is then its still.
-export type ReviewShot = { title?: string; image: ImageRef; media?: ImageRef };
+// media: a video (video/mp4, video/quicktime), sound (audio/mpeg, audio/mp4,
+// audio/aac, audio/wav) or page (text/html) the window plays or shows in
+// place of image, which is then its still (a sound's waveform).
+// marks: the agent's marks on it.
+export type ReviewShot = { title?: string; image: ImageRef; media?: ImageRef; marks?: AgentMark[] };
 
 export type DesignReview = {
   id: string;
@@ -858,7 +904,7 @@ export type EventBody =
   | { type: 'button.updated'; button: ReplyButton }
   // origin is set only on messages the runner sent by itself (the resume
   // after a restart).
-  | { type: 'user.message'; text: string; images: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number }
+  | { type: 'user.message'; text: string; images: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; sentAs?: string }
   // summary: the turn's summary, written by the runner from end_turn
   // givesWay: the turn's summary, with bullet replies off: any message of
   // the turn is the reply over it, however short
@@ -918,6 +964,10 @@ export type EventBody =
       asks?: Ask[];
       // With needs "nothing": end_turn's suggested follow-ups.
       next?: string[];
+      // "one" when the follow-ups are mutually exclusive directions to choose between; absent means "any" (multi-pick).
+      nextPick?: 'one';
+      // Index into `next` of the agent's recommendation when nextPick is "one".
+      nextSuggested?: number;
       needsFrom?: 'tool' | 'text';
       // Review by another lab: what the reviewer found so far and what the
       // agent did about each, on the turn that answered them
@@ -925,7 +975,7 @@ export type EventBody =
       review?: LabReviewLedger;
     }
   // The ticks on a card of asks, the whole set each time. Outside any turn.
-  | { type: 'asks.ticked'; asksSeq: number; ticked: number[] }
+  | { type: 'asks.ticked'; asksSeq: number; ticked: number[]; resolved?: number[] }
   // wake: a background task's notification that went into the running
   // turn, which opens a turn that's had its end_turn again (needs.ts,
   // takenEndTurn).
@@ -977,7 +1027,7 @@ export type NeedsWho = 'you' | 'nothing';
 // (suggested, an index into options) marked; he can always write his own.
 // optionNotes: with one reply, what each option does if Mike picks it, in
 // the options' order ("" for none); the card draws them under the labels.
-export type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[] };
+export type Ask = { action: string; taskId?: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[] };
 // Somewhere to go to do or judge an ask: a web page, or a file or folder
 // on this Mac (an absolute or ~ path). The app shows each as a button.
 export type AskLink = { title: string; url: string };
@@ -1044,6 +1094,9 @@ export type Schedule = {
   model?: string;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;
+  // Each thread it starts begins starred (the Starred section above the
+  // Inbox). Only for one that starts a new thread each time.
+  starThreads?: boolean;
   // Set by the runner when there's no permissionMode: the mode its runs start
   // with, this runner's default (runner.json's defaults.permissionMode, else
   // full). Absent for another runner's schedule, whose default isn't known

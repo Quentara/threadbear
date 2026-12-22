@@ -160,6 +160,10 @@ impl Threadbear {
         if let Some(title) = self.render_project_header_title(cx) {
             return title;
         }
+        // An archived session's (archive_search.rs).
+        if let Some(title) = self.render_archive_header_title(cx) {
+            return title;
+        }
         let Some(thread) = self
             .open_thread()
             .cloned()
@@ -542,6 +546,12 @@ impl Threadbear {
             .open_thread()
             .cloned()
             .filter(|_| self.home_page().is_none() && self.projects.open.is_none());
+        let coordinator = self
+            .projects
+            .open
+            .is_some()
+            .then(|| self.render_coordinator_bar(cx))
+            .flatten();
         let back = self.render_history_button(true, cx);
         let forward = self.render_history_button(false, cx);
         let share = thread
@@ -555,6 +565,7 @@ impl Threadbear {
         h_flex()
             .flex_none()
             .items_center()
+            .children(coordinator)
             .child(back)
             .child(forward)
             .children(share)
@@ -782,7 +793,9 @@ impl Threadbear {
                     "arrow.triangle.2.circlepath",
                     "Make a new link. The old one stops working.",
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_share(id_for_new.clone(), "link", true, cx)
+                        if !this.share_busy {
+                            this.set_share(id_for_new.clone(), "link", true, cx)
+                        }
                     }),
                     cx,
                 ))
@@ -914,6 +927,11 @@ impl Threadbear {
         new_link: bool,
         cx: &mut Context<Self>,
     ) {
+        // One at a time: a second New link while the first is on its way
+        // made two, and the link shown first stopped working.
+        if self.share_busy {
+            return;
+        }
         let client = self.client.clone();
         let params = json!({ "threadId": id, "access": access, "newLink": new_link });
         self.share_busy = true;
@@ -924,9 +942,11 @@ impl Threadbear {
                 this.share_busy = false;
                 match res {
                     Ok(v) => {
+                        // Another runner's thread stays that runner's,
+                        // shared (the relay answers for it; 23 Nov review).
                         if let Ok(t) = serde_json::from_value::<ThreadSummary>(v["thread"].clone())
                         {
-                            this.threads.insert(t.id.clone(), std::sync::Arc::new(t));
+                            this.store_reply_summary(t);
                         }
                     }
                     Err(e) => this.show_error(e.message, cx),
@@ -1526,8 +1546,10 @@ impl Threadbear {
         // and the line would blame the new login.
         let failed_on_limit = thread.status == "error"
             && self.failed_on_account.get(&thread.id) == Some(&thread.account_id)
+            // This thread's own turn: a box in a panel of its own isn't the
+            // main panel's thread.
             && self
-                .latest_completion(cx)
+                .completion_for(&thread.id, cx)
                 .is_some_and(|c| c.error_kind == Some(TurnErrorKind::UsageLimit));
         // A pinned thread at its limit waits for its own login too.
         let waiting = thread.waiting_for_room_until_ms();
@@ -1629,24 +1651,57 @@ impl Threadbear {
     /// again until the runner answers; the runner's reading after the reset
     /// lifts the block, and a thread waiting for room carries on by itself.
     pub(crate) fn use_reset(&mut self, account: String, cx: &mut Context<Self>) {
-        if !self.resetting.insert(account.clone()) {
+        self.use_reset_on(None, account, cx);
+    }
+
+    /// Use a reset for one of `runner`'s logins (a remote thread's login
+    /// list), or this Mac's with None. This Mac's runner spends it on its own
+    /// login of the same email if it has one (one subscription), else on
+    /// that runner through Convex. The key it spins under is
+    /// `reset_key`'s.
+    pub(crate) fn use_reset_on(
+        &mut self,
+        runner: Option<String>,
+        account: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = reset_key(runner.as_deref(), &account);
+        if !self.resetting.insert(key.clone()) {
             return;
         }
         cx.notify();
         let client = self.client.clone();
+        let mut params = json!({ "accountId": account });
+        if let Some(runner) = &runner {
+            params["runnerId"] = json!(runner);
+        }
         cx.spawn(async move |this, cx| {
-            let res = call(client, "accounts.useReset", json!({ "accountId": account })).await;
+            let res = call(client, "accounts.useReset", params).await;
             this.update(cx, |t, cx| {
-                t.resetting.remove(&account);
-                let name =
-                    threadbear_core::logins::short_account_name(&account, &t.logins.accounts);
+                t.resetting.remove(&key);
+                let logins = match runner.as_deref() {
+                    Some(r) => t.remote.logins.get(r).unwrap_or(&t.logins),
+                    None => &t.logins,
+                };
+                let name = threadbear_core::logins::short_account_name(&account, &logins.accounts);
                 match res {
                     Ok(v) => {
                         // The login as the runner has it after the reset, so
                         // the box goes now rather than with the next
-                        // accounts.updated (up to 5 s later).
-                        if v["account"].is_object() {
-                            t.logins.replace_account(&v["account"]);
+                        // accounts.updated (up to 5 s later). Another
+                        // runner's list is read again instead: the answer
+                        // may be this Mac's twin of that login.
+                        match runner.clone() {
+                            Some(r) => {
+                                if v["account"].is_object() {
+                                    t.logins.replace_same_login(&v["account"]);
+                                }
+                                t.load_remote_logins(r, cx);
+                            }
+                            None if v["account"].is_object() => {
+                                t.logins.replace_account(&v["account"]);
+                            }
+                            None => {}
                         }
                         match v["outcome"].as_str() {
                             Some("reset") | Some("alreadyRedeemed") => {
@@ -1673,6 +1728,11 @@ impl Threadbear {
             .ok();
         })
         .detach();
+    }
+
+    /// Whether a Use a reset is on its way for this login (`use_reset_on`).
+    pub(crate) fn resetting_login(&self, runner: Option<&str>, account: &str) -> bool {
+        self.resetting.contains(&reset_key(runner, account))
     }
 
     /// The Usage panel's Find work for it (`accounts.findWork`): the runner
@@ -1704,7 +1764,7 @@ impl Threadbear {
                             >(v["thread"].clone())
                             {
                                 if thread.id == id {
-                                    t.threads.insert(id.clone(), std::sync::Arc::new(thread));
+                                    t.store_reply_summary(thread);
                                 }
                             }
                             // Not from inside this update: opening needs the
@@ -2056,25 +2116,11 @@ impl Threadbear {
         }
     }
 
-    /// A pinned thread's auth failure belongs to its own pane, even while a
-    /// different thread is open in the main panel.
+    /// A thread's last turn's end, from its own pane: a pinned thread's auth
+    /// failure, limit or refusal belongs to it, even while a different
+    /// thread is open in the main panel.
     fn completion_for(&self, thread: &str, cx: &App) -> Option<TurnCompletion> {
         let pane = self.pane_for(thread, cx)?;
-        let p = pane.read(cx);
-        p.feed
-            .model()
-            .rows()
-            .iter()
-            .rev()
-            .take(40)
-            .find_map(|row| match &row.content {
-                RowContent::Footer(c) => Some(c.clone()),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn latest_completion(&self, cx: &App) -> Option<TurnCompletion> {
-        let pane = self.pane.as_ref()?;
         let p = pane.read(cx);
         p.feed
             .model()
@@ -2098,7 +2144,7 @@ impl Threadbear {
         if thread.status != "error" || thread.provider != "claude" {
             return None;
         }
-        let completion = self.latest_completion(cx)?;
+        let completion = self.completion_for(&thread.id, cx)?;
         if completion.outcome != TurnOutcome::Failed {
             return None;
         }
@@ -2134,12 +2180,10 @@ impl Threadbear {
         cx: &App,
     ) -> Option<AnyElement> {
         let t = app.read(cx);
-        let thread = t
-            .threads
-            .get(thread_id)
-            .filter(|_| t.selected.as_deref() == Some(thread_id))?;
+        // Any box's own thread, in the main panel or one of its own.
+        let thread = t.threads.get(thread_id)?;
         let (account, title) = t.refusal_target(thread, cx)?;
-        let continuing = t.continuing_refusal.as_deref() == Some(thread_id);
+        let continuing = t.continuing_refusal.contains(thread_id);
         Some(Self::render_refusal_offer(
             app.downgrade(),
             thread_id.to_owned(),
@@ -2220,10 +2264,9 @@ impl Threadbear {
         account: String,
         cx: &mut Context<Self>,
     ) {
-        if self.continuing_refusal.as_deref() == Some(thread.as_str()) {
+        if !self.continuing_refusal.insert(thread.clone()) {
             return;
         }
-        self.continuing_refusal = Some(thread.clone());
         cx.notify();
         let client = self.client.clone();
         // The runner it's shown on, as every send says it (thread.rs, Daybreak 113).
@@ -2237,7 +2280,7 @@ impl Threadbear {
                 Err(e) => Err(e.clone()),
             };
             this.update(cx, |this, cx| {
-                this.continuing_refusal = None;
+                this.continuing_refusal.remove(&thread);
                 if let Err(e) = sent {
                     this.show_error(e.message, cx);
                 }
@@ -2368,7 +2411,7 @@ impl Threadbear {
                         if let Ok(t) = serde_json::from_value::<ThreadSummary>(v["thread"].clone())
                         {
                             let id = t.id.clone();
-                            this.threads.insert(t.id.clone(), std::sync::Arc::new(t));
+                            this.store_reply_summary(t);
                             this.open(id, window, cx);
                         }
                     }
@@ -2715,6 +2758,15 @@ fn send_failed_text(what: &str, title: &str, unanswered: bool) -> String {
         format!("{what} Your message to {name} hasn't shown up there, so it's back in its box. It may still arrive: look before sending it again.")
     } else {
         format!("{what} Your message to {name} wasn't sent. It's back in its box.")
+    }
+}
+
+/// What a Use a reset spins under: the login's id on this Mac's runner,
+/// `runner/id` on another's, as the same id there is another login.
+pub(crate) fn reset_key(runner: Option<&str>, account: &str) -> String {
+    match runner {
+        Some(runner) => format!("{runner}/{account}"),
+        None => account.to_owned(),
     }
 }
 

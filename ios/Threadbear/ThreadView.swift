@@ -24,6 +24,8 @@ struct ThreadView: View {
     @State private var gone: [WaitingSend] = []
     @State private var hibernateTarget: PhoneThread?
     @State private var renameTarget: PhoneThread?
+    /// The share sheet (sharing by link) is open.
+    @State private var shareShown = false
     @State private var markedSeen = false
     /// The oldest seq when "Load earlier" was tapped, until older messages
     /// arrive (the oldest seq changes) or the runner says it couldn't.
@@ -119,6 +121,10 @@ struct ThreadView: View {
         }
         .hibernateDialog(for: $hibernateTarget, leaving: { dismiss() })
         .renameDialog(for: $renameTarget)
+        .sheet(isPresented: $shareShown) {
+            // The live row, so the sheet follows the runner's answer.
+            if let thread = detail?.thread { ShareThreadSheet(thread: model.shown(thread)) }
+        }
         // model.connection in each id: a fresh Convex client after the app
         // comes back from the background, so these follow it, not the old one.
         .task(id: "\(threadId):\(model.connection)") { await follow() }
@@ -127,6 +133,12 @@ struct ThreadView: View {
         .task {
             if model.isFake, ProcessInfo.processInfo.arguments.contains("-ThreadbearReview") {
                 designReviewShown = DesignReviewTarget(id: "sample-review")
+            }
+            // For sim-shots.sh: the share sheet open, the thread shared.
+            if model.isFake, ProcessInfo.processInfo.arguments.contains("-ThreadbearShare") {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                if let thread = detail?.thread, thread.share?.isOn != true { model.share(thread, .on) }
+                shareShown = true
             }
             // For sim-shots.sh: a reply box with something typed in.
             if let text = model.draftText {
@@ -218,10 +230,14 @@ struct ThreadView: View {
                             // Its own state per question: a tapped button doesn't carry over to the next.
                             .id(pending.id)
                             .transition(Juice.cardGoes)
-                    } else if thread.isBusy || thread.working != nil {
+                    } else if thread.isBusy || (thread.working != nil && !asksShowing(thread)) {
                         WorkingLine(text: thread.working)
                             .id("working:\(thread.status == .running)")
                     } else if let asks = thread.asks, !asks.isEmpty, showsAsks(thread) {
+                        // A finished turn's card shows while its sub-agents
+                        // still work, with their line above it, as on the Mac.
+                        // The working line alone hid it on 26 Nov.
+                        if let working = thread.working { WorkingLine(text: working) }
                         AsksCard(asks: asks, picks: $picks, busy: sendingCard) {
                             sendCard(thread, lastSeq: messages.last?.seq)
                         }
@@ -237,10 +253,11 @@ struct ThreadView: View {
                     } else if isDone(thread, messages: messages) {
                         // Ticked follow-ups go from the card's Send on their
                         // own; anything typed stays in the box for later.
-                        DoneCard(next: thread.next ?? [], looseEnds: thread.looseEnds ?? [], openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard) {
+                        // Already archived, its button takes it back to the inbox (26 Nov).
+                        DoneCard(next: thread.next ?? [], nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [], openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
                             sendCard(thread, lastSeq: messages.last?.seq)
                         } archive: {
-                            archive()
+                            if thread.archivedAt != nil { change(.unarchive) } else { archive() }
                         }
                         .onChange(of: messages.last?.seq, initial: true) {
                             // A new reply's card starts with nothing ticked.
@@ -492,6 +509,15 @@ struct ThreadView: View {
                 }
                 Section {
                     Button { renameTarget = thread } label: { Label("Rename…", systemImage: "pencil") }
+                    if model.canShare {
+                        Button { shareShown = true } label: {
+                            if thread.share?.isOn == true {
+                                Label("Shared by Link…", systemImage: "link")
+                            } else {
+                                Label("Share…", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    }
                     // To point another thread at this one: pasted into a
                     // message here or on the Mac, it goes in as a link to it.
                     Button { UIPasteboard.general.string = thread.threadId } label: { Label("Copy Thread ID", systemImage: "number") }
@@ -645,9 +671,16 @@ struct ThreadView: View {
         nothingOnItsWay && (answeredAsks == nil || answeredAsks != thread.asksSeq)
     }
 
+    /// An idle thread's card of asks is up (its sub-agents may still be working).
+    private func asksShowing(_ thread: PhoneThread) -> Bool {
+        !(thread.asks ?? []).isEmpty && showsAsks(thread)
+    }
+
     /// A finished turn that needs nothing from Mike: the done card's place.
     private func isDone(_ thread: PhoneThread, messages: [PhoneMessage]) -> Bool {
         thread.status == .idle && !thread.needsYou && thread.archivedAt == nil && thread.working == nil
+            // Waiting on its own work isn't done, as on the Mac.
+            && thread.wait?.section != .running
             && Turns.lastShown(messages)?.role == .assistant && nothingOnItsWay
             && (answeredDone == nil || answeredDone != messages.last?.seq)
     }
@@ -655,8 +688,9 @@ struct ThreadView: View {
     /// Which card is showing, so it's only that changing that animates.
     private func cardShowing(_ thread: PhoneThread, messages: [PhoneMessage]) -> String {
         if let pending = thread.pendingApproval { return pending.id }
-        if thread.isBusy || thread.working != nil { return "working" }
-        if !(thread.asks ?? []).isEmpty, showsAsks(thread) { return "asks" }
+        if thread.isBusy { return "working" }
+        if asksShowing(thread) { return "asks" }
+        if thread.working != nil { return "working" }
         return isDone(thread, messages: messages) ? "done" : "none"
     }
 
@@ -1235,12 +1269,8 @@ struct MarkdownText: View {
                 line(text)
             }
             .padding(.leading, CGFloat(depth) * 18)
-        case let .code(text):
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(text).font(.system(.footnote, design: .monospaced)).padding(10)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        case let .code(text, language):
+            CodeBlockView(code: text, language: language)
         case let .rich(kind, source):
             RichBlockView(kind: kind, source: source)
         case let .draft(draft):

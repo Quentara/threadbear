@@ -36,7 +36,9 @@ Built 28 Oct 2026 (thread 66935d23).
   its tile an orange dot while it's low on memory or disk. The sidebar and rail
   read `phone:wakes`, not the schedules. On a phone the rail is a tab bar, with Runners and Usage under
   More. The pencil beside the search starts a thread (`/new`, `phone:create`)
-  on the runner's default folder and login. And a
+  on the runner's default folder, with a model and effort picker (since 26
+  Nov; `web/src/new-thread-choices.ts`, a port of the iPhone's
+  `NewThreadChoices`) listing the models its runner has logins for. And a
   thread whose finished turns fold to "Worked for 4m 12s" and the reply
   (`web/src/turns.ts`, a port of the iPhone's `Turns.fold`), with the
   pending approval, the end_turn card of asks or the done card's
@@ -62,11 +64,15 @@ Built 28 Oct 2026 (thread 66935d23).
 ## Sharing
 
 A thread can be shared by link (docs/protocol/runners.md, "Sharing"): from the
-share button beside the Mac app's ... menu, or from the website, where
+share button beside the Mac app's ... menu, Share… in a thread's menu in the
+iPhone and Android apps, or from the website, where
 Mike's own thread page and the shared page (when he's signed in) have a
 Share button: Share with a link, Copy, Stop sharing, and on his thread
 page New link. Those queue a `share` command (`phone:share`) the runner
-applies, as the Mac's button does. Built 28-29 Oct 2026 (thread ec75fe8b,
+applies, as the Mac's button does. The phones (since 22 Nov:
+`ios/Threadbear/ShareThreadSheet.swift`, Android's `ShareThreadSheet.kt`)
+add the system share sheet to Copy, and build the link from `phone:me`'s
+`site`. Built 28-29 Oct 2026 (thread ec75fe8b,
 backend APIs 7 and 8).
 
 The link is `<site>/s/<slug>`, a page with no sign-in (`web/src/share.tsx`),
@@ -146,7 +152,7 @@ clicked through from a page laid over a hidden frame.
 
 From a terminal, by someone logged in to the Convex team:
 
-    npm run web:sign-in                  # Chrome on this Mac, prod, 90 days
+    npm run web:sign-in                  # the default browser, prod, 90 days
     npm run web:sign-in -- --qr          # a QR code for another device
     npm run web:sign-in -- --dev         # the dev deployment's site
     npm run web:sign-in -- --local       # Vite on localhost:5181, dev data
@@ -185,4 +191,5 @@ checkout's in for the upload and delete it after.
 - Signing in from a browser without the Mac to hand (e.g. approve a new
   browser from the iPhone app). A QR code for another device's browser is
   still `npm run web:sign-in -- --qr`.
-- Sharing from the iPhone app or an agent's tools.
+- Sharing from an agent's tools (the iPhone and Android apps have it,
+  from a thread's menu).

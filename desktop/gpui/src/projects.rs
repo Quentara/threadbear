@@ -23,7 +23,6 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use threadbear_core::inbox::{Project as Membership, ThreadSummary};
 use threadbear_core::projects::{self as rules, Project, TextField, Update};
 
@@ -47,9 +46,6 @@ pub(crate) struct ProjectsState {
     pub(crate) archived_open: bool,
     /// How many archived threads each project shows in the sidebar.
     pub(crate) archived_shown: HashMap<String, usize>,
-    /// The folded rows that are open (the projectDecisions experiment), by
-    /// project id or `rules::UNFILED_ID`, kept between launches.
-    pub(crate) open_rows: HashSet<String>,
     /// What's under the pointer in the project views (a heading, a card, a
     /// page's row), for their hover looks.
     pub(crate) hovered: Option<String>,
@@ -62,12 +58,6 @@ pub(crate) struct ProjectsState {
     pub(crate) list_far: std::rc::Rc<crate::far_rows::FarRows>,
     pub(crate) home_scroll: ScrollHandle,
     pub(crate) page_scroll: ScrollHandle,
-    /// Answers sent from a project's page that their threads haven't taken
-    /// yet, by thread (`decisionSends`).
-    pub(crate) decision_sends: HashMap<String, crate::project_decisions::DecisionSend>,
-    /// Each decision's card on a project's page, by thread: what's picked on
-    /// it (project_decisions.rs).
-    pub(crate) decision_cards: HashMap<String, Entity<crate::project_decisions::DecisionCard>>,
     /// `pane_thread`'s answer on a project's page, by project, until the app
     /// next changes (the observer in app.rs clears it): the dock and the rail
     /// ask several times a frame, and finding it reads each of the project's
@@ -76,14 +66,6 @@ pub(crate) struct ProjectsState {
     /// Each picture icon's blurred copy for its card's backdrop, by path;
     /// None while it's being made or when it can't be (projects_page.rs).
     pub(crate) backdrops: HashMap<String, Option<std::sync::Arc<Image>>>,
-    /// The tab last picked on each project's page, kept while the app runs,
-    /// and the one each opened on this visit (`projectTabsPicked`,
-    /// `projectTabsOpenedOn`; project_page.rs).
-    pub(crate) tabs_picked: HashMap<String, rules::ProjectTab>,
-    pub(crate) tabs_opened_on: HashMap<String, rules::ProjectTab>,
-    /// The page the last visit was to, so a new visit (opened from the list,
-    /// Back, a link) works out again which tab it opens on.
-    pub(crate) tab_visit: Option<String>,
 }
 
 /// The title field on a project's page, for that project.
@@ -98,16 +80,9 @@ pub(crate) struct Editing {
     pub(crate) project: String,
     pub(crate) field: TextField,
     pub(crate) input: Entity<TextareaState>,
+    pub(crate) baseline: String,
+    pub(crate) saving: bool,
     _events: Subscription,
-}
-
-impl ProjectsState {
-    pub(crate) fn new(open_rows: Option<&[String]>) -> Self {
-        ProjectsState {
-            open_rows: open_rows.unwrap_or_default().iter().cloned().collect(),
-            ..Default::default()
-        }
-    }
 }
 
 /// What a project menu's line does (`MenuAction::Project`).
@@ -166,6 +141,12 @@ impl Threadbear {
         let Some(project) = self.open_project() else {
             return self.open_thread().cloned();
         };
+        if let Some(coordinator) = self.coordinator_for_project(&project.id) {
+            return self
+                .threads
+                .get(&coordinator.thread_id)
+                .map(|t| (**t).clone());
+        }
         if let Some((id, made)) = self.projects.pane_cache.borrow().as_ref() {
             if *id == project.id {
                 return made.clone();
@@ -208,15 +189,6 @@ impl Threadbear {
         made
     }
 
-    /// The projectDecisions experiment is on for this Mac's runner (its hello
-    /// lists it): the Projects page gathers each project's open cards of asks.
-    pub(crate) fn project_decisions_on(&self) -> bool {
-        self.remote
-            .experiments
-            .iter()
-            .any(|e| e == "projectDecisions")
-    }
-
     fn replace_project(&mut self, project: Project) {
         match self.projects.list.iter_mut().find(|p| p.id == project.id) {
             Some(slot) => *slot = project,
@@ -232,6 +204,7 @@ impl Threadbear {
         }
         if self.projects.open.as_deref() != Some(id) {
             self.projects.editing = None;
+            self.refresh_task_board(id, cx);
         }
         self.projects.open = Some(id.to_owned());
         self.shows_home = false;
@@ -780,14 +753,9 @@ impl Threadbear {
             this.update(cx, |this, cx| {
                 match res {
                     Ok(v) => {
-                        if let Ok(mut t) =
-                            serde_json::from_value::<ThreadSummary>(v["thread"].clone())
+                        if let Ok(t) = serde_json::from_value::<ThreadSummary>(v["thread"].clone())
                         {
-                            t.runner_id = this
-                                .threads
-                                .get(&t.id)
-                                .and_then(|old| old.runner_id.clone());
-                            this.threads.insert(t.id.clone(), std::sync::Arc::new(t));
+                            this.store_reply_summary(t);
                         }
                     }
                     Err(e) => {
@@ -1207,7 +1175,7 @@ impl Threadbear {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(rows.0, rows.1)
-                .default_value(text)
+                .default_value(text.clone())
         });
         // Changes not yet saved (they're saved with Save, not as typed): an
         // update's restart waits for them.
@@ -1227,6 +1195,8 @@ impl Threadbear {
             project: id.to_owned(),
             field,
             input,
+            baseline: text,
+            saving: false,
             _events: events,
         });
         cx.notify();
@@ -1239,20 +1209,140 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editing) = self.projects.editing.take() else {
+        let Some(editing) = self.projects.editing.as_ref() else {
             return;
         };
-        let _ = window;
-        if save {
-            let draft = editing.input.read(cx).value().to_string();
-            if self
-                .project(&editing.project)
-                .is_some_and(|p| editing.field.text(p) != draft)
-            {
-                self.update_project(&editing.project, editing.field.update(draft), cx);
-            }
+        if editing.saving {
+            return;
         }
+        let draft = editing.input.read(cx).value().to_string();
+        if !save || draft == editing.baseline {
+            self.projects.editing = None;
+            cx.notify();
+            return;
+        }
+        // The current version is shown under the draft. Only its explicit
+        // review action may advance the comparison used by the next save.
+        if self
+            .project(&editing.project)
+            .is_some_and(|p| editing.field.text(p) != editing.baseline)
+        {
+            cx.notify();
+            return;
+        }
+        let (project, field, baseline, input) = (
+            editing.project.clone(),
+            editing.field,
+            editing.baseline.clone(),
+            editing.input.clone(),
+        );
+        let mut params = field.update(draft.clone()).params(&project);
+        params["ifUnchanged"] = json!({field.title().to_lowercase():baseline});
+        if let Some(editing) = self.projects.editing.as_mut() {
+            editing.saving = true;
+        }
+        let client = self.client.clone();
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = call(client.clone(), "projects.update", params).await;
+            // The update notification can race the failed save. Read the
+            // current version so the editor can show exactly what changed.
+            let current = if result.is_err() {
+                call(client, "projects.get", json!({"projectId":project}))
+                    .await
+                    .ok()
+                    .and_then(|v| Project::decode(&v["project"]))
+            } else {
+                None
+            };
+            this.update_in(cx, |this, _, cx| {
+                if let Some(project) = current {
+                    this.replace_project(project);
+                }
+                let still_editing = this
+                    .projects
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| e.input == input);
+                match result {
+                    Ok(value) => {
+                        if let Some(project) = Project::decode(&value["project"]) {
+                            this.replace_project(project);
+                            this.clear_project_edit_error();
+                            if still_editing {
+                                if input.read(cx).value().as_ref() == draft.as_str() {
+                                    this.projects.editing = None;
+                                } else if let Some(editing) = this.projects.editing.as_mut() {
+                                    editing.baseline = draft;
+                                    editing.saving = false;
+                                }
+                            }
+                        } else {
+                            if let Some(editing) = this.projects.editing.as_mut().filter(|e| e.input == input) {
+                                editing.saving = false;
+                            }
+                            this.show_error("The runner did not confirm the project update. Your text is still in the editor.".to_owned(), cx);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(editing) = this.projects.editing.as_mut().filter(|e| e.input == input) {
+                            editing.saving = false;
+                        }
+                        this.show_error(
+                            format!("{} Your text is still in the editor.", error.message),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn review_project_text(
+        &mut self,
+        project: &str,
+        field: TextField,
+        reviewed: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .project(project)
+            .is_some_and(|p| field.text(p) == reviewed)
+        {
+            self.show_error(
+                "The saved text changed again. Review its newest version before saving.".to_owned(),
+                cx,
+            );
+            return;
+        }
+        let Some(editing) = self
+            .projects
+            .editing
+            .as_mut()
+            .filter(|e| e.project == project && e.field == field && !e.saving)
+        else {
+            return;
+        };
+        editing.baseline = reviewed;
+        editing
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
+        crate::web_panels::keyboard_to_app(window);
+        self.clear_project_edit_error();
+        cx.notify();
+    }
+
+    fn clear_project_edit_error(&mut self) {
+        if self.error_message.as_deref().is_some_and(|text| {
+            text.ends_with("Your text is still in the editor.")
+                || text == "The saved text changed again. Review its newest version before saving."
+        }) {
+            self.error_message = None;
+        }
     }
 
     // ---- For the specs ----
@@ -1274,8 +1364,6 @@ impl Threadbear {
             "title": project.title,
             "parent": project.parent_id.as_deref().and_then(|p| self.project(p)).map(|p| p.title.clone()),
             "parts": sections.parts_of(&project.id).iter().map(|s| s.project.title.clone()).collect::<Vec<_>>(),
-            // The tab showing, while the page is in tabs (projectDecisions).
-            "tab": self.project_decisions_on().then(|| self.project_tab(&project.id).name()),
             "folders": project.folders,
             "threads": threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
             "patches": rules::patches_across(project, &threads).iter().map(|(p, _)| p.id.clone()).collect::<Vec<_>>(),
@@ -1328,7 +1416,7 @@ pub(crate) fn project_icon(
         // The letter stands in if the file can't be read (a project on
         // another Mac's disk, or a picture this app can't draw).
         let fallback = letter_tile;
-        return img(PathBuf::from(path))
+        return img(crate::fit_picture::icon_source(&path))
             .size(px(size))
             .flex_none()
             .rounded(px(size * 0.22))

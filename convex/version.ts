@@ -469,9 +469,44 @@
 // 96: a threadIndex row (sync:setThreadIndex) takes `request`, Mike's first
 //    message to the thread as one line (docs/protocol/threads.md, "What Mike first
 //    asked"), for the Mac's Feed of another runner's threads. A runner sends
-//    it only to a backend of 96 or later.
+//    it only to a backend of 96 or later. The Feed was taken out on 23 Nov
+//    2026 and runners from then don't send it; the backend still takes it.
 // 97: an owned schedule can carry `provider`, with poolId: the kind of
 //    login a pool of several kinds starts its threads on, as the Mac's
 //    picker had it. A runner sends it only to a backend of 97 or later; an
 //    older runner starts the thread on the model's kind.
-export const API_VERSION = 97;
+// 98: a runner's own message row (origin "runner") can carry `wakeReason`,
+//    why it sent it in a few words ("Codex answered"), and phone:messages,
+//    relay:remoteTail and relay:remoteMessages pass it on, so the phones,
+//    the website and another Mac head its quiet note as the Mac does ("Sent
+//    by the runner: codex answered"). A runner sends it only to a backend of
+//    98 or later.
+// 99: thread rows and threadIndex rows can carry `waitState`, what the
+//    thread is waiting on, worked out by its runner (docs/protocol/needs-you.md,
+//    "Wait state"), so the phone, the website and another Mac draw the same
+//    sections as the runner's own Mac. A thread waiting on its own work
+//    (onThreads, landing, appRestart) is in view "inbox" though hibernating.
+//    A runner sends it only to a backend of 99 or later. An older app ignores
+//    it, and leaves out those three, as it skips a hibernating inbox row.
+// 100: an owned schedule can carry `starThreads`: each thread it starts
+//    begins starred. A runner sends it only to a backend of 100 or later;
+//    an older runner starts them unstarred.
+// 101: sidebar rows carry poolId and heartbeats carry effective usagePools,
+//    read owner-only by relay:remotePools, so Usage follows a remote thread's pool.
+// 102: thread and sidebar rows carry optional coordinatorProjectId. Clients
+//    show it in Coordinators before Starred; archived still wins.
+// 103: thread rows can carry nextPick ("one") and nextSuggested (index into
+//    next) for mutually exclusive done-card follow-ups. A runner sends them
+//    only to a backend of 103 or later; older apps ignore them.
+// 104: an accounts row can carry `resetHint` (why a usage reset is worth
+//    using now, how many are left, when the soonest expires) and
+//    `usage.resets` with its `readAt`, so other runners merge the newest read
+//    of a login's resets and the phone, the website and another Mac draw the
+//    hint. relay:queueCommand's `call` takes accounts.useReset, the Mac's Use
+//    a reset for a login only that runner has. A runner sends the fields only
+//    to a backend of 104 or later.
+// 105: relay:queueCommand's `call` takes logins.sealKey and logins.share,
+//    the Runners panel's Use this Mac's Claude logins (docs/protocol/settings.md,
+//    "This Mac's logins on another runner"): owner key only, and a share
+//    carries each login sealed to that runner's key, never in the clear.
+export const API_VERSION = 105;

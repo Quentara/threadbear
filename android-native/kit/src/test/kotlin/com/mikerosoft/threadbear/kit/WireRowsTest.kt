@@ -110,6 +110,8 @@ class WireRowsTest {
         )
         f += under("projects", list(t.projects) { mapOf("id" to it.id, "title" to it.title) })
         f += under("next", list(t.next) { mapOf("" to it) })
+        f["nextPick"] = t.nextPick
+        f["nextSuggested"] = t.nextSuggested
         f += under("links", list(t.links) { mapOf("title" to it.title, "url" to it.url, "icon" to it.icon) })
         f["cardTurn"] = t.cardTurn
         f += under("looseEnds", list(t.looseEnds) { mapOf("kind" to it.kind, "text" to it.text, "threadId" to it.threadId, "at" to it.at) })
@@ -151,6 +153,7 @@ class WireRowsTest {
         mapOf(
             "seq" to n(m.seq), "role" to m.role.name.lowercase(), "text" to m.text, "origin" to m.origin, "toolKind" to m.toolKind,
             "summary" to m.summary, "plan" to m.plan, "turn" to m.turn, "at" to ms(m.at),
+            "wakeReason" to m.wakeReason,
         ) +
             under("wokeBy", list(m.wokeBy) { mapOf("kind" to it.kind, "description" to it.description) }) +
             under("buttons", list(m.buttons) { b ->

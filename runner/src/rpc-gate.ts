@@ -9,8 +9,9 @@
 // names the tool that can ask. Refusing by default is the point: a method
 // that's added later is closed until someone decides it's safe here.
 import type { PermissionMode } from './protocol.ts';
-import { ErrorCode, RpcError } from './protocol.ts';
+import { AGENT_MESSAGE_PREFIX, ErrorCode, RpcError, sentByAgent } from './protocol.ts';
 import { above, MODE_NAMES, raises, scheduleModes, type Authority } from './threadbear-mcp.ts';
+import { ceilingMode } from './runner/ceiling.ts';
 
 type Params = Record<string, unknown>;
 
@@ -43,6 +44,8 @@ export const GATED_READS: ReadonlySet<string> = new Set([
   'remoteThreads.list',
   'projects.list',
   'projects.get',
+  'coordinators.list',
+  'coordinators.get',
   'instructions.get',
   'librarian.status',
   'settings.get',
@@ -61,6 +64,7 @@ export type CallerGateDeps = {
     has(threadId: string): boolean;
     get(threadId: string): ThreadLike;
     accessOf(threadId: string): PermissionMode;
+    coordinators?: { rpcRefusal(threadId: string, method: string, p: Params): string | undefined; projectForThread?(threadId: string): string | undefined };
   };
   // Threads a draining runner still has (rpc.ts's RemoteThreads).
   remote?: { owns(threadId: string): boolean; summaries(include: ('inbox' | 'snoozed' | 'archived')[]): (ThreadLike & { id: string })[] };
@@ -79,6 +83,12 @@ const ALL = ['inbox', 'snoozed', 'archived'] as const;
 function str(p: Params, k: string): string | undefined {
   return typeof p[k] === 'string' ? (p[k] as string) : undefined;
 }
+
+const USER_COORDINATOR_ACTIONS = new Set([
+  'coordinators.pause', 'coordinators.answer', 'coordinators.closeLoop', 'coordinators.reopenLoop', 'coordinators.replyLoop',
+  'coordinators.addWorkItem', 'coordinators.updateWorkItem', 'coordinators.removeWorkItem', 'coordinators.answerDecision',
+  'coordinators.postponeTask', 'coordinators.markTaskDone', 'coordinators.closeTask', 'coordinators.reopenTask', 'coordinators.addToCoordinator',
+]);
 
 export class CallerGate {
   private deps: CallerGateDeps;
@@ -129,10 +139,22 @@ export class CallerGate {
   // Throws a refusal, or returns the params to run with (the caller's own
   // mode filled in, what only a client with the token may say taken out).
   check(threadId: string, method: string, p: Params): Params {
+    // Pausing a coordinator and answering its helpers' questions are the
+    // user's, from the project home. Starting one and handing it a charter
+    // and to-dos is open to an ordinary thread on Full access (below it,
+    // update_project's coordinator option asks on a card), never to a
+    // coordinator or its helpers (rpcRefusal, next).
+    if (USER_COORDINATOR_ACTIONS.has(method)) throw new RpcError(ErrorCode.notAllowed, "This coordinator action is the user's to do from the project home.");
+    const coordinatorRefusal = this.deps.runner.coordinators?.rpcRefusal(threadId, method, p);
+    if (coordinatorRefusal) throw new RpcError(ErrorCode.notAllowed, coordinatorRefusal);
+    // Whoever hands it work is named to the coordinator as this thread, never what the call says.
+    if (method === 'coordinators.start' || method === 'coordinators.addTask' || method === 'coordinators.update') p = { ...p, fromThread: threadId };
     const known = this.authority(threadId);
     // Any agent's move, Full's too: it never starts a turn by itself
     // (Runner.update's carry-on after a limit is Mike's pick from the menu).
-    if (method === 'threads.update' && (p.cwd !== undefined || p.accountId !== undefined || p.poolId !== undefined)) p = { ...p, byAgent: true };
+    // A snooze too (`tb snooze` from a thread): its waking then follows the
+    // agent's rules, not Mike's (HibernationPart.wake, quietWake).
+    if (method === 'threads.update' && (p.cwd !== undefined || p.accountId !== undefined || p.poolId !== undefined || (p.snoozedUntil !== undefined && p.snoozedUntil !== null))) p = { ...p, byAgent: true };
     // A CLI started ahead of a new thread is for the app's new-thread page
     // (runner/warm-start.ts): a thread neither starts one nor takes the app's.
     if (method === 'threads.warm') throw new RpcError(ErrorCode.notAllowed, "Starting a CLI ahead of a new thread is the app's to do.");
@@ -148,11 +170,38 @@ export class CallerGate {
     // account of its own choosing. Only the user's click in the app, Full
     // access or not (Codex's review, 19 Nov).
     if (method === 'accounts.yearToken') throw new RpcError(ErrorCode.notAllowed, "Making a year-long token is the user's to do: Year-long token… in the app's Usage or Runners panel.");
+    // Sharing this Mac's logins puts its tokens on another machine: only the
+    // user's switch in the Runners panel, Full access or not.
+    if (method === 'runners.shareLogins') throw new RpcError(ErrorCode.notAllowed, "Sharing this Mac's logins with another runner is the user's to do: Use this Mac's Claude logins in the app's Runners panel.");
     // A login's cloud token, and threads on a virtual runner (a box billed by
     // the hour, holding a year-long token), are the user's own, from the app.
     if (method.startsWith('cloudTokens.')) throw new RpcError(ErrorCode.notAllowed, "A login's cloud token is the user's to set, from the card in the app.");
     if (method === 'threads.create' && p.serviceId !== undefined) throw new RpcError(ErrorCode.notAllowed, 'Starting a thread on a virtual runner is the user\'s to do, from Runs on in the app.');
-    if (known?.mode === 'full') return p;
+    // A schedule's ceiling, and Run now's presser (schedules.ts, "Ceilings"),
+    // are the caller's, never what it says: Full's is none.
+    if (method === 'schedules.create' || method === 'schedules.update') {
+      const { ceiling: _c, keepCeiling: _k, ...rest } = p;
+      p = known?.mode === 'full' ? { ...rest, ceiling: 'full' } : rest;
+    }
+    if (method === 'schedules.run') {
+      const { by: _b, ...rest } = p;
+      p = known?.mode === 'full' ? { ...rest, by: 'full' } : rest;
+    }
+    // Words a thread sends are never the runner's note or the phone's, at
+    // any access (Codex's review, 25 Nov): only the owner's tools say so.
+    if (method === 'threads.send') {
+      const { origin: _o, wakeReason: _w, ...rest } = p;
+      p = rest;
+    }
+    const coordinatorInput = (input: Params): Params => {
+      const target = str(input, 'threadId');
+      if (!target || !this.deps.runner.coordinators?.projectForThread?.(target)) return input;
+      const { answers: _answers, ...rest } = input;
+      if (typeof input.text !== 'string' || !input.text) return rest;
+      const title = this.deps.runner.has(threadId) ? this.deps.runner.get(threadId).title.replace(/\s+/g, ' ').trim() : 'Agent';
+      return { ...rest, text: `${AGENT_MESSAGE_PREFIX}"${title}" (${threadId.slice(0, 8)})]\n\n${input.text}` };
+    };
+    if (known?.mode === 'full') return method === 'threads.send' ? coordinatorInput(p) : p;
     if (GATED_READS.has(method)) return p;
     if (!known) throw new RpcError(ErrorCode.notAllowed, "This thread isn't one the runner knows now, so it can only read. Ask the user to do it in the app.");
     const caller = known;
@@ -190,10 +239,17 @@ export class CallerGate {
           const t = this.targetAccess(id);
           if (above(t, caller)) throw needs(`sending a message to ${this.title(id)}, which has ${MODE_NAMES[t.mode]}`, 'send_message');
         }
-        // Only the app's Needs you answers and a phone command passed on
-        // say these.
-        const { answers: _a, origin: _o, ...rest } = p;
-        return takeImages(rest);
+        // Only the app's Needs you answers say these; the ceiling is set below.
+        const { answers: _a, ceiling: _c, ...rest } = p;
+        // Words starting as another thread's message would name a sender they
+        // aren't from (runner/nested.ts reads it to hold a report).
+        if (typeof p.text === 'string' && sentByAgent(p.text)) throw new RpcError(ErrorCode.notAllowed, "A message from a thread can't start the way another thread's message does. Use the send_message tool, which says who it's from.");
+        // Raised above what this thread could reach while it waits in the
+        // queue, it's held as it leaves (runner/ceiling.ts).
+        // To itself: its own words, as far as it reaches now.
+        if (!id || id === threadId) return takeImages(coordinatorInput({ ...rest, ceiling: ceilingMode(caller.mode) }));
+        const to = this.targetAccess(id).mode;
+        return takeImages(coordinatorInput({ ...rest, ceiling: ceilingMode(raises(to, caller.mode) ? to : caller.mode) }));
       }
       case 'threads.interrupt': {
         const id = str(p, 'threadId');
@@ -214,11 +270,15 @@ export class CallerGate {
       case 'schedules.create':
         return this.scheduleCreate(threadId, caller, p, needs);
       case 'schedules.update':
-        return this.scheduleUpdate(caller, p, needs);
+        return this.scheduleUpdate(threadId, caller, p, needs);
       case 'schedules.run':
         return this.scheduleRun(caller, p, needs);
       case 'schedules.delete':
         return this.scheduleDelete(caller, p, needs);
+      case 'coordinators.start':
+      case 'coordinators.addTask':
+      case 'coordinators.update':
+        throw needs("starting or changing a project's coordinator", 'update_project');
       default:
         throw needs(`calling ${method}`);
     }
@@ -282,14 +342,14 @@ export class CallerGate {
     const target = str(p, 'threadId');
     if (target) {
       if (target !== threadId && above(this.targetAccess(target), caller)) throw needs(`scheduling a message to ${this.title(target)}`, 'schedule_message');
-      return { ...p, createdBy: threadId };
+      return { ...p, createdBy: threadId, ceiling: ceilingMode(caller.mode) };
     }
     const mode = (p.permissionMode ?? caller.mode) as PermissionMode;
     if (above({ mode }, caller)) throw needs(`scheduling new threads with ${MODE_NAMES[mode] ?? mode}`, 'schedule_message');
     return { ...p, permissionMode: mode, createdBy: threadId };
   }
 
-  private scheduleUpdate(caller: Authority, p: Params, needs: (what: string, tool?: string) => RpcError): Params {
+  private scheduleUpdate(_threadId: string, caller: Authority, p: Params, needs: (what: string, tool?: string) => RpcError): Params {
     const out: Params = { ...p };
     const sc = this.findSchedule(p, needs);
     const modes = scheduleModes(sc);
@@ -314,6 +374,10 @@ export class CallerGate {
     const dropsCheck = Boolean(sc.check) && (p.check === null || (typeof p.check === 'string' && !p.check.trim()));
     if (protectedSc && (lowers || dropsCheck)) throw needs(`${dropsCheck ? 'taking the shell command off' : 'changing the access of'} the schedule "${sc.title}"`, 'update_schedule');
     if (p.permissionMode !== undefined && !sc.threadId && p.permissionMode === sc.permissionMode) delete out.permissionMode;
+    // New words from it are as far as it can reach (schedules.ts, "Ceilings"),
+    // in its own thread's schedules too: they only ever lower one.
+    delete out.keepCeiling;
+    out.ceiling = ceilingMode(caller.mode);
     return out;
   }
 
@@ -321,7 +385,7 @@ export class CallerGate {
     const sc = this.findSchedule(p, needs);
     const will: Authority = sc.threadId ? this.targetAccess(sc.threadId) : { mode: scheduleModes(sc).ceiling };
     if (above(will, caller) || sc.check) throw needs(`running the schedule "${sc.title}" now`, 'update_schedule');
-    return p;
+    return { ...p, by: ceilingMode(caller.mode) };
   }
 
   // Deleting takes away what Mike set up and, with a check, the approval he

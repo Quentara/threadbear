@@ -14,7 +14,10 @@ other, and the app never connects to another Mac.
   `threadIndex` row per thread there: `threadId, title, cwd, accountId,
   provider, model?, status, needsYou, unread, preview, createdAt,
   lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?, keywords?,
-  permissionMode?`
+  permissionMode?, coordinatorProjectId?`
+  (`coordinatorProjectId` from API 102, an optional nonempty project id for
+  the Coordinators section above Starred; ignored when malformed and archived
+  still wins. It remains on the relay summary when that thread opens.)
   (`startedBy` from API 23, without its `threadId`; `asked` from API 32; `keywords` from API 74;
   `permissionMode` from API 88, which the backend cuts to 16 bytes for a
   runner key). Another Mac's composer shows a thread's `permissionMode` as
@@ -106,9 +109,9 @@ type VirtualRunner = { id: string, name: string, provider: string }
 // rpcUrl and tokenFile were the direct link between Macs (step 6 part 2),
 // taken out 13 Nov 2026. An app ignores them if an older runner sends them.
 type RemoteThread = { runnerId: string, threadId: string, title, cwd,
-  accountId, provider, model?, status: ThreadStatus, needsYou: boolean,
+  accountId, poolId?: string, provider, model?, status: ThreadStatus, needsYou: boolean,
   unread: boolean, preview, createdAt, lastActivityAt, snoozedUntil?,
-  archivedAt? }
+  archivedAt?, coordinatorProjectId?: string }
 ```
 
 - **The direct link** (13 Nov 2026, gone). Until then the app could
@@ -184,6 +187,14 @@ only way the app opens another runner's thread.
   old runner's card has those; any more files are named in the result. The app fills
   the row in by `itemId`. Withheld, the result says why. Otherwise the stub stands.
   Reasoning, sub-agents and tools' pictures stay on that runner from here.
+- **Wake reasons in messages** (backend API 98). A runner's own message
+  row (`origin: "runner"`) from a `user.message` with `wakeReason` carries
+  it, scrubbed as the text is and cut to 200 characters, and `remoteTail`
+  and `remoteMessages` pass it on, so the relay's event has it and another
+  Mac's divider before the turn it started says it ("Moments later · Codex
+  answered") rather than the bare wait. The relay puts that message before
+  its turn's `turn.started`, as its own runner wrote them. A runner sends
+  it only to a backend of 98 or later.
 - **Answers in messages** (backend API 89). A user's message row from a
   `user.message` with `answers` carries them (`[{ action, answer }]`, scrubbed
   as the text is), and `remoteTail` and `remoteMessages` pass them on, so the
@@ -309,7 +320,19 @@ only way the app opens another runner's thread.
   that runner has made it, which this runner then answers for until the
   sidebar list has it. `remoteThreads.logins { runnerId }` gives that runner's
   logins for the pickers, from the backend's `accounts` rows (no pools;
-  `defaults.cwd` is the folder of its newest thread).
+  `defaults.cwd` is the folder of its newest thread). Since API 101 it also
+  gives `usagePools?: Pool[]`, that runner's effective pools from its
+  latest heartbeat, for Usage. `pools` stays empty because remote creation uses a login.
+Since backend API 101, sidebar rows carry `poolId` when the owning runner
+uses a pool for the thread. The desktop Usage pot follows that pool on the
+owning runner; absent on older rows, it follows `accountId`. Runners leave
+this field out when writing to a backend older than 101.
+The API 101 heartbeat also carries `usagePools?: { id, title, accountIds }[]`,
+from the owning runner's effective pools, including its local defaults.
+`relay:remotePools` reads only that runner's snapshot for the owner key;
+absent before its first API 101 heartbeat. It does not infer membership from
+another runner's accounts or shared pools.
+
 - **Pictures** (backend API 63, 8 Nov 2026). A `threads.send` or
   `threads.create` for another runner can carry `images`, as for this one:
   the `ImageRef`s `media.import` made, in this runner's `inbox/`. A picture
@@ -454,7 +477,14 @@ runner that's this one is the usual create.
   <name>. Each reply you end a turn with goes back to that thread, so put
   your report in your reply.]`, and the main Mac's runner keeps it in
   `far-reports.json` with its starter (a thread already there keeps its
-  first starter). Every 15 seconds, on a timer of its own, and not while
+  first starter) and a ceiling, `by`: the starter's saved mode as it asked
+  (read before the request goes), or the mode the thread was started with
+  if that's more. Taken on
+  this Mac, never from the backend or the other runner. A reply that
+  arrives after Mike raised the starter above `by` isn't passed to its
+  agent: the starter gets a `system.note` and goes to Needs you, with no
+  turn (`runner/src/runner/ceiling.ts`; Daybreak finding 163, 22 Nov 2026).
+  A watch saved before that has no `by` and counts as Ask. Every 15 seconds, on a timer of its own, and not while
   sync is off or the runner is draining, it reads each such thread's row
   (`relay:remoteThread`) and newest 100 message rows
   (`relay:remoteMessages`) straight from the backend: the sidebar's list
@@ -500,7 +530,7 @@ In the backend a request is a state machine (`convex/requestMachine.ts`,
 
 A thread can be shared by link on the website (docs/website.md, "Sharing"),
 from the share button beside its ... menu, or from the website itself
-(a `share` command; see Sync). The runner keeps it on the thread's
+or the iPhone and Android apps (a `share` command; see Sync). The runner keeps it on the thread's
 record and the mirror carries it to Convex, which serves the link;
 nothing about it is decided in Convex.
 

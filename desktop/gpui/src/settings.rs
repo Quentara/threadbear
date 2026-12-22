@@ -44,6 +44,10 @@ pub struct Saved {
     /// `InboxSection`'s raw value. None means nothing saved yet (Hibernating
     /// and Archived start folded, as `storedCollapsedSections` makes them).
     pub collapsed_sections: Option<Vec<String>>,
+    /// `sectionOrder`: the Threads sidebar's section keys in Mike's chosen
+    /// order. None is the default (Starred above Coordinators, then Inbox,
+    /// Running, Hibernating and Archived).
+    pub section_order: Option<Vec<String>>,
     /// `collapsedScheduleSections`: the Scheduled list's headings folded
     /// away, by `ScheduleSection`'s raw value. None means nothing saved yet
     /// (Done starts folded, as `storedCollapsedScheduleSections` makes it).
@@ -91,11 +95,6 @@ pub struct Saved {
     /// week ("Weekly Fable"). None is on.
     #[serde(rename = "usage.showModelWeeks")]
     pub usage_show_model_weeks: Option<bool>,
-    /// `projectsList.openRows`: the sidebar's folded project rows that are
-    /// open (the projectDecisions experiment), by project id, "-" for Not in
-    /// a project.
-    #[serde(rename = "projectsList.openRows")]
-    pub projects_open_rows: Option<Vec<String>>,
     /// `threadsCollapsed`: ⌘/ folded the Threads panel away (thread_panels.rs).
     /// None is no.
     pub threads_collapsed: Option<bool>,
@@ -280,6 +279,16 @@ impl Settings {
         self.saved.inbox_order = Some(order.name().to_string());
     }
 
+    pub fn section_order(&self) -> Vec<&'static str> {
+        threadbear_core::section_drag::normalize_section_order(self.saved.section_order.as_deref())
+    }
+
+    pub fn set_section_order(&mut self, order: &[&'static str]) {
+        self.saved.section_order =
+            (!threadbear_core::section_drag::is_default_section_order(order))
+                .then(|| order.iter().map(|k| (*k).to_string()).collect());
+    }
+
     pub fn ding_on(&self) -> bool {
         self.saved.completion_sound.unwrap_or(false)
     }
@@ -321,6 +330,14 @@ mod tests {
         assert_eq!(s.saved, Saved::default(), "no file yet");
         s.set_zoom_percent(125);
         s.set_inbox_order(InboxOrder::Newest);
+        s.set_section_order(&[
+            "starred",
+            "running",
+            "inbox",
+            "coordinators",
+            "hibernating",
+            "archived",
+        ]);
         s.saved.collapsed_sections = Some(vec!["inbox".into()]);
         s.saved.window_frame = Some(WindowFrame {
             x: 10.,
@@ -332,6 +349,17 @@ mod tests {
         let read = Settings::load_from(path);
         assert_eq!(read.zoom_percent(), 125);
         assert_eq!(read.inbox_order(), InboxOrder::Newest);
+        assert_eq!(
+            read.section_order(),
+            vec![
+                "starred",
+                "running",
+                "inbox",
+                "coordinators",
+                "hibernating",
+                "archived",
+            ]
+        );
         assert_eq!(
             read.saved.collapsed_sections,
             Some(vec!["inbox".to_string()])

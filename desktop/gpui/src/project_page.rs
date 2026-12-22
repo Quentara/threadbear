@@ -18,8 +18,7 @@ use threadbear_core::highlights::patches::{gives, source_name};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::new_thread::abbreviate_home;
 use threadbear_core::projects::{
-    self as rules, Project, ProjectTab, Section, Sections, Task, TaskColumn, TaskKind, Tasks,
-    TextField,
+    self as rules, Project, Section, Sections, Task, TaskColumn, TaskKind, Tasks, TextField,
 };
 use threadbear_core::sidebar::local_now;
 
@@ -36,6 +35,9 @@ impl Threadbear {
         let Some(project) = self.open_project().cloned() else {
             return div().into_any_element();
         };
+        if let Some(coordinator) = self.coordinator_for_project(&project.id).cloned() {
+            return self.render_coordinator_home(&project, &coordinator, window, cx);
+        }
         let threads: Vec<ThreadSummary> =
             rules::threads_in(&project.id, self.threads.values().map(|t| &**t))
                 .into_iter()
@@ -43,18 +45,8 @@ impl Threadbear {
                 .collect();
         let header = self.render_page_header(&project, threads.len(), window, cx);
         let mut column = v_flex().w_full().gap(px(30.)).child(header);
-        // The projectDecisions experiment: the page is in two tabs, its
-        // decisions (its parts' too) and everything else (Mike, 12 Nov). Off,
-        // it's the page as it always was. A half-typed edit of the goals,
-        // state or notes lives in `projects.editing`, so it's still there on
-        // the way back from Decisions.
-        if self.project_decisions_on() {
-            let tab = self.project_tab(&project.id);
-            column = column.child(self.render_project_tab_bar(&project, tab, cx));
-            if tab == ProjectTab::Decisions {
-                column = column.child(self.render_decisions_tab(&project, window, cx));
-                return self.project_page_scroller(&project, column);
-            }
+        if let Some(add) = self.render_add_coordinator(&project, window, cx) {
+            column = column.child(add);
         }
         if let Some(parts) = self.render_parts_section(&project, cx) {
             column = column.child(parts);
@@ -89,148 +81,6 @@ impl Threadbear {
                 ),
             )
             .into_any_element()
-    }
-
-    /// `ProjectTabBar`: Decisions and Project under the header. The
-    /// decisions' count is in the needs-you orange, as everywhere they're
-    /// counted; the rest is quiet. A click shows the tab at once; ⇧⌘[ and
-    /// ⇧⌘] step between them (Go menu).
-    fn render_project_tab_bar(
-        &self,
-        project: &Project,
-        tab: ProjectTab,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let decisions = self.project_decision_count(&project.id);
-        let mut bar = h_flex()
-            .w_full()
-            .gap(px(2.))
-            .pb(px(4.))
-            .border_b(gpui_kit::px(0.5))
-            .border_color(style::hairline(cx));
-        for each in ProjectTab::ALL {
-            let selected = each == tab;
-            let count = (each == ProjectTab::Decisions && decisions > 0).then_some(decisions);
-            let tip = match each {
-                ProjectTab::Decisions => "What its threads are waiting on you for (⇧⌘[)",
-                ProjectTab::Project => "Its goals, state, notes and threads (⇧⌘])",
-            };
-            let id = project.id.clone();
-            let label = div()
-                .text_size(px(style::size::LABEL))
-                .line_height(px(16.))
-                .text_color(if selected {
-                    cx.theme().foreground
-                } else {
-                    style::secondary_text(cx)
-                })
-                .when(selected, |s| s.font_semibold())
-                .child(each.title());
-            let button =
-                crate::highlights::tipped(
-                    div().id(SharedString::from(format!("project-tab-{}", each.name()))),
-                    tip,
-                )
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(selected, |s| s.bg(style::primary_opacity(cx, 0.08)))
-                .when(!selected, |s| s.hover(|s| s.bg(style::sidebar_hover(cx))))
-                .child(label)
-                .when_some(count, |s, n| {
-                    s.child(
-                        div()
-                            .text_size(px(style::size::DETAIL))
-                            .line_height(px(15.))
-                            .font_semibold()
-                            .text_color(style::needs_you(cx))
-                            .child(n.to_string()),
-                    )
-                })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.pick_project_tab(&id, each, cx)
-                }));
-            bar = bar.child(button);
-        }
-        bar.into_any_element()
-    }
-
-    // ---- The page's tabs (the projectDecisions experiment) ----
-
-    /// Decisions waiting in the project and its parts.
-    pub(crate) fn project_decision_count(&self, id: &str) -> usize {
-        let threads = self.decision_threads_for(id);
-        rules::decision_count(&threads.iter().collect::<Vec<_>>())
-    }
-
-    /// The tab showing on a project's page (`ProjectTabs.current`).
-    pub(crate) fn project_tab(&self, id: &str) -> ProjectTab {
-        match self
-            .projects
-            .tabs_picked
-            .get(id)
-            .or(self.projects.tabs_opened_on.get(id))
-        {
-            Some(tab) => *tab,
-            None => ProjectTab::opening(self.project_decision_count(id)),
-        }
-    }
-
-    /// A new visit to a project's page, however it came (the list, Back, a
-    /// link): the tab it opens on, unless one was picked for it before
-    /// (`projectPageOpened`). Called whenever the app changes; does nothing
-    /// unless the page showing has.
-    pub(crate) fn note_project_visit(&mut self) {
-        let now = self.open_project().map(|p| p.id.clone());
-        if now == self.projects.tab_visit {
-            return;
-        }
-        if let Some(id) = now.as_deref().filter(|_| self.project_decisions_on()) {
-            let tab = ProjectTab::opening(self.project_decision_count(id));
-            self.projects.tabs_opened_on.insert(id.to_owned(), tab);
-        }
-        self.projects.tab_visit = now;
-    }
-
-    /// A tab picked: kept for the project while the app runs. Picking the
-    /// one showing changes nothing, so it isn't kept as a choice either (a
-    /// press that did nothing would later hold the page there).
-    pub(crate) fn pick_project_tab(&mut self, id: &str, tab: ProjectTab, cx: &mut Context<Self>) {
-        if tab == self.project_tab(id) {
-            return;
-        }
-        self.projects.tabs_picked.insert(id.to_owned(), tab);
-        cx.notify();
-    }
-
-    /// Whether ⇧⌘[ (-1) or ⇧⌘] (1) has a tab to go to: only on a project's
-    /// page in tabs, and they stop at the ends.
-    pub(crate) fn can_step_project_tab(&self, by: i32, _cx: &App) -> bool {
-        if !self.project_decisions_on() {
-            return false;
-        }
-        let Some(project) = self.open_project() else {
-            return false;
-        };
-        let tab = self.project_tab(&project.id);
-        tab.step(by) != tab
-    }
-
-    /// ⇧⌘[ and ⇧⌘] on a project's page.
-    pub(crate) fn step_project_tab(&mut self, by: i32, cx: &mut Context<Self>) {
-        if !self.can_step_project_tab(by, cx) {
-            return;
-        }
-        let Some(id) = self.open_project().map(|p| p.id.clone()) else {
-            return;
-        };
-        let tab = self.project_tab(&id).step(by);
-        self.pick_project_tab(&id, tab, cx);
     }
 
     /// The icon (a menu to choose another), the title, who made it and
@@ -384,15 +234,13 @@ impl Threadbear {
     }
 
     /// `PartsSection`: a parent's parts, each with its state's first line and
-    /// its decisions (with the projectDecisions experiment) or how many
-    /// threads it has. A row opens the part's page.
+    /// how many threads it has. A row opens the part's page.
     fn render_parts_section(
         &mut self,
         project: &Project,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let decisions_on = self.project_decisions_on();
-        let parts: Vec<(Project, usize, usize)> = {
+        let parts: Vec<(Project, usize)> = {
             let sections = Sections::build(
                 &self.projects.list,
                 self.threads.values().map(|t| &**t),
@@ -401,17 +249,7 @@ impl Threadbear {
             sections
                 .parts_of(&project.id)
                 .iter()
-                .map(|s: &&Section| {
-                    (
-                        s.project.clone(),
-                        s.threads.len(),
-                        if decisions_on {
-                            rules::decision_count(&s.threads)
-                        } else {
-                            0
-                        },
-                    )
-                })
+                .map(|s: &&Section| (s.project.clone(), s.threads.len()))
                 .collect()
         };
         if parts.is_empty() {
@@ -423,21 +261,13 @@ impl Threadbear {
             None,
             cx,
         ));
-        for (part, threads, decisions) in parts {
+        for (part, threads) in parts {
             let key = format!("part:{}", part.id);
             let hovering = self.projects.hovered.as_deref() == Some(key.as_str());
             let id = part.id.clone();
-            let right: AnyElement = if decisions > 0 {
-                div()
-                    .text_color(style::needs_you(cx))
-                    .child(rules::decision_label(decisions))
-                    .into_any_element()
-            } else {
-                div()
-                    .text_color(style::faint_text(cx))
-                    .child(rules::thread_count_words(threads))
-                    .into_any_element()
-            };
+            let right = div()
+                .text_color(style::faint_text(cx))
+                .child(rules::thread_count_words(threads));
             section = section.child(
                 crate::highlights::tipped(
                     h_flex()
@@ -514,7 +344,7 @@ impl Threadbear {
     /// `TextSection`: goals, state or notes, with Edit; while editing, the
     /// box with Cancel and Save. Empty, it says what it's for, and a double
     /// click starts editing.
-    fn render_text_section(
+    pub(crate) fn render_text_section(
         &mut self,
         project: &Project,
         field: TextField,
@@ -526,7 +356,7 @@ impl Threadbear {
             .editing
             .as_ref()
             .filter(|e| e.project == project.id && e.field == field)
-            .map(|e| e.input.clone());
+            .map(|e| (e.input.clone(), e.saving, e.baseline.clone()));
         let key = format!("text:{}", field.title());
         let hovering = self.projects.hovered.as_deref() == Some(key.as_str());
         let detail = field.detail(project, &local_now());
@@ -553,7 +383,8 @@ impl Threadbear {
             .on_hover(self.page_hover(key, cx))
             .child(page_heading(field.title(), detail, edit, cx));
         let text = field.text(project).to_owned();
-        if let Some(input) = editing {
+        if let Some((input, saving, baseline)) = editing {
+            let changed = text != baseline;
             let min = if field == TextField::Notes { 220. } else { 90. };
             let _ = window;
             section = section.child(
@@ -584,27 +415,37 @@ impl Threadbear {
                                     .line_height(px(19.)),
                             ),
                     )
+                    .when(changed && !saving, |s| {
+                        s.child(self.render_project_text_review(project, field, text.clone(), cx))
+                    })
                     .child(
                         h_flex()
                             .gap(px(8.))
-                            .child(small_push_button(
-                                "edit-cancel",
-                                "Cancel",
-                                "Put it back as it was (Esc)",
-                                cx,
-                                cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.finish_editing_project(false, window, cx)
-                                }),
-                            ))
-                            .child(small_push_button(
-                                "edit-save",
-                                "Save",
-                                "Save (⌘Return)",
-                                cx,
-                                cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.finish_editing_project(true, window, cx)
-                                }),
-                            )),
+                            .when(saving, |s| {
+                                s.child(Spinner::new().with_size(px(12.))).child("Saving…")
+                            })
+                            .when(!saving, |s| {
+                                s.child(small_push_button(
+                                    "edit-cancel",
+                                    "Cancel",
+                                    "Put it back as it was (Esc)",
+                                    cx,
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.finish_editing_project(false, window, cx)
+                                    }),
+                                ))
+                                .when(!changed, |s| {
+                                    s.child(small_push_button(
+                                        "edit-save",
+                                        "Save",
+                                        "Save (⌘Return)",
+                                        cx,
+                                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            this.finish_editing_project(true, window, cx)
+                                        }),
+                                    ))
+                                })
+                            }),
                     ),
             );
         } else if text.trim().is_empty() {
@@ -626,9 +467,16 @@ impl Threadbear {
             // Bold, code and links, with the line breaks kept, through the
             // open gate like every link in the app.
             let base = project.folders.first().cloned().unwrap_or_default();
+            let markdown = if field == TextField::Notes
+                && self.coordinator_for_project(&project.id).is_some()
+            {
+                text
+            } else {
+                keep_breaks(&text)
+            };
             let view = crate::open_gate::reading_markdown_view(
                 SharedString::from(format!("project-{}-{}", project.id, field.title())),
-                keep_breaks(&text),
+                markdown,
                 crate::open_gate::Origin::ThisMac,
                 &base,
             )
@@ -646,6 +494,53 @@ impl Threadbear {
             );
         }
         section.into_any_element()
+    }
+
+    fn render_project_text_review(
+        &self,
+        project: &Project,
+        field: TextField,
+        current: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = project.id.clone();
+        let text = if current.is_empty() {
+            "(empty)".to_owned()
+        } else {
+            current.clone()
+        };
+        let saved = div()
+            .id(SharedString::from(format!("review-{}", field.title())))
+            .w_full()
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .text_size(px(13.))
+            .line_height(px(19.))
+            .child(gpui_kit::base::SelectableText::new(
+                "saved-project-version",
+                text,
+            ));
+        let acknowledge = small_push_button(
+            "review-project-text",
+            "I've reviewed this version",
+            "Keep my draft and compare its next save against this saved version",
+            cx,
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.review_project_text(&id, field, current.clone(), window, cx)
+            }),
+        );
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(div().text_size(px(13.)).font_semibold().child("Current saved version"))
+            .child(div().text_size(px(12.)).line_height(px(18.)).text_color(style::secondary_text(cx)).child("The saved text changed. Keep your draft above, and include any changes you want before saving."))
+            .child(saved)
+            .child(acknowledge)
+            .into_any_element()
     }
 
     /// `TasksSection`: the board read from the Notion page, a column per Status
@@ -1031,7 +926,7 @@ impl Threadbear {
 
     /// `ThreadsSection`: its threads, put away ones too, newest first. A row
     /// opens its thread; its menu keeps it in the project or takes it out.
-    fn render_threads_section(
+    pub(crate) fn render_threads_section(
         &mut self,
         project: &Project,
         threads: &[ThreadSummary],
@@ -1338,6 +1233,7 @@ impl Threadbear {
                         .font_semibold()
                         .child(project.title.clone()),
                 )
+                .children(self.render_coordinator_bar_status(&project.id, cx))
                 .when(project.archived, |s| {
                     s.child(div().flex_none().text_color(faint).child("·  Archived"))
                 })
@@ -1483,9 +1379,8 @@ fn icon_button(
     .into_any_element()
 }
 
-/// A small push button (`.controlSize(.small)`), for Save, Cancel and a
-/// decision's Open thread.
-pub(crate) fn small_push_button(
+/// A small push button (`.controlSize(.small)`), for Save and Cancel.
+fn small_push_button(
     id: impl Into<ElementId>,
     label: &'static str,
     tip: impl Into<SharedString>,

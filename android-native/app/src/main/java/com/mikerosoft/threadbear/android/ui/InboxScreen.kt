@@ -252,6 +252,10 @@ fun InboxScreen(
             // Empty sections are left out, Inbox aside, which has the empty view
             // instead. A folded one with no count yet (an older backend) still
             // shows its heading, so there's a way to open it.
+            if (sections.coordinators.isNotEmpty()) {
+                heading(PhoneSection.COORDINATORS, sections.coordinators.size)
+                if (!folds.isFolded(PhoneSection.COORDINATORS)) threadRows(sections.coordinators, PhoneSection.COORDINATORS, rows)
+            }
             if (sections.starred.isNotEmpty()) {
                 heading(PhoneSection.STARRED, sections.starred.size)
                 if (!folds.isFolded(PhoneSection.STARRED)) threadRows(sections.starred, PhoneSection.STARRED, rows)
@@ -340,6 +344,7 @@ private fun SearchResults(
         fun heading(section: PhoneSection) {
             stickyHeader(key = "h:${section.name}") { Heading(section, 0, folded = false, foldable = false) {} }
         }
+        if (search.coordinators.isNotEmpty()) { heading(PhoneSection.COORDINATORS); threadRows(search.coordinators, PhoneSection.COORDINATORS, rows) }
         if (search.starred.isNotEmpty()) { heading(PhoneSection.STARRED); threadRows(search.starred, PhoneSection.STARRED, rows) }
         if (search.inbox.isNotEmpty()) { heading(PhoneSection.INBOX); threadRows(search.inbox, PhoneSection.INBOX, rows) }
         if (search.running.isNotEmpty()) { heading(PhoneSection.RUNNING); threadRows(search.running, PhoneSection.RUNNING, rows) }
@@ -537,7 +542,7 @@ private fun LoadingRow() {
 private fun InboxRow(t: PhoneThread, under: PhoneSection, rows: RowContext, modifier: Modifier = Modifier) {
     val model = LocalModel.current
     // Only under Starred can a row be asleep: elsewhere it's in Hibernating.
-    val asleep = under == PhoneSection.STARRED && InboxSections.isSnoozed(t, rows.now)
+    val asleep = (under == PhoneSection.STARRED || under == PhoneSection.COORDINATORS) && InboxSections.isAsleep(t, rows.now)
     var menu by remember { mutableStateOf(false) }
     val state = rememberSwipeToDismissBoxState()
     LaunchedEffect(state.currentValue) {
@@ -699,7 +704,7 @@ fun ThreadRow(
         // nothing needed. Not for unread alone: a running thread is always
         // unread, and its working mark already says so.
         val done = kind == RowStatus.Kind.TIME && t.unread && !t.needsYou
-        val needs = kind == RowStatus.Kind.NEEDS_YOU || (t.needsYou && kind != RowStatus.Kind.WORKING)
+        val needs = RowStatus.wantsMike(t)
         Box(Modifier.width(14.dp), contentAlignment = Alignment.Center) {
             when {
                 done -> Icon(Line.Check, "Done, unread", Modifier.size(10.dp), tint = signals.accent)
@@ -713,7 +718,7 @@ fun ThreadRow(
                 Text(
                     LocalModel.current.title(t, pending),
                     style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (t.needsYou || kind == RowStatus.Kind.NEEDS_YOU || done) FontWeight.SemiBold else FontWeight.Normal,
+                    fontWeight = if (t.needsYou || needs || done) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
                 )
                 if (t.starredAt != null) {
@@ -729,7 +734,7 @@ fun ThreadRow(
                 val model = LocalModel.current
                 val runners by model.runners.collectAsStateWithLifecycle()
                 val runner = if (runners.size > 1) runners.firstOrNull { it.runnerId == t.runnerId }?.name else null
-                val doing = t.working?.takeIf { t.isBusy || (t.pendingApproval == null && !t.waitingOnMike) }
+                val doing = RowStatus.doing(t)
                 val line = listOfNotNull(InboxSections.wakeLine(t, now), t.placeText, runner, doing).joinToString(" · ")
                 Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))

@@ -126,6 +126,14 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a done card with pick-one follow-ups and a recommendation',
+    shows: ['Ready for the next move.', 'Ship the quick fix now', 'Refactor the store first'],
+    play: (p) => {
+      p.say('Ready for the next move.');
+      p.endTurn({ needs: 'nothing', next: ['Ship the quick fix now', 'Refactor the store first'], nextPick: 'one', nextSuggested: 0 });
+    },
+  },
+  {
     // The done card's loose ends (experiment looseEnds): a check-in it
     // booked, under "Coming back" with its time (API 73 for the phone).
     name: 'a done card with a check-in booked',
@@ -175,6 +183,20 @@ export const SCENARIOS: Scenario[] = [
       p.approvePlan();
       p.say('Building it.');
       p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    name: 'a thread the quiet inbox archived, brought back with Should have shown me',
+    // The notes saying it was archived and brought back are the Mac's own,
+    // like every archive note: only a login's notes go to the mirror
+    // (sync.ts toMessageDoc), so the phone, the website and another Mac
+    // show the reply alone (parity run, 23 Nov 2026).
+    shows: ['Renamed the setting.'],
+    play: (p) => {
+      p.say('Renamed the setting.');
+      p.endTurn({ needs: 'nothing' });
+      p.quietlyArchived('A receipt for what was asked.');
+      p.shouldHaveShown();
     },
   },
   {

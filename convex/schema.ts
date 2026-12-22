@@ -14,6 +14,7 @@ import { boxStateV } from './boxStates';
 import { requiredUnlessStepping } from './stepping';
 import { tokenStateV } from './cloudTokenStates';
 import { installStateV } from './relayInstallStates';
+import { grantStateV } from './boxTokenGrantStates';
 
 // A thread's sharing, as the runner mirrors it (ThreadShare in
 // docs/protocol.md): "link" is readable by anyone with /s/<slug>; "off"
@@ -40,6 +41,13 @@ export const messageButton = v.object({
   pressedThreadId: v.optional(v.string()),
   failed: v.optional(v.string()),
 });
+
+export const usagePool = v.object({ id: v.string(), title: v.string(), accountIds: v.array(v.string()) });
+// API 104: a Codex login's usage resets (with when they were read, so the
+// newest read wins on every runner) and the hint to use one
+// (docs/protocol/settings.md, "Telling Mike about resets").
+export const usageResets = v.object({ available: v.number(), nextExpiresAt: v.optional(v.string()), readAt: v.optional(v.string()) });
+export const resetHint = v.object({ why: v.string(), available: v.number(), nextExpiresAt: v.optional(v.string()) });
 
 export const threadFields = {
   threadId: v.string(),
@@ -78,6 +86,7 @@ export const threadFields = {
   archivedAt: v.optional(v.string()),
   // Mike starred it: the phone's Starred section. Since API 27.
   starredAt: v.optional(v.string()),
+  coordinatorProjectId: v.optional(v.string()),
   costUsd: v.optional(v.number()),
   projects: v.optional(v.array(v.object({ id: v.string(), title: v.string() }))),
   working: v.optional(v.string()), // the working line: what the CLI is doing in the background
@@ -113,6 +122,10 @@ export const threadFields = {
   asksSeq: v.optional(v.number()),
   // A finished turn's suggested follow-ups (end_turn's `next`), since API 14.
   next: v.optional(v.array(v.string())),
+  // "one" when `next` items are mutually exclusive directions (API 103); absent means multi-pick.
+  nextPick: v.optional(v.literal('one')),
+  // Index into `next` of the agent's recommendation when nextPick is "one" (API 103).
+  nextSuggested: v.optional(v.number()),
   // The done card's loose ends (docs/protocol/threads.md, "Loose ends"; experiment
   // looseEnds), since API 73: what the runner found still open on a thread
   // whose last turn needs nothing, for the phone's done card. kind is
@@ -166,6 +179,10 @@ export const threadFields = {
   // carries on by itself once the runner can, since API 34: the phone's
   // row says "Waiting for connection" rather than Failed.
   waitingForNetwork: v.optional(v.object({ since: v.string() })),
+  // What it's waiting on, worked out by its runner for every app to draw
+  // (docs/protocol/needs-you.md, "Wait state"). Since API 99; a string, so a
+  // state a newer runner adds doesn't turn the row down.
+  waitState: v.optional(v.string()),
   // The approval or question the thread is waiting on, if any (step 2).
   pendingApproval: v.optional(
     v.union(
@@ -244,6 +261,7 @@ export const appSchema = defineSchema({
     startedAt: v.string(),
     draining: v.boolean(),
     threadCount: v.number(),
+    usagePools: v.optional(v.array(usagePool)), // since API 101
     // Whether Mike is at this Mac (the Mac app connected and the keyboard or
     // mouse used in the last two minutes), from sync:setPresence (API 3).
     // Only believed while lastSeenAt is recent: a sleeping Mac counts as away.
@@ -278,6 +296,17 @@ export const appSchema = defineSchema({
     box: v.optional(v.object({ serviceId: v.id('runnerServices') })),
   }).index('by_runnerId', ['runnerId']),
 
+  // The box image main's workflow last promoted for a Fly app, by digest:
+  // what a virtual runner that follows main boots (boxImage.ts). One row an app.
+  boxImages: defineTable({
+    app: v.string(),
+    image: v.string(),
+    // The main commit the workflow ran on, from its OIDC token.
+    commit: v.string(),
+    // That token's iat (seconds): promotions only go forward.
+    issuedAt: v.number(),
+    promotedAt: v.number(),
+  }).index('by_app', ['app']),
   // Virtual runners (docs/virtual-runners.md, decision 2): one row each, a
   // service that starts a box per thread on a provider as needed.
   runnerServices: defineTable({
@@ -285,7 +314,9 @@ export const appSchema = defineSchema({
     // Which adapter (convex/boxProviders/<provider>.ts, boxService.ts PROVIDERS): 'fly'.
     provider: v.string(),
     box: v.object({ cpus: v.number(), memoryMb: v.number() }),
-    // The OCI image every box starts from (the runner in box mode).
+    // The OCI image every box starts from (the runner in box mode), pinned
+    // by digest, or registry.fly.io/<FLY_APP>:latest for one that follows
+    // main: its boxes boot the digest promoted then (boxImage.ts), never the tag.
     image: v.string(),
     region: v.optional(v.string()),
     // Defaults in BOX_LIMITS (boxes.ts): 5 boxes awake at once, sleep after
@@ -437,6 +468,10 @@ export const appSchema = defineSchema({
     .index('by_machine', ['providerBoxId']),
   reapQueued: defineTable({ providerBoxId: v.string(), at: v.number(), job: v.optional(v.string()) }).index('by_box', ['providerBoxId']),
 
+  boxTokenGrants: defineTable({
+    boxId: v.id('boxes'), login: v.string(), keyHash: v.string(), sealedToken: v.string(), grantState: grantStateV,
+  }).index('by_box', ['boxId']).index('by_login_state', ['login', 'grantState.kind', 'grantState.afterSetAt']),
+
   cloudTokens: defineTable({
     login: v.string(),
     sealed: v.string(),
@@ -494,6 +529,7 @@ export const appSchema = defineSchema({
     title: v.string(),
     cwd: v.string(),
     accountId: v.string(),
+    poolId: v.optional(v.string()), // since API 101
     provider: v.string(),
     model: v.optional(v.string()),
     status: v.string(),
@@ -505,16 +541,23 @@ export const appSchema = defineSchema({
     snoozedUntil: v.optional(v.string()),
     archivedAt: v.optional(v.string()),
     starredAt: v.optional(v.string()), // since API 27
+    coordinatorProjectId: v.optional(v.string()), // since API 102
     // Who started it, when that wasn't Mike: the row's byline. Since API 23.
     startedBy: v.optional(v.object({ kind: v.string(), label: v.string(), icon: v.optional(v.string()), threadTitle: v.optional(v.string()), why: v.optional(v.string()) })),
     // What Mike last said to it, one line: the Mac row's "You: ...". Since API 32.
     asked: v.optional(v.string()),
-    // What Mike first asked it, one line: another Mac's Feed card. Since API 96.
+    // What Mike first asked it, one line, for the Feed (API 96). The Feed
+    // was taken out on 23 Nov 2026 and runners stopped sending it, so
+    // nothing reads it; runners from before still send it, and old rows
+    // have it, so it stays until a schema tidy.
     request: v.optional(v.string()),
     recap: v.optional(v.string()), // the recap box's, gone 11 Nov; kept so old rows load
     keywords: v.optional(v.string()), // the librarian's search words, since API 74
     // Its access mode, so another Mac's composer shows it. Since API 88.
     permissionMode: v.optional(v.string()),
+    // What it's waiting on (docs/protocol/needs-you.md, "Wait state"), so
+    // another Mac sorts it as its own runner does. Since API 99.
+    waitState: v.optional(v.string()),
     // Since API 29: when the backend last wrote the row, so a watching
     // runner reads only rows changed since its last answer
     // (sync:threadIndexSince), and `deleted` marks a thread that's gone,
@@ -690,10 +733,13 @@ export const appSchema = defineSchema({
   // (push.ts), kept across the runner's writes.
   // pushHeldAt: a push to "when I'm away" phones held back because Mike was
   // at the Mac; it goes out if he leaves while the thread still needs him.
+  // alertedAt: when push:notify last delivered an alert for it still up on
+  // a phone; the clear that takes it down (push:clear) unsets it, so each
+  // alert is cleared at most once (sync.ts upsertThreads).
   // view "overflow": a runner key's thread past its view's cap (sync.ts
   // upsertThreads): out of the lists the phone reads whole, everything
   // else kept; wantView is the view it's really in, which reads by id show.
-  threads: defineTable({ ...threadFields, view: v.union(...[...views, 'overflow' as const].map((x) => v.literal(x))), wantView: v.optional(v.union(...views.map((x) => v.literal(x)))), pushedAt: v.optional(v.number()), pushHeldAt: v.optional(v.number()), updatedMs: v.optional(v.number()) })
+  threads: defineTable({ ...threadFields, view: v.union(...[...views, 'overflow' as const].map((x) => v.literal(x))), wantView: v.optional(v.union(...views.map((x) => v.literal(x)))), pushedAt: v.optional(v.number()), pushHeldAt: v.optional(v.number()), alertedAt: v.optional(v.number()), updatedMs: v.optional(v.number()) })
     // phone:threadsSince (API 43): the rows written since a client last heard.
     // updatedMs moves with what a list shows, not with the mirror's own push
     // marks, so those re-run nothing.
@@ -746,6 +792,9 @@ export const appSchema = defineSchema({
     // The open card's asks a user's message answered, each its question and
     // the pick (since API 89), so the phone draws them as answers, as the Mac does.
     answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))),
+    // Why the runner sent its own message (origin "runner"), a few words
+    // (since API 98): the header of its quiet note, as the Mac draws it.
+    wakeReason: v.optional(v.string()),
     at: v.string(),
     pagedAt: v.optional(v.number()),
     // The runner key's runner that wrote it, so past its message budget its
@@ -753,6 +802,8 @@ export const appSchema = defineSchema({
     runnerId: v.optional(v.string()),
   })
     .index('by_thread_seq', ['threadId', 'seq'])
+    // A runner key's newest row of its own in a thread (sync.ts messageHeads, Daybreak 178).
+    .index('by_thread_runner_seq', ['threadId', 'runnerId', 'seq'])
     .index('by_thread_pagedAt', ['threadId', 'pagedAt'])
     .index('by_pagedAt', ['pagedAt'])
     .index('by_runnerId', ['runnerId'])
@@ -1166,6 +1217,8 @@ export const appSchema = defineSchema({
     // Since API 97: with poolId, the kind of login ("opencode") a pool of
     // several kinds starts its threads on.
     provider: v.optional(v.string()),
+    // Since API 100: each thread it starts begins starred.
+    starThreads: v.optional(v.boolean()),
     claim: v.optional(v.object({ holder: v.string(), until: v.number() })),
     runRequestedAt: v.optional(v.string()),
     // When what a runner reads last changed (API 48), for sync:schedulesSince.
@@ -1259,6 +1312,7 @@ export const appSchema = defineSchema({
     loginEndsAt: v.optional(v.string()),
     signedOut: v.optional(v.boolean()),
     yearToken: v.optional(v.object({ madeAt: v.optional(v.string()) })),
+    resetHint: v.optional(resetHint),
     usage: v.optional(
       v.object({
         windows: v.array(v.object({ kind: v.string(), title: v.string(), remainingPercent: v.number(), resetsAt: v.optional(v.string()), detail: v.optional(v.string()) })),
@@ -1267,6 +1321,7 @@ export const appSchema = defineSchema({
         stale: v.optional(v.boolean()),
         blocked: v.optional(v.boolean()),
         notice: v.optional(v.string()),
+        resets: v.optional(usageResets),
       }),
     ),
   })

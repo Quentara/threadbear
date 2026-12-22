@@ -6,6 +6,7 @@
 use crate::composer::Composer;
 use crate::style;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Enter, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
@@ -136,6 +137,22 @@ impl Composer {
         threadbear_core::sidebar::work_wait_row(thread, &threadbear_core::chrono::Local::now())
     }
 
+    /// The done card's title: Done, or what it's waiting on with a spinner.
+    /// A long thread title ends in "…" short of Archive, the whole of it in
+    /// the tip (25 Nov: one ran on under the button).
+    fn done_heading(&self, tick: AnyElement, cx: &App) -> AnyElement {
+        match self.waiting_on_work(cx) {
+            Some((words, tip)) => h_flex()
+                .id("waiting-on-work")
+                .flex_1()
+                .min_w_0()
+                .child(card_title(self.waiting_spinner(cx), 4., words, cx))
+                .tip(tip)
+                .into_any_element(),
+            None => card_title(tick, 2.5, "Done", cx).into_any_element(),
+        }
+    }
+
     fn waiting_spinner(&self, cx: &App) -> AnyElement {
         crate::spinner::Spinner::new()
             .with_size(px(13.))
@@ -161,6 +178,9 @@ impl Composer {
                 });
             }
         }
+        self.card
+            .picks
+            .retain(|index, _| !card.resolved.contains(index));
     }
 
     /// The card's saved Something else words (drafts.rs), into each box not
@@ -304,6 +324,9 @@ impl Composer {
         let Some(card) = self.open_card(cx) else {
             return;
         };
+        if !card.can_answer(ask) {
+            return;
+        }
         self.sync_card(&card, cx);
         let key = ask as i64;
         let picked = self.card.picks.get(&key) == Some(&option);
@@ -339,12 +362,11 @@ impl Composer {
                         return;
                     }
                     if let Some(card) = this.open_card(cx) {
-                        if let Some(next) = composer::next_unanswered(
-                            page,
-                            card.asks.len(),
-                            &this.card.picks,
-                            false,
-                        ) {
+                        let mut picks = this.card.picks.clone();
+                        picks.extend(card.resolved.iter().map(|&index| (index, 0)));
+                        if let Some(next) =
+                            composer::next_unanswered(page, card.asks.len(), &picks, false)
+                        {
                             this.set_page(next, cx);
                         }
                     }
@@ -400,7 +422,11 @@ impl Composer {
 
     fn toggle_follow_up(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let key = index as i64;
+        let pick_one = self.open_card(cx).is_some_and(|c| c.next_pick_one());
         if !self.card.next_picks.remove(&key) {
+            if pick_one {
+                self.card.next_picks.clear();
+            }
             self.card.next_picks.insert(key);
             if !cx.reduce_motion() {
                 self.card.ticked = Some(index);
@@ -463,11 +489,13 @@ impl Composer {
     }
 
     /// `at`: where the click was, for the menu Archive opens while the
-    /// inboxGuess experiment is on (`archive_from_card`).
+    /// inboxGuess experiment is on (`archive_from_card`). This box's own
+    /// thread, which in a thread's own panel isn't the main panel's.
     fn archive_thread(&self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(app) = self.app.upgrade() {
-            app.update(cx, |app, cx| app.archive_from_card(at, window, cx));
-        }
+        let (Some(app), Some(id)) = (self.app.upgrade(), self.thread_id.clone()) else {
+            return;
+        };
+        app.update(cx, |app, cx| app.archive_from_card(id, at, window, cx));
     }
 
     /// The box under an ask's "Something else" (AskAnswerBox): its own text
@@ -556,6 +584,9 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.open_card(cx).is_some_and(|card| card.can_answer(ask)) {
+            return;
+        }
         if command || !self.show_unanswered(ask, true, window, cx) {
             self.send(window, cx);
         }
@@ -574,7 +605,8 @@ impl Composer {
         let Some(card) = self.open_card(cx) else {
             return false;
         };
-        let filled = composer::filled_picks(&self.card.picks, &self.card.notes);
+        let mut filled = composer::filled_picks(&self.card.picks, &self.card.notes);
+        filled.extend(card.resolved.iter().map(|&index| (index, 0)));
         let Some(next) = composer::next_unanswered(ask, card.asks.len(), &filled, or_this) else {
             return false;
         };
@@ -596,13 +628,14 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.card.picks.is_empty()
-            && self.card.next_picks.is_empty()
-            && self.card.explain.is_empty()
-        {
+        let Some(card) = self.open_card(cx) else {
+            return false;
+        };
+        let has_answers = !card.active_picks(&self.card.picks).is_empty();
+        if !has_answers && self.card.next_picks.is_empty() && self.card.explain.is_empty() {
             return false;
         }
-        if !self.card.picks.is_empty() && self.show_unanswered(self.card.page, true, window, cx) {
+        if has_answers && self.show_unanswered(self.card.page, true, window, cx) {
             return true;
         }
         self.send(window, cx);
@@ -642,7 +675,8 @@ impl Composer {
                 Value::Null,
             ));
         }
-        let answers = composer::answers(&card.asks, &self.card.picks, &self.card.notes);
+        let picks = card.active_picks(&self.card.picks);
+        let answers = composer::answers(&card.asks, &picks, &self.card.notes);
         if answers.is_empty() {
             return None;
         }
@@ -650,9 +684,9 @@ impl Composer {
             .iter()
             .map(|(_, a)| json!({ "action": a.action, "answer": a.answer }))
             .collect();
-        let images = composer::note_images(&card.asks, &self.card.picks, &self.card.notes);
+        let images = composer::note_images(&card.asks, &picks, &self.card.notes);
         Some((
-            composer::answers_message(&card.asks, &self.card.picks, &self.card.notes, words),
+            composer::answers_message(&card.asks, &picks, &self.card.notes, words),
             images,
             Value::Array(answers_json),
         ))
@@ -661,13 +695,15 @@ impl Composer {
     /// What the box's card asks for next: its placeholder, by what's picked
     /// (ComposerView.placeholder).
     pub(crate) fn card_placeholder(&self, cx: &App) -> &'static str {
-        let needs_you = self.open_card(cx).is_some_and(|c| !c.is_done());
-        if !self.card.picks.is_empty()
+        let Some(card) = self.open_card(cx) else {
+            return "Message";
+        };
+        if !card.active_picks(&self.card.picks).is_empty()
             || !self.card.next_picks.is_empty()
             || !self.card.explain.is_empty()
         {
             "Add anything else…"
-        } else if needs_you {
+        } else if !card.is_done() {
             "Or say something else…"
         } else {
             "Message"
@@ -702,6 +738,9 @@ impl Composer {
         );
         let card = card?;
         self.sync_card(&card, cx);
+        if self.done_card_empty(&card, cx) {
+            return None;
+        }
         let body = if card.is_done() {
             self.render_done_card(&card, settle.filter(|_| !cx.reduce_motion()), window, cx)
         } else {
@@ -750,6 +789,50 @@ impl Composer {
         )
     }
 
+    /// A coordinator is never archived, so its done card has no Done
+    /// heading (26 Nov: Mike saw a lone "Done" on one), and with no
+    /// follow-ups or loose ends it has nothing to show at all. Waiting on
+    /// its own work, it still says what for.
+    fn done_heading_dropped(&self, cx: &App) -> bool {
+        self.pane
+            .upgrade()
+            .is_some_and(|pane| pane.read(cx).summary.is_coordinator())
+            && self.waiting_on_work(cx).is_none()
+    }
+
+    fn done_card_empty(&self, card: &AsksCard, cx: &App) -> bool {
+        card.is_done()
+            && card.next.is_empty()
+            && card.loose_ends.as_ref().is_none_or(|ends| ends.is_empty())
+            && self.done_heading_dropped(cx)
+    }
+
+    fn render_done_archive(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pane = self.pane.upgrade()?;
+        let summary = &pane.read(cx).summary;
+        if summary.is_coordinator() {
+            return None;
+        }
+        // Already archived, it offers the way back instead (26 Nov: an
+        // archived thread's card still said Archive).
+        let (label, tip) = done_archive_words(summary.is_archived());
+        let this = cx.entity().downgrade();
+        Some(
+            card_button(("done-archive", 0usize), label, ButtonLook::Plain, tip, cx)
+                .test_support()
+                .role(Role::Button)
+                .aria_label(tip)
+                .on_click(move |event, window, cx| {
+                    if let Some(this) = this.upgrade() {
+                        this.update(cx, |this, cx| {
+                            this.archive_thread(event.position(), window, cx)
+                        });
+                    }
+                })
+                .into_any_element(),
+        )
+    }
+
     /// RowRenderer.doneText: Done, with Archive at the right, and the agent's
     /// follow-ups under "Or carry on", each a row with a tick and a "?".
     fn render_done_card(
@@ -778,37 +861,20 @@ impl Composer {
         // from, or the app restarting onto what it landed): what for, with a
         // spinner, as it hasn't finished (19 Nov: one waiting to land read
         // Done and was archived with nothing landed).
-        let heading = match self.waiting_on_work(cx) {
-            Some((words, _)) => {
-                card_title(self.waiting_spinner(cx), 4., words, cx).into_any_element()
-            }
-            None => card_title(tick, 2.5, "Done", cx).into_any_element(),
-        };
-        column = column.child(
-            h_flex()
-                .w_full()
-                .h(px(metrics::PAGED_HEADING))
-                .justify_between()
-                .child(heading)
-                .child(
-                    card_button(
-                        ("done-archive", 0usize),
-                        "Archive",
-                        ButtonLook::Plain,
-                        "Archive this thread",
-                        cx,
-                    )
-                    .on_click({
-                        let this = this.clone();
-                        move |ev, window, cx| {
-                            if let Some(this) = this.upgrade() {
-                                let at = ev.position();
-                                this.update(cx, |this, cx| this.archive_thread(at, window, cx));
-                            }
-                        }
+        if !self.done_heading_dropped(cx) {
+            let heading = self.done_heading(tick, cx);
+            column = column.child(
+                h_flex()
+                    .w_full()
+                    .h(px(metrics::PAGED_HEADING))
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(heading)
+                    .when_some(self.render_done_archive(cx), |row, button| {
+                        row.child(button)
                     }),
-                ),
-        );
+            );
+        }
         // What's still open (doneText): a booked check-in alone goes under
         // "Coming back", as it doesn't stop an archive.
         if let Some(ends) = &card.loose_ends {
@@ -875,101 +941,151 @@ impl Composer {
             }
         }
         if !card.next.is_empty() {
-            column = column.child(small_label("Or carry on", cx));
-            for (index, follow_up) in card.next.iter().enumerate() {
-                let (ticked, explained) = (
-                    self.card.next_picks.contains(&(index as i64)),
-                    self.card.explain.contains(&(index as i64)),
-                );
-                // Just ticked: its circle pops as the tick draws in.
-                let popping = self
-                    .card
-                    .ticked
-                    .filter(|i| ticked && *i == index)
-                    .map(|_| first_frame(&self.card.tick_started).elapsed())
-                    .filter(|e| *e < threadbear_core::juice::TICK_POP);
-                if popping.is_some() {
-                    window.request_animation_frame();
-                }
-                let this2 = this.clone();
-                let this3 = this.clone();
-                // A row is a body line, 8 over and 8 under; its hover fill
-                // reaches 5 past the line each way (drawHoveredRow), so the
-                // fills sit 6 apart.
-                column = column.child(
-                    h_flex()
-                        .id(("follow-up", index))
-                        .role(Role::Button)
-                        .w_full()
-                        .items_start()
-                        .mt(px(if index == 0 { 3. } else { 6. }))
-                        .pl(px(metrics::ROW_INSET))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(style::hover_fill(cx)))
-                        .tip("Send this with your next message")
-                        .on_click(move |_, window, cx| {
-                            if let Some(this) = this2.upgrade() {
-                                this.update(cx, |this, cx| {
-                                    this.toggle_follow_up(index, window, cx)
-                                });
-                            }
-                        })
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(metrics::ROW_WORDS - metrics::ROW_INSET))
-                                .h(px(style::size::BODY_LINE))
-                                .flex()
-                                .items_center()
-                                .child(tick_circle(ticked, popping, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(style::size::BODY))
-                                .line_height(px(style::size::BODY_LINE))
-                                .text_color(style::label_text(cx))
-                                .child(follow_up.clone()),
-                        )
-                        .child(
-                            div()
-                                .id(("follow-up-explain", index))
-                                .role(Role::Button)
-                                .flex_none()
-                                .mx(px(8.))
-                                .size(px(22.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(style::hover_fill(cx)))
-                                .child(
-                                    Icon::from(IconName::CircleQuestionMark)
-                                        .with_size(px(14.))
-                                        .text_color(if explained {
-                                            style::accent(cx)
-                                        } else {
-                                            style::quiet_text(cx)
-                                        }),
-                                )
-                                .tip("Ask what this means")
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(this) = this3.upgrade() {
-                                        this.update(cx, |this, cx| {
-                                            this.toggle_explain(index, window, cx)
-                                        });
-                                    }
-                                }),
-                        ),
-                );
-            }
+            column = self.render_done_follow_ups(column, card, &this, window, cx);
         }
         column.into_any_element()
+    }
+
+    fn render_done_follow_ups(
+        &mut self,
+        mut column: Div,
+        card: &AsksCard,
+        this: &gpui::WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pick_one = card.next_pick_one();
+        column = column.child(small_label(
+            if pick_one {
+                "Or pick one"
+            } else {
+                "Or carry on"
+            },
+            cx,
+        ));
+        for (index, follow_up) in card.next.iter().enumerate() {
+            let (ticked, explained) = (
+                self.card.next_picks.contains(&(index as i64)),
+                self.card.explain.contains(&(index as i64)),
+            );
+            let suggested = pick_one && card.next_suggested == Some(index);
+            // Just ticked: its circle pops as the tick draws in.
+            let popping = self
+                .card
+                .ticked
+                .filter(|i| !pick_one && ticked && *i == index)
+                .map(|_| first_frame(&self.card.tick_started).elapsed())
+                .filter(|e| *e < threadbear_core::juice::TICK_POP);
+            if popping.is_some() {
+                window.request_animation_frame();
+            }
+            let this2 = this.clone();
+            let this3 = this.clone();
+            // A row is a body line, 8 over and 8 under; its hover fill
+            // reaches 5 past the line each way (drawHoveredRow), so the
+            // fills sit 6 apart.
+            column = column.child(
+                h_flex()
+                    .id(("follow-up", index))
+                    .role(Role::Button)
+                    .w_full()
+                    .items_start()
+                    .mt(px(if index == 0 { 3. } else { 6. }))
+                    .pl(px(metrics::ROW_INSET))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(style::hover_fill(cx)))
+                    .tip(if pick_one {
+                        "Pick this direction to send"
+                    } else {
+                        "Send this with your next message"
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(this) = this2.upgrade() {
+                            this.update(cx, |this, cx| this.toggle_follow_up(index, window, cx));
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(metrics::ROW_WORDS - metrics::ROW_INSET))
+                            .h(px(style::size::BODY_LINE))
+                            .flex()
+                            .items_center()
+                            .child(if pick_one {
+                                radio_circle(ticked, cx).into_any_element()
+                            } else {
+                                tick_circle(ticked, popping, cx).into_any_element()
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(style::size::BODY))
+                                    .line_height(px(style::size::BODY_LINE))
+                                    .text_color(style::label_text(cx))
+                                    .child(follow_up.clone()),
+                            )
+                            .when(suggested, |s| {
+                                s.child(
+                                    h_flex()
+                                        .mt(px(2.))
+                                        .items_baseline()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.))
+                                                .text_color(style::recommended_star(cx))
+                                                .child("★"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(style::size::SMALL))
+                                                .text_color(style::secondary_label(cx))
+                                                .child("Recommended"),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("follow-up-explain", index))
+                            .role(Role::Button)
+                            .flex_none()
+                            .mx(px(8.))
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(style::hover_fill(cx)))
+                            .child(
+                                Icon::from(IconName::CircleQuestionMark)
+                                    .with_size(px(14.))
+                                    .text_color(if explained {
+                                        style::accent(cx)
+                                    } else {
+                                        style::quiet_text(cx)
+                                    }),
+                            )
+                            .tip("Ask what this means")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(this) = this3.upgrade() {
+                                    this.update(cx, |this, cx| {
+                                        this.toggle_explain(index, window, cx)
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+        column
     }
 
     /// RowRenderer.asksText: the heading, then each ask with its answers. Over
@@ -1123,7 +1239,7 @@ impl Composer {
             {
                 let body = v_flex()
                     .w_full()
-                    .child(self.render_ask(index, ask, numbered, window, cx));
+                    .child(self.render_card_ask(card, index, ask, numbered, window, cx));
                 let cell = div().w_full().min_w_0().col_start(1).row_start(1);
                 pages = pages.child(match slide {
                     // The two asks sliding like a deck (CardDeck): the next
@@ -1164,10 +1280,31 @@ impl Composer {
             column = column.child(pages);
         } else {
             for (index, ask) in card.asks.iter().enumerate() {
-                column = column.child(self.render_ask(index, ask, numbered, window, cx));
+                column = column.child(self.render_card_ask(card, index, ask, numbered, window, cx));
             }
         }
         column.into_any_element()
+    }
+
+    fn render_card_ask(
+        &mut self,
+        card: &AsksCard,
+        index: usize,
+        ask: &Ask,
+        numbered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if card.can_answer(index) {
+            return self.render_ask(index, ask, numbered, window, cx);
+        }
+        v_flex()
+            .gap(px(4.))
+            .p(px(8.))
+            .text_color(style::secondary_text(cx))
+            .child(ask.action.clone())
+            .child(small_label("Handled on the task board", cx))
+            .into_any_element()
     }
 
     /// One of an ask's links: through the thread's own link handling, as a
@@ -1211,9 +1348,10 @@ impl Composer {
 }
 
 /// What drawing a card's asks (`render_ask`) needs from what it's on: the
-/// composer's card (here), or a thread's decision on its project's page
-/// (project_decisions.rs), so the two look and answer alike, Recommended
-/// star, rows and Something else box included.
+/// composer's card (here) is the only one now. It was shared with the
+/// Projects page's decision cards until the projectDecisions experiment was
+/// taken out (24 Nov 2026), and stays a trait so another host can draw asks
+/// the same way.
 pub(crate) trait AskHost: Sized + 'static {
     /// The answer picked on this ask, `OWN_ANSWER` for Something else.
     fn ask_pick(&self, ask: usize) -> Option<i64>;
@@ -1228,12 +1366,6 @@ pub(crate) trait AskHost: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
-    /// While the card's answer is on its way, where the host shows that on
-    /// the card itself (the Feed's): Some, with this ask's pick, whose
-    /// button spins while every answer takes no clicks. None otherwise.
-    fn ask_sending(&self, _ask: usize, _cx: &App) -> Option<Option<i64>> {
-        None
-    }
     /// When this answer was picked, if that was a click a moment ago: its
     /// button fills and hops, or its row's circle pops. None where a host
     /// doesn't animate its picks.
@@ -1310,8 +1442,6 @@ pub(crate) trait AskHost: Sized + 'static {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let picked = self.ask_pick(index);
-        // Its answer on the way: the pressed one spins, nothing takes a click.
-        let sending = self.ask_sending(index, cx);
         // Picked a moment ago: how long since, while its motion's going.
         let picking = picked
             .and_then(|p| self.ask_picked_at(index, p))
@@ -1482,16 +1612,6 @@ pub(crate) trait AskHost: Sized + 'static {
                     choice.clone()
                 };
                 let this = this.clone();
-                if let Some(pressed) = sending {
-                    buttons = buttons.child(sending_button(
-                        ("answer", index * 100 + n),
-                        choice,
-                        look,
-                        pressed == Some(n as i64),
-                        cx,
-                    ));
-                    continue;
-                }
                 let button = match picking.filter(|_| is_picked) {
                     Some(since) => picking_button(
                         ("answer", index * 100 + n),
@@ -1518,51 +1638,40 @@ pub(crate) trait AskHost: Sized + 'static {
             }
             let own = picked == Some(OWN_ANSWER);
             let this2 = this.clone();
-            if let Some(pressed) = sending {
-                buttons = buttons.child(sending_button(
+            let own_button = match picking.filter(|_| own) {
+                Some(since) => picking_button(
                     ("answer-own", index),
-                    "Something else",
-                    ButtonLook::Plain,
-                    pressed == Some(OWN_ANSWER),
+                    "✓ Something else",
+                    "Answer in your own words",
+                    since,
                     cx,
-                ));
-            } else {
-                let own_button = match picking.filter(|_| own) {
-                    Some(since) => picking_button(
-                        ("answer-own", index),
-                        "✓ Something else",
-                        "Answer in your own words",
-                        since,
-                        cx,
-                    ),
-                    None => card_button(
-                        ("answer-own", index),
-                        if own {
-                            "✓ Something else"
-                        } else {
-                            "Something else…"
-                        },
-                        if own {
-                            ButtonLook::Picked
-                        } else {
-                            ButtonLook::Plain
-                        },
-                        "Answer in your own words",
-                        cx,
-                    ),
-                };
-                buttons = buttons.child(own_button.on_click(move |_, window, cx| {
-                    if let Some(this) = this2.upgrade() {
-                        this.update(cx, |this, cx| {
-                            this.ask_pick_answer(index, OWN_ANSWER, window, cx)
-                        });
-                    }
-                }));
-            }
+                ),
+                None => card_button(
+                    ("answer-own", index),
+                    if own {
+                        "✓ Something else"
+                    } else {
+                        "Something else…"
+                    },
+                    if own {
+                        ButtonLook::Picked
+                    } else {
+                        ButtonLook::Plain
+                    },
+                    "Answer in your own words",
+                    cx,
+                ),
+            };
+            buttons = buttons.child(own_button.on_click(move |_, window, cx| {
+                if let Some(this) = this2.upgrade() {
+                    this.update(cx, |this, cx| {
+                        this.ask_pick_answer(index, OWN_ANSWER, window, cx)
+                    });
+                }
+            }));
             block = block.child(buttons);
         } else {
-            block = block
-                .child(self.render_answer_rows(index, ask, picked, picking, sending, indent, cx));
+            block = block.child(self.render_answer_rows(index, ask, picked, picking, indent, cx));
         }
         if picked == Some(OWN_ANSWER) {
             let input = self.ask_answer_box(index, window, cx);
@@ -1658,24 +1767,19 @@ pub(crate) trait AskHost: Sized + 'static {
 
     /// An ask's answers as rows (RowRenderer.answerRows): a circle, the label,
     /// a star and "Recommended" on the agent's, what it does under it, then "Something else…".
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "baselined when the lint was turned on (20 Nov 2026); take it off when this is next split up"
-    )]
     fn render_answer_rows(
         &mut self,
         index: usize,
         ask: &Ask,
         picked: Option<i64>,
         picking: Option<Duration>,
-        sending: Option<Option<i64>>,
         indent: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let choices = composer::choices(ask);
         let this = cx.entity().downgrade();
         // As the Swift rows are laid out, a paragraph each (measured against
-        // its composer card and decisions page, which draw them the same): a
+        // its composer card): a
         // box with a small corner 4 under the ask's words, 14 over the first
         // row's words (12 here, as its box starts 2 into that) and 6 over the
         // others', 2 and 6 under each (a point less where the hairline over a
@@ -1707,25 +1811,6 @@ pub(crate) trait AskHost: Sized + 'static {
                 .then(|| ask.option_notes.get(n).cloned())
                 .flatten()
                 .filter(|s| !s.is_empty());
-            // While its answer's on the way: the pressed row spins in its
-            // circle, and none of them takes a click.
-            let pressed = sending.is_some_and(|p| p == Some(value));
-            let mark = if pressed {
-                div()
-                    .size(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        crate::spinner::Spinner::new()
-                            .icon(gpui_kit::assets::IconName::LoaderCircle)
-                            .color(style::control_accent(cx))
-                            .with_size(px(14.)),
-                    )
-                    .into_any_element()
-            } else {
-                tick_circle(is_picked, picking.filter(|_| is_picked), cx).into_any_element()
-            };
             rows = rows.child(
                 h_flex()
                     .id(("answer-row", index * 100 + n))
@@ -1746,24 +1831,25 @@ pub(crate) trait AskHost: Sized + 'static {
                         s.border_t_1()
                             .border_color(style::primary_opacity(cx, 0.055))
                     })
-                    .when(sending.is_some() && !pressed, |s| s.opacity(0.45))
-                    .when(sending.is_none(), |s| {
-                        s.cursor_pointer()
-                            .hover(|s| s.bg(style::hover_fill(cx)))
-                            .tip(if own {
-                                "Answer in your own words"
-                            } else {
-                                "Pick this answer"
-                            })
-                            .on_click(move |_, window, cx| {
-                                if let Some(this) = this.upgrade() {
-                                    this.update(cx, |this, cx| {
-                                        this.ask_pick_answer(index, value, window, cx)
-                                    });
-                                }
-                            })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(style::hover_fill(cx)))
+                    .tip(if own {
+                        "Answer in your own words"
+                    } else {
+                        "Pick this answer"
                     })
-                    .child(div().pt(px(1.)).child(mark))
+                    .on_click(move |_, window, cx| {
+                        if let Some(this) = this.upgrade() {
+                            this.update(cx, |this, cx| {
+                                this.ask_pick_answer(index, value, window, cx)
+                            });
+                        }
+                    })
+                    .child(div().pt(px(1.)).child(tick_circle(
+                        is_picked,
+                        picking.filter(|_| is_picked),
+                        cx,
+                    )))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1967,7 +2053,7 @@ impl AskHost for Composer {
                     .bg(style::chip_fill(cx))
                     .when_some(path, |d, path| {
                         d.child(
-                            img(path)
+                            img(crate::rows::markdown::file_picture(&path.to_string_lossy()))
                                 .size(px(44.))
                                 .object_fit(ObjectFit::Cover)
                                 .when(!in_yet, |i| i.opacity(0.5)),
@@ -2122,6 +2208,9 @@ impl Composer {
         }
         let mut lines = vec![format!("{} picked", self.card.picks.len())];
         for (i, ask) in card.asks.iter().enumerate() {
+            if !card.can_answer(i) {
+                continue;
+            }
             let options = composer::choices(ask);
             // Each with what it does in brackets, when the agent said, and the
             // ask's links after, as the Swift dump's `decisions` has them (the
@@ -2234,7 +2323,7 @@ impl Composer {
             let Some(the_ask) = card.asks.get(ask.wrapping_sub(1)) else {
                 return Err(format!("no choice {pick}"));
             };
-            if *choice > composer::choices(the_ask).len() {
+            if !card.can_answer(ask - 1) || *choice > composer::choices(the_ask).len() {
                 return Err(format!("no choice {pick}"));
             }
             let option = if *choice == 0 {
@@ -2251,7 +2340,7 @@ impl Composer {
             let Ok(n) = n.parse::<usize>() else {
                 return Err(format!("no ask in {value}"));
             };
-            if !(1..=card.asks.len()).contains(&n) {
+            if !card.can_answer(n.wrapping_sub(1)) {
                 return Err(format!("no ask in {value}"));
             }
             let ask = n - 1;
@@ -2271,8 +2360,8 @@ impl Composer {
             let Some(ask) = n
                 .parse::<usize>()
                 .ok()
-                .filter(|n| (1..=card.asks.len()).contains(n))
-                .map(|n| n - 1)
+                .map(|n| n.wrapping_sub(1))
+                .filter(|&n| card.can_answer(n))
             else {
                 return Err(format!("no ask in {value}"));
             };
@@ -2386,12 +2475,17 @@ impl Composer {
                     .read(cx)
                     .ask_link_words(&link.title, &target)
             });
+        if self.done_card_empty(&card, cx) {
+            return None;
+        }
         if card.is_done() {
-            lines.push(
-                self.waiting_on_work(cx)
-                    .map(|(words, _)| words)
-                    .unwrap_or_else(|| "Done".to_owned()),
-            );
+            if !self.done_heading_dropped(cx) {
+                lines.push(
+                    self.waiting_on_work(cx)
+                        .map(|(words, _)| words)
+                        .unwrap_or_else(|| "Done".to_owned()),
+                );
+            }
             for (i, next) in card.next.iter().enumerate() {
                 let tick = if self.card.next_picks.contains(&(i as i64)) {
                     "[x]"
@@ -2575,13 +2669,17 @@ fn card_title(
     cx: &App,
 ) -> impl IntoElement {
     let words: SharedString = words.into();
+    // Shrinks to an ellipsis rather than running under the buttons beside it.
     h_flex()
-        .flex_none()
+        .flex_1()
+        .min_w_0()
         .items_center()
         .gap(px(gap))
         .child(mark)
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .relative()
                 .top(px(0.75))
                 .text_size(px(style::size::CARD_TITLE))
@@ -2724,19 +2822,6 @@ pub(crate) fn card_button(
     tip: &'static str,
     cx: &App,
 ) -> Stateful<Div> {
-    card_button_box(id, look, tip, cx)
-        .cursor_pointer()
-        .hover(|s| s.opacity(0.85))
-        .child(title.to_owned())
-}
-
-/// `card_button` with nothing in it yet.
-fn card_button_box(
-    id: impl Into<ElementId>,
-    look: ButtonLook,
-    tip: &'static str,
-    cx: &App,
-) -> Stateful<Div> {
     let (fill, text, edge) = match look {
         ButtonLook::Picked => (
             style::control_accent(cx),
@@ -2770,44 +2855,11 @@ fn card_button_box(
         .text_color(text)
         .text_size(px(style::size::LABEL))
         .line_height(px(16.))
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.85))
         // No tip where the button shows a card of its own instead.
         .when(!tip.is_empty(), |b| b.tip(tip))
-}
-
-/// An answer's button while the card's answer is on its way (the Feed's
-/// card): the pressed one in the accent with a spinner before its words,
-/// the rest faded. None of them takes a click till the runner answers.
-pub(crate) fn sending_button(
-    id: impl Into<ElementId>,
-    title: &str,
-    look: ButtonLook,
-    pressed: bool,
-    cx: &App,
-) -> Stateful<Div> {
-    let look = if pressed { ButtonLook::Picked } else { look };
-    let button = card_button_box(
-        id,
-        look,
-        if pressed {
-            "Sending this answer"
-        } else {
-            "Another answer is on its way"
-        },
-        cx,
-    );
-    if pressed {
-        return button
-            .gap(px(6.))
-            .opacity(0.85)
-            .child(
-                crate::spinner::Spinner::new()
-                    .icon(gpui_kit::assets::IconName::LoaderCircle)
-                    .color(gpui_kit::white())
-                    .with_size(px(12.)),
-            )
-            .child(title.to_owned());
-    }
-    button.opacity(0.4).child(title.to_owned())
+        .child(title.to_owned())
 }
 
 /// When a motion's first frame was drawn: now, the first time it's asked.
@@ -3047,6 +3099,31 @@ fn tick_circle(ticked: bool, popping: Option<Duration>, cx: &App) -> impl IntoEl
     }
 }
 
+fn radio_circle(picked: bool, cx: &App) -> impl IntoElement {
+    let side = px(16.);
+    if picked {
+        div()
+            .size(side)
+            .flex_none()
+            .rounded_full()
+            .border_2()
+            .border_color(style::accent(cx))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(7.)).rounded_full().bg(style::accent(cx)))
+            .into_any_element()
+    } else {
+        div()
+            .size(side)
+            .flex_none()
+            .rounded_full()
+            .border_1()
+            .border_color(style::quiet_text(cx))
+            .into_any_element()
+    }
+}
+
 /// "Or carry on" and the like: small, secondary, on a 19 pt line 10 under
 /// what's above, in by the rows' inset.
 fn small_label(text: &'static str, cx: &App) -> impl IntoElement {
@@ -3057,6 +3134,16 @@ fn small_label(text: &'static str, cx: &App) -> impl IntoElement {
         .line_height(px(metrics::WHERE_LINE))
         .text_color(style::secondary_label(cx))
         .child(text)
+}
+
+/// The done card's button: Archive, or Back to Inbox on a thread that's
+/// already archived (its click toggles either way, `toggle_archive_of`).
+pub(crate) fn done_archive_words(archived: bool) -> (&'static str, &'static str) {
+    if archived {
+        ("Back to Inbox", "Unarchive this thread")
+    } else {
+        ("Archive", "Archive this thread")
+    }
 }
 
 #[cfg(test)]
