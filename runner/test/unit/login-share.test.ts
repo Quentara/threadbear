@@ -15,6 +15,9 @@ import { SecretStore, sealBytes } from '../../src/secrets.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { applyShared, cleanAnswer, digestOf, gatherLogins, LoginSharer, MARKER_FILE, mergedList, openShared, sealInfo, sealLogins, shareable, sharedFolders, trimProfile, type ShareAnswer, type SealedLogin, type ShareLayout } from '../../src/login-share.ts';
 import type { Account, Pool } from '../../src/protocol.ts';
+import { useYearTokenHome, getYearTokenPath, readYearToken } from '../../src/year-token.ts';
+
+useYearTokenHome({ home: tmp('runner') });
 
 const fakeToken = () => `sk-ant-oat01-${crypto.randomBytes(48).toString('base64url')}`;
 const quiet = { info() {}, warn() {}, error() {}, debug() {} } as never;
@@ -29,7 +32,7 @@ function keys() {
 }
 
 const has = (text: string, token: string) => text.includes(token) || text.includes(token.slice('sk-ant-oat01-'.length));
-const tokenIn = (dir: string) => JSON.parse(fs.readFileSync(path.join(dir, 'threadbear-token.json'), 'utf8')).token as string;
+const tokenIn = (dir: string) => readYearToken(dir)?.token;
 
 test('a sealed login opens only on the runner and email it was sealed for, and its errors never quote it', () => {
   const bruce = keys();
@@ -114,9 +117,9 @@ test("a shared login gets a folder of its own, renews in place, and only ones it
   ]);
   assert.deepEqual(first.removed, []);
   const made = path.join(L.accountsDir, 'claude-4');
-  assert.ok(tokenIn(made) === fresh.token, 'the token is in its folder');
+  assert.ok(tokenIn(made) === fresh.token, 'the new login has a protected token');
   if (process.platform !== 'win32') {
-    assert.equal(fs.statSync(path.join(made, 'threadbear-token.json')).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(getYearTokenPath(made)).mode & 0o777, 0o600);
     assert.equal(fs.statSync(made).mode & 0o777, 0o700);
   }
   const json = JSON.parse(fs.readFileSync(path.join(made, '.claude.json'), 'utf8'));
@@ -144,7 +147,9 @@ test("a shared login gets a folder of its own, renews in place, and only ones it
   assert.deepEqual(fourth.removed, [{ email: 'copied@example.com', accountId: 'claude-3' }]);
   assert.ok(fs.existsSync(made));
   // Off: everything it made or took on goes, and nothing signed in here.
+  const protectedFile = getYearTokenPath(made);
   const off = await applyShared(L, [], [], all);
+  assert.ok(!fs.existsSync(protectedFile));
   assert.deepEqual(off.removed, [{ email: 'new@example.com', accountId: 'claude-4' }]);
   assert.deepEqual(fs.readdirSync(L.accountsDir).sort(), ['.removed', 'claude-2']);
   assert.ok(tokenIn(handSigned) === ownToken);
@@ -152,6 +157,36 @@ test("a shared login gets a folder of its own, renews in place, and only ones it
   assert.equal(aside.length, 2);
   for (const d of aside) assert.equal(fs.existsSync(path.join(L.accountsDir, '.removed', d, 'threadbear-token.json')), false, 'a removed login keeps no token');
   assert.equal(sharedFolders(L.accountsDir).size, 0);
+});
+
+// F5 in spec/notes/login-pools.md: a share whose take's answer was lost goes
+// again with the next heartbeat, by then behind a later one. Applied, it put
+// back the logins switched off, or one removed, since, and the main Mac had
+// moved on and never sent again. By the backend's clock (each command's
+// createdAt), kept on disk, so a restart in between still knows.
+test('a share older than the newest one applied is refused: a lost take retried late puts nothing back', async () => {
+  const L = layoutFor();
+  const a = { email: 'a@example.com', token: fakeToken(), oauthAccount: {} };
+  const b = { email: 'b@example.com', token: fakeToken(), oauthAccount: {} };
+  const T = Date.parse('2026-11-26T05:00:00.000Z');
+  // Switched on: #1 lands. #3, sent again, is taken but its answer lost;
+  // Mike switches off and #4, with no logins, lands.
+  await applyShared(L, [a, b], [], [], T);
+  const off = await applyShared(L, [], [], [], T + 2000);
+  assert.deepEqual(off.removed.map((r) => r.email).sort(), ['a@example.com', 'b@example.com']);
+  // #3 again, with the next heartbeat: refused, and nothing comes back.
+  await assert.rejects(applyShared(L, [a, b], [], [], T + 1000), /newer share/);
+  assert.equal(sharedFolders(L.accountsDir).size, 0);
+  // Left on, with a login removed there by the share after the lost one.
+  const L2 = layoutFor();
+  await applyShared(L2, [a, b], [], [], T);
+  const less = await applyShared(L2, [b], [], [], T + 2000);
+  assert.deepEqual(less.removed.map((r) => r.email), ['a@example.com']);
+  await assert.rejects(applyShared(L2, [a, b], [], [], T + 1000), /newer share/);
+  assert.deepEqual([...sharedFolders(L2.accountsDir).keys()], ['b@example.com']);
+  // A newer one still goes.
+  const back = await applyShared(L2, [a, b], [], [], T + 3000);
+  assert.deepEqual(back.logins.map((l) => l.state), ['added', 'same']);
 });
 
 test('a link that is a file of the login\'s own is left as it is', async () => {
@@ -170,7 +205,9 @@ function mainMac() {
   const dir = (id: string) => path.join(root, id);
   const write = (id: string, email: string, token: string, madeAt: string) => {
     fs.mkdirSync(dir(id), { recursive: true });
-    fs.writeFileSync(path.join(dir(id), 'threadbear-token.json'), JSON.stringify({ token, madeAt }));
+    const file = getYearTokenPath(dir(id));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ token, madeAt }));
     fs.writeFileSync(path.join(dir(id), '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: email, accountUuid: id } }));
   };
   const tokens: Record<string, string> = { 'claude-1': fakeToken(), 'claude-3': fakeToken() };
@@ -526,6 +563,9 @@ test("a removal cut short leaves no token behind, and a runner the backend forgo
   const L = layoutFor();
   const aside = path.join(L.accountsDir, '.removed', 'claude-4-2026');
   fs.mkdirSync(aside, { recursive: true });
+  const protectedFile = getYearTokenPath(path.join(L.accountsDir, 'claude-4'), aside);
+  fs.mkdirSync(path.dirname(protectedFile), { recursive: true });
+  fs.writeFileSync(protectedFile, JSON.stringify({ token: fakeToken() }));
   fs.writeFileSync(path.join(aside, 'threadbear-token.json'), JSON.stringify({ token: fakeToken() }));
   fs.writeFileSync(path.join(aside, '.threadbear-token.json.123.abcd.tmp'), 'x');
   fs.writeFileSync(path.join(aside, 'history.jsonl'), 'kept');
@@ -536,6 +576,7 @@ test("a removal cut short leaves no token behind, and a runner the backend forgo
   const kept = fakeToken();
   fs.writeFileSync(path.join(manual, 'threadbear-token.json'), JSON.stringify({ token: kept }));
   await applyShared(L, [], [], []);
+  assert.ok(!fs.existsSync(protectedFile));
   assert.deepEqual(fs.readdirSync(aside).sort(), ['history.jsonl', MARKER_FILE].sort());
   assert.ok(tokenIn(manual) === kept);
   const mac = mainMac();

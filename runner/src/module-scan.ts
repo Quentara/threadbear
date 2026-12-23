@@ -3,42 +3,72 @@
 // patch-trust.ts (24 Nov 2026) as a plain move, so claude-trust.ts can follow
 // a settings file's scripts without importing patch-trust.ts, which imports it
 // (mikecann-lint's no-import-cycle).
-import fs from 'node:fs';
+import fs from './trusted-fs.ts';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSync } from 'oxc-parser';
-import { Reads, type FollowOptions } from './script-trust.ts';
+import { programMemo, Reads, type FollowOptions } from './script-trust.ts';
 import { realPath } from './platform.ts';
 
 // scanModule for a script a patch's command runs: its problem as words.
-export function scriptScan(src: string, file: string): { specifiers: string[]; packages: string[]; strings: string[]; launches?: string; problem?: string } {
-  const { specifiers, packages, strings, problem: found, launches: at, sloppyThis } = scanModule(src, file);
-  // A script run as CommonJS or plain JS is sloppy unless it says otherwise.
-  const problem = found ?? (sloppyThis !== undefined && !/\.m[jt]s$/.test(file) && !(/\.[jt]sx?$/.test(file) && typeModule(path.dirname(file))) && !/^\s*(#![^\n]*\n\s*)?(\/\/[^\n]*\n\s*|\/\*[\s\S]*?\*\/\s*)*['"]use strict['"]/.test(src) ? { kind: 'computed' as const, line: sloppyThis, code: 'this' } : undefined);
+// `reads`: the follow's (FollowOptions.scanJs), which the package.json that
+// says whether it's a module is read through; `moduleFrom` is that file.
+export function scriptScan(src: string, file: string, reads: Reads = new Reads()): { specifiers: string[]; packages: string[]; strings: string[]; launches?: string; problem?: string; moduleFrom?: string } {
+  const { specifiers, packages, strings, problem: found, launches: at, sloppyThis, strict } = scanModule(src, file);
+  // A script run as CommonJS or plain JS is sloppy unless it says otherwise,
+  // in a directive as the parser reads one (`'use strict'.length;` isn't:
+  // Daybreak 254 review). Only then does its package.json matter, so only
+  // then is it read.
+  const sloppy = found === undefined && sloppyThis !== undefined && !/\.m[jt]s$/.test(file) && !strict;
+  const mode = sloppy && /\.[jt]sx?$/.test(file) ? typeModule(path.dirname(file), reads) : undefined;
+  const moduleFrom = mode?.from;
+  const big = mode?.module === 'big' ? `its package.json (${mode.from}) is over ${MAX_PACKAGE_JSON_BYTES / 1024} KB, more than patch trust reads to tell whether it's a module.` : undefined;
+  const problem = found ?? (sloppy && mode?.module !== true ? { kind: 'computed' as const, line: sloppyThis!, code: 'this' } : undefined);
   const launches = at ? `line ${at.line} starts other programs itself (\`${at.code}\`), and what it runs isn't followed: it could be read from a file no hash covers. Run them from a shell script instead.` : undefined;
-  if (!problem) return { specifiers, packages, strings, ...(launches ? { launches } : {}) };
+  if (!problem) return { specifiers, packages, strings, ...(launches ? { launches } : {}), ...(moduleFrom ? { moduleFrom } : {}) };
   return {
     specifiers,
     packages,
     strings,
     ...(launches ? { launches } : {}),
-    problem: problem.kind === 'parse' ? `can't be read (${problem.code}, line ${problem.line}), so patch trust can't check what it loads.` : `line ${problem.line} loads code by a name worked out as it runs (\`${problem.code}\`), which patch trust can't follow.`,
+    ...(moduleFrom ? { moduleFrom } : {}),
+    problem: problem.kind === 'parse' ? `can't be read (${problem.code}, line ${problem.line}), so patch trust can't check what it loads.` : (big ?? `line ${problem.line} loads code by a name worked out as it runs (\`${problem.code}\`), which patch trust can't follow.`),
   };
 }
 
+// The most of a package.json read to tell whether a script is a module. A
+// real one is a few KB; a huge one was read whole, before trust, on the
+// runner's one thread (Daybreak 254). One over it isn't read, and its .js
+// counts as not a module, so a sloppy `this` in it can't be trusted.
+export const MAX_PACKAGE_JSON_BYTES = 1024 * 1024;
+
 // Whether the package.json nearest `dir` says "type": "module", so its .js
-// files are ES modules, always strict.
-function typeModule(dir: string): boolean {
+// files are ES modules, always strict; 'big' when it's over
+// MAX_PACKAGE_JSON_BYTES. Every place looked is noted in `reads`, so a
+// package.json that turns up nearer, or changes, makes a cached hash look
+// again. `from`: the one that decided it.
+function typeModule(dir: string, reads: Reads): { module: boolean | 'big'; from?: string } {
   for (let d = dir; ; d = path.dirname(d)) {
+    // Node's own look stops at a package's folder in node_modules.
+    if (path.basename(d) === 'node_modules') return { module: false };
     const f = path.join(d, 'package.json');
-    if (isFile(f)) {
-      try {
-        return (JSON.parse(fs.readFileSync(f, 'utf8')) as { type?: unknown }).type === 'module';
-      } catch {
-        return false;
+    const real = reads.real(f);
+    if (real !== undefined) {
+      // Anything there but a folder is read (a pipe or device reads as
+      // 'big', and fails closed), not walked past.
+      if (!isDir(real)) {
+        const text = reads.small(real, MAX_PACKAGE_JSON_BYTES);
+        if (text === 'big') return { module: 'big', from: real };
+        try {
+          return { module: (JSON.parse(text ?? '') as { type?: unknown }).type === 'module', from: real };
+        } catch {
+          return { module: false, from: real };
+        }
       }
+      // A folder by that name: watched, so a file put in its place shows.
+      reads.watch(real);
     }
-    if (path.dirname(d) === d) return false;
+    if (path.dirname(d) === d) return { module: false };
   }
 }
 
@@ -59,8 +89,9 @@ export const SCANNED = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.tsx', '.
 // anything by design, and the scripts they name are hashed (namedPaths).
 // `strings`: every plain string in it, which a script's checks read for
 // paths of files it may run (script-trust.ts).
-// `packages`: the bare specifiers it imports (`zod`, `node:fs`), which are
-// hashed only when the repo commits them (tracked-packages.ts).
+// `packages`: the bare specifiers it imports (`zod`, `node:fs`). A patch
+// may import only builtins (patchHash); a script's are followed only when
+// the repo commits them (tracked-packages.ts).
 //
 // `data` and `worktree`: strings found only as fields of the default export
 // that aren't commands (patchRoles), or only as its `worktree` setup and check
@@ -70,7 +101,7 @@ export const SCANNED = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.tsx', '.
 // cluster import, a package known to wrap them, `Bun`, `Deno`,
 // `process.execve`), which a script's follow can't see past: what it runs
 // may be read from data no hash covers (Daybreak 165).
-export type ModuleScan = { specifiers: string[]; packages: string[]; strings: string[]; data?: string[]; worktree?: string[]; launches?: { line: number; code: string }; sloppyThis?: number; problem?: { kind: 'computed' | 'parse'; line: number; code: string } };
+export type ModuleScan = { specifiers: string[]; packages: string[]; strings: string[]; data?: string[]; worktree?: string[]; launches?: { line: number; code: string }; sloppyThis?: number; strict?: true; problem?: { kind: 'computed' | 'parse'; line: number; code: string } };
 
 export function scanModule(src: string, file: string): ModuleScan {
   const ext = path.extname(file);
@@ -126,14 +157,14 @@ export function scanModule(src: string, file: string): ModuleScan {
     }
     // A data: module's own imports are in a string, and `#x` maps through
     // package.json to a local file this doesn't follow.
-    else if (/^(data:|#)/i.test(value) || /^[a-z][a-z0-9+.-]*:/i.test(value) && !value.startsWith('node:') || LOADER_MODULES.includes(value)) refuse(at);
+    else if (/^(data:|#)/i.test(value) || (/^[a-z][a-z0-9+.-]*:/i.test(value) && !value.startsWith('node:')) || isLoaderSpecifier(value)) refuse(at);
     // A package: hashed only when the repo commits it (tracked-packages.ts).
     else {
       packages.add(value);
-      const bare = value.replace(/^node:/, '');
+      const bare = value.replace(/^node:/, '').replace(/[?#].*$/, '');
       // `import type` is gone before it runs.
       const typeOnly = at.importKind === 'type' || at.exportKind === 'type' || (Array.isArray(at.specifiers) && at.specifiers.length > 0 && at.specifiers.every((x: AstNode) => x.importKind === 'type' || x.exportKind === 'type'));
-      if (!typeOnly && LAUNCHER_PACKAGES.has(bare.split('/').slice(0, value.startsWith('@') ? 2 : 1).join('/'))) launch(at);
+      if (!typeOnly && isLauncherSpecifier(value)) launch(at);
       // node:process is the `process` object by another name: whole (a
       // default or namespace import, require, import()), it's read by
       // names this can't see, as `process` used as a value is; by name,
@@ -158,6 +189,90 @@ export function scanModule(src: string, file: string): ModuleScan {
   // `plain`: inside a function that isn't a method, where `this` in sloppy
   // mode is globalThis (Gemini's review of 165).
   let sloppyThis: number | undefined;
+  // Identifiers initialized to functions, arrows or classes (so `const f = () => {}; f[k]`
+  // cannot reach `Function` via a computed `'constructor'` key) and identifiers
+  // bound from a computed property read (so `const F = [].map[k]; F(code)()`
+  // cannot invoke a dynamically-fetched constructor: Codex R2 #1, Gemini R3 #1).
+  const fnNames = new Set<string>();
+  const computedRefs = new Set<string>();
+  const unwrapSimple = (n: AstNode | undefined): AstNode | undefined => {
+    let cur = n;
+    while (cur && (cur.type === 'ParenthesizedExpression' || cur.type === 'TSAsExpression' || cur.type === 'TSNonNullExpression' || cur.type === 'TSSatisfiesExpression')) cur = cur.expression;
+    return cur;
+  };
+  const isFnLike = (n: AstNode | undefined): boolean => {
+    const cur = unwrapSimple(n);
+    return Boolean(cur && (cur.type === 'FunctionExpression' || cur.type === 'ArrowFunctionExpression' || cur.type === 'ClassExpression'));
+  };
+  const isComputedRead = (n: AstNode | undefined): boolean => {
+    const cur = unwrapSimple(n);
+    return Boolean(cur && cur.type === 'MemberExpression' && propertyName(cur) === undefined);
+  };
+  const collectStack: AstNode[] = [parsed.program as unknown as AstNode];
+  while (collectStack.length) {
+    const cur = collectStack.pop()!;
+    if (TYPE_ONLY.has(cur.type)) continue;
+    if ((cur.type === 'FunctionDeclaration' || cur.type === 'ClassDeclaration') && cur.id?.type === 'Identifier') fnNames.add(cur.id.name);
+    if (cur.type === 'VariableDeclarator' && cur.id?.type === 'Identifier') {
+      if (isFnLike(cur.init)) fnNames.add(cur.id.name);
+      if (isComputedRead(cur.init)) computedRefs.add(cur.id.name);
+    }
+    // `const { [k]: F } = obj` binds `F` from a computed property read, so
+    // calling/constructing `F` is refused while harmless `const { [id]: _, ...rest } = obj` stays allowed.
+    if (cur.type === 'VariableDeclarator' && cur.id?.type === 'ObjectPattern') {
+      for (const p of cur.id.properties ?? []) {
+        if (p?.type === 'Property' && p.computed && plainString(p.key) === undefined && p.value?.type === 'Identifier') {
+          computedRefs.add(p.value.name);
+        }
+      }
+    }
+    if (cur.type === 'AssignmentExpression' && cur.left?.type === 'Identifier') {
+      if (isFnLike(cur.right)) fnNames.add(cur.left.name);
+      if (isComputedRead(cur.right)) computedRefs.add(cur.left.name);
+    }
+    for (const k of Object.keys(cur)) {
+      if (TYPE_KEYS.has(k)) continue;
+      const v = cur[k];
+      for (const child of Array.isArray(v) ? v : [v]) {
+        if (child && typeof child === 'object' && typeof child.type === 'string') collectStack.push(child as AstNode);
+      }
+    }
+  }
+  // Propagate `computedRefs` across simple aliases (`const G = F`) to a fixed point.
+  const aliasPairs: [string, string][] = [];
+  const aliasStack: AstNode[] = [parsed.program as unknown as AstNode];
+  while (aliasStack.length) {
+    const cur = aliasStack.pop()!;
+    if (TYPE_ONLY.has(cur.type)) continue;
+    if (cur.type === 'VariableDeclarator' && cur.id?.type === 'Identifier') {
+      const rhs = unwrapSimple(cur.init);
+      if (rhs?.type === 'Identifier') aliasPairs.push([cur.id.name, rhs.name]);
+    }
+    if (cur.type === 'AssignmentExpression' && cur.left?.type === 'Identifier') {
+      const rhs = unwrapSimple(cur.right);
+      if (rhs?.type === 'Identifier') aliasPairs.push([cur.left.name, rhs.name]);
+    }
+    for (const k of Object.keys(cur)) {
+      if (TYPE_KEYS.has(k)) continue;
+      const v = cur[k];
+      for (const child of Array.isArray(v) ? v : [v]) {
+        if (child && typeof child === 'object' && typeof child.type === 'string') aliasStack.push(child as AstNode);
+      }
+    }
+  }
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const [dst, srcId] of aliasPairs) {
+      if (computedRefs.has(srcId) && !computedRefs.has(dst)) {
+        computedRefs.add(dst);
+        changed = true;
+      }
+      if (fnNames.has(srcId) && !fnNames.has(dst)) {
+        fnNames.add(dst);
+        changed = true;
+      }
+    }
+  }
   const stack: { node: AstNode; parent?: AstNode; key?: string; plain?: boolean }[] = [{ node: parsed.program as unknown as AstNode }];
   while (stack.length) {
     const { node, parent, key, plain } = stack.pop()!;
@@ -187,14 +302,35 @@ export function scanModule(src: string, file: string): ModuleScan {
       case 'TSImportEqualsDeclaration':
         if (node.moduleReference?.type === 'TSExternalModuleReference') named(node.moduleReference.expression, node);
         break;
+      case 'NewExpression':
       case 'CallExpression': {
-        const callee = node.callee;
-        const isRequire = (callee.type === 'Identifier' && callee.name === 'require') || (callee.type === 'MemberExpression' && propertyName(callee) === 'require');
-        const isResolve = callee.type === 'MemberExpression' && callee.object.type === 'MetaProperty' && propertyName(callee) === 'resolve';
-        if (isRequire || isResolve) {
-          handled.add(callee);
-          named(node.arguments[0], node);
+        const callee = unwrapSimple(node.callee) ?? node.callee;
+        // Calling or constructing a dynamically-indexed member (`x[k](...)`,
+        // `new F(...)`, `F.call(...)`) can invoke `Function` via
+        // `['con','structor'].join('')` (Codex R2 #1, Gemini R3/R4 #1).
+        if (callee.type === 'MemberExpression' && propertyName(callee) === undefined) refuse(node);
+        if (callee.type === 'Identifier' && computedRefs.has(callee.name)) refuse(node);
+        if (
+          callee.type === 'MemberExpression' &&
+          (propertyName(callee) === 'call' || propertyName(callee) === 'apply' || propertyName(callee) === 'bind')
+        ) {
+          const obj = unwrapSimple(callee.object);
+          if (obj && ((obj.type === 'Identifier' && computedRefs.has(obj.name)) || (obj.type === 'MemberExpression' && propertyName(obj) === undefined))) refuse(node);
         }
+        if (callee.type === 'CallExpression' && callee.callee?.type === 'MemberExpression' && propertyName(callee.callee) === undefined) refuse(node);
+        if (node.type === 'CallExpression') {
+          const isRequire = (callee.type === 'Identifier' && callee.name === 'require') || (callee.type === 'MemberExpression' && propertyName(callee) === 'require');
+          const isResolve = callee.type === 'MemberExpression' && callee.object.type === 'MetaProperty' && propertyName(callee) === 'resolve';
+          if (isRequire || isResolve) {
+            handled.add(callee);
+            named(node.arguments[0], node);
+          }
+        }
+        break;
+      }
+      case 'TaggedTemplateExpression': {
+        const tag = unwrapSimple(node.tag);
+        if (tag && ((tag.type === 'Identifier' && computedRefs.has(tag.name)) || (tag.type === 'MemberExpression' && propertyName(tag) === undefined))) refuse(node);
         break;
       }
       case 'Identifier':
@@ -213,9 +349,18 @@ export function scanModule(src: string, file: string): ModuleScan {
       case 'MemberExpression': {
         const name = propertyName(node);
         if (name === undefined) {
-          // `process[k]`: any property, so any loader, by a name worked out later.
-          const o = node.object;
-          if (o.type === 'MetaProperty' || riskyRef(o)) refuse(node);
+          // `process[k]`, `(() => {})[k]`, `f[k]` (reaches Function via computed
+          // 'constructor'): any property, so any loader, by a name worked out later.
+          let o = node.object;
+          while (o && (o.type === 'ParenthesizedExpression' || o.type === 'TSAsExpression' || o.type === 'TSNonNullExpression' || o.type === 'TSSatisfiesExpression')) o = o.expression;
+          if (
+            o.type === 'MetaProperty' ||
+            o.type === 'FunctionExpression' ||
+            o.type === 'ArrowFunctionExpression' ||
+            o.type === 'ClassExpression' ||
+            (o.type === 'Identifier' && fnNames.has(o.name)) ||
+            riskyRef(o)
+          ) refuse(node);
         } else if (!handled.has(node) && (LOADER_PROPERTIES.includes(name) || CODE_REACH.includes(name))) refuse(node);
         if ((name === 'execve' || name === 'Bun' || name === 'Deno') && riskyRef(node.object)) launch(node);
         // `process.mainModule`, `module.children`, `require.main`: a module,
@@ -240,11 +385,20 @@ export function scanModule(src: string, file: string): ModuleScan {
         if (parent?.type === 'ObjectPattern') {
           const name = propertyKey(node);
           // `{ ['eval']: run }` names it too (Codex's review).
-          // A worked-out key reads like `o[k]` (see CODE_REACH); a number reads no loader.
+          // `{ [k]: F } = () => {}` directly destructuring a function/class with
+          // a dynamic key is refused; `{ [id]: _, ...rest } = obj` stays allowed
+          // while any call/new on a destructured computed binding is refused via computedRefs.
           const read = name ?? plainString(node.key);
           if (read !== undefined && (LOADER_PROPERTIES.includes(read) || CODE_REACH.includes(read) || LOADER_NAMES.includes(read))) refuse(node);
           if (read === 'execve' || read === 'Bun' || read === 'Deno') launch(node);
           if (read !== undefined && PROCESS_WHOLE.includes(read)) refuse(node);
+        }
+        break;
+      case 'VariableDeclarator':
+        if (node.id?.type === 'ObjectPattern' && (isFnLike(node.init) || (unwrapSimple(node.init)?.type === 'Identifier' && fnNames.has(unwrapSimple(node.init)!.name)))) {
+          for (const p of node.id.properties ?? []) {
+            if (p?.type === 'Property' && p.computed && plainString(p.key) === undefined) refuse(p);
+          }
         }
         break;
     }
@@ -278,7 +432,14 @@ export function scanModule(src: string, file: string): ModuleScan {
       }
     }
   }
+  // A 'use strict' among the directives the file starts with, exactly so.
+  let strict = false;
+  for (const s of parsed.program.body as unknown as { type: string; directive?: unknown }[]) {
+    if (s.type !== 'ExpressionStatement' || typeof s.directive !== 'string') break;
+    if (s.directive === 'use strict') strict = true;
+  }
   return {
+    ...(strict ? { strict: true as const } : {}),
     ...(sloppyThis !== undefined ? { sloppyThis: lineAt(sloppyThis) } : {}),
     specifiers: [...specifiers],
     packages: [...packages],
@@ -335,6 +496,21 @@ const LAUNCHER_PACKAGES = new Set([
   'nano-spawn', 'spawn-sync', 'cross-spawn-async', '@npmcli/promise-spawn', '@npmcli/run-script', '@expo/spawn-async', 'spawndamnit',
   'dax-sh', 'foreground-child', 'open', 'opn', 'node-cmd',
 ]);
+
+// Whether a bare module specifier names a direct process-launcher package or
+// builtin (Daybreak 205). Strips `node:` and any query/hash before matching
+// the package root (`@scope/pkg` or `pkg`).
+function isLauncherSpecifier(specifier: string): boolean {
+  const bare = specifier.replace(/^node:/, '').replace(/[?#].*$/, '');
+  const root = bare.split('/').slice(0, bare.startsWith('@') ? 2 : 1).join('/');
+  return LAUNCHER_PACKAGES.has(root);
+}
+
+// Whether a bare module specifier names a dynamic code-loader builtin.
+function isLoaderSpecifier(specifier: string): boolean {
+  const clean = specifier.replace(/[?#].*$/, '');
+  return LOADER_MODULES.includes(clean) || LOADER_MODULES.includes(clean.replace(/^node:/, ''));
+}
 // Objects a computed `[k]` on could reach a loader through.
 const RISKY_OBJECTS = ['globalThis', 'global', 'process', 'module', 'require', 'self', 'window'];
 // One of those, by its name or as a plain member of another
@@ -446,7 +622,7 @@ export function namedPaths(src: string): string[] {
 // (FollowOptions.launches): a schedule's check run by its digest, or a hook.
 export function followOptions(folder: string, reads?: Reads): FollowOptions {
   const real = realpath(folder);
-  return { folder: real, top: repoTop(real), scanJs: scriptScan, resolveImport: (dir, spec) => resolveHelper(dir, spec, reads), namedPaths, launches: true, ...(reads ? { reads } : {}) };
+  return { folder: real, top: repoTop(real), scanJs: scriptScan, resolveImport: (dir, spec) => resolveHelper(dir, spec, reads), namedPaths, launches: true, programs: programMemo(), ...(reads ? { reads } : {}) };
 }
 
 // The top of the git checkout (or worktree) `dir` is in, else `dir`.
@@ -458,6 +634,14 @@ export function repoTop(dir: string): string {
 }
 
 export const PICTURES = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.icns', '.pdf', '.heic'];
+
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 export function isFile(p: string): boolean {
   try {

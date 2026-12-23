@@ -2,13 +2,16 @@
 // themselves come from the reducer in threadbear-core; this is the look, in the
 // order RowContent lists them. The work lines are in work.rs, diffs in diff.rs,
 // cards in cards.rs and pictures in images.rs.
-mod cards;
+pub(crate) mod cards;
 pub(crate) mod diff;
+mod diff_highlight;
 mod export;
+mod folded_message;
 mod images;
 mod lab_review;
 pub(crate) mod list;
 pub(crate) mod markdown;
+mod note;
 mod parts;
 mod review_note;
 pub(crate) use markdown::reading_style;
@@ -17,7 +20,7 @@ mod phone;
 mod work;
 
 use self::metrics::*;
-use crate::style::{self, size, MAX_CONTENT_WIDTH, SIDE_INSET};
+use crate::style::{self, size, MAX_CONTENT_WIDTH, MAX_WIDE_WIDTH, SIDE_INSET};
 use crate::thread::ThreadPane;
 use crate::tips::Tip as _;
 use gpui_kit::base::{SelectableText, TextView};
@@ -42,6 +45,8 @@ impl EventEmitter<OpenThreadRequest> for ThreadPane {}
 /// stay plain data from the reducer.
 #[derive(Default)]
 pub(crate) struct RowsState {
+    pub(crate) task_receipts: crate::task_receipts::Receipts,
+    pub(crate) watch: crate::event_watch::WatchDisplay,
     /// Parsed markdown by row id, so scrolling a row away and back doesn't
     /// parse it again and a streaming reply only parses what's new.
     pub(crate) documents: HashMap<String, Entity<gpui_kit::base::TextViewState>>,
@@ -62,6 +67,8 @@ pub(crate) struct RowsState {
     pub(crate) subscriptions: Vec<Subscription>,
     /// The working line's once-a-second redraw is queued.
     pub(crate) tick_scheduled: bool,
+    /// The footers' once-a-minute redraw, for their "3 days ago", is queued.
+    pub(crate) age_tick_scheduled: bool,
     /// A step lit up by a work link, for a moment.
     pub(crate) lit_row: Option<String>,
     /// Counts each lighting, so lighting the same row again starts its fade
@@ -85,6 +92,9 @@ pub(crate) struct RowsState {
     /// Each gap row's words as last drawn, by row id, for `dump` (work.rs).
     #[cfg(feature = "automation")]
     pub(crate) gap_labels: std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// Each system note's opened box as last measured, by row id, for its
+    /// spring open and closed (note.rs).
+    pub(crate) note_heights: HashMap<String, std::rc::Rc<std::cell::Cell<f32>>>,
 }
 
 /// Where a thread was reading, kept across opening other threads (the pane is
@@ -224,6 +234,15 @@ impl ThreadPane {
         let Some(row) = self.feed.model().rows().get(ix).cloned() else {
             return div().into_any_element();
         };
+        // The live watch has its own menu. Keep the transcript's generic
+        // right-click actions off the chips.
+        if matches!(&row.content, RowContent::Note(_) | RowContent::Asks(_))
+            && self.find_watch_row() == Some(ix)
+        {
+            if let Some(watch) = self.render_event_watch(cx) {
+                return row_wrap(&row, watch);
+            }
+        }
         let body: AnyElement = match &row.content {
             RowContent::User(message) => self.user_row(ix, &row, message, window, cx),
             RowContent::Assistant(item) => self.assistant_row(ix, &row, item, cx),
@@ -247,20 +266,61 @@ impl ThreadPane {
             RowContent::Review(review) => self.review_card(ix, &row, review, cx),
             RowContent::Plan(entries) => self.plan_row(ix, entries, cx),
             RowContent::PlanCard(card) => self.plan_card(ix, &row, card, window, cx),
-            RowContent::Footer(done) => self.footer_row(done, cx),
-            // The open card is drawn in the composer (ComposerCard), joined to the
-            // box it's answered in. Height nothing here, as the Swift row is.
-            RowContent::Asks(asks) if asks.is_open => div().into_any_element(),
+            RowContent::Footer(done) => self.footer_row(&row, done, cx),
+            // Open Needs you / Decision and Done cards live right here at the
+            // bottom of the transcript and scroll naturally with it (the
+            // composer shows a slim sticky bar once the card scrolls out of
+            // view). While a reply is pending, the open card hides immediately
+            // (and comes back if the send fails).
+            RowContent::Asks(asks) if asks.is_open => {
+                let is_current_open = self
+                    .feed
+                    .model()
+                    .open_card()
+                    .is_some_and(|open| open.id == row.id);
+                if !is_current_open {
+                    div().into_any_element()
+                } else {
+                    self.open_asks_row(&row, asks, window, cx)
+                }
+            }
             RowContent::Asks(asks) => self.asks_row(ix, asks, cx),
+            RowContent::Note(note)
+                if self.subagent_id.is_none()
+                    && self
+                        .summary
+                        .find_local_watch()
+                        .is_some_and(|w| w.covers_note(note))
+                    && !self.feed.model().rows()[ix + 1..].iter().any(|later| {
+                        matches!(
+                            &later.content,
+                            RowContent::User(_) | RowContent::Assistant(_)
+                        )
+                    }) =>
+            {
+                div().into_any_element()
+            }
             RowContent::Note(note) if row.in_group => self.grouped_note_row(ix, &row, note, cx),
-            RowContent::Note(note) => self.note_row(&row, note, cx),
+            RowContent::Note(note) => self.note_row(ix, &row, note, cx),
             RowContent::Error { message, kind } => self.error_row(message, *kind, cx),
             RowContent::Group(group) => self.group_row(ix, &row, group, cx),
             RowContent::Working(status) => self.working_row(status.started_at, window, cx),
             RowContent::Background(status) => self.background_row(status, cx),
             RowContent::Gap(gap) => self.gap_row(&row, gap, cx),
-            RowContent::Changes(changes) => self.changes_card(ix, &row, changes, cx),
             RowContent::LabReview(review) => self.lab_review_row(ix, &row, review, cx),
+        };
+        // The tasks this reply changed without naming them, under it
+        // (task_receipts.rs).
+        let named = self
+            .rows
+            .task_receipts
+            .mentioned
+            .remove(&ix)
+            .unwrap_or_default();
+        let body = if let Some(line) = self.render_task_receipt(ix, &row, &named, cx) {
+            v_flex().w_full().child(body).child(line).into_any_element()
+        } else {
+            body
         };
         // A step a work link went to: an accent rail and tint for a moment
         // (`TranscriptController.light`). The right-click menu goes over
@@ -325,6 +385,13 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // A schedule's message is a note's pill and box, open or not.
+        if message.scheduled_header().is_some() && self.message_folds(row, message) {
+            return self.schedule_message_pill(ix, row, message, cx);
+        }
+        if self.message_folds(row, message) && !self.row_open(row) {
+            return self.folded_message_row(ix, row, message, cx);
+        }
         if message.is_from_schedule() {
             return self.schedule_message_row(ix, row, message, cx);
         }
@@ -706,24 +773,33 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (card_bg, border) = (style::card_background(cx), style::card_border(cx));
-        // Its pictures as a reply's: another Mac's thread draws none from
-        // this Mac, and only picture files are drawn (`markdown::pictures`).
-        let body = markdown::pictures(body.trim(), self.summary.runner_id.is_none()).into_owned();
-        let body = self.with_thread_chips(body, cx);
-        let body = self.with_link_marks(body, cx);
-        let doc =
-            (!body.is_empty()).then(|| self.markdown_state(&format!("agent-{ix}"), &body, cx));
-        let text_style = self.reading_style(cx);
-        // Its links' own menus and cards, as a reply's (reply_links.rs).
-        let text = doc.map(|doc| {
-            let text = self
-                .linked_text(&doc, &format!("agent-{ix}"), cx)
-                .selectable(true)
-                .style(text_style)
-                .shared_code_block_highlighter(code_blocks(cx));
-            let text = crate::shell_blocks::with_header(text, &body, &self.summary.id);
-            crate::reply_links::link_aware(text, ix, row, &self.summary.id, cx)
-        });
+        // Opened from its folded line: the top line folds it again.
+        let title = match &row.content {
+            RowContent::User(message) if self.message_folds(row, message) => {
+                let (hover, faint_icon) = (style::hover_fill(cx), style::faint_icon(cx));
+                h_flex()
+                    .id(("fold-message", ix))
+                    .role(Role::Button)
+                    .aria_label("Fold to one line")
+                    .mx(px(-4.))
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(div().min_w_0().child(title))
+                    .child(div().flex_none().ml(px(3.)).child(parts::icon(
+                        "chevron.down",
+                        11.,
+                        faint_icon,
+                    )))
+                    .on_click(self.toggle_listener(row, cx))
+                    .tip("Fold to one line")
+                    .into_any_element()
+            }
+            _ => title,
+        };
+        let text = self.message_text(ix, row, body, cx);
         let card = v_flex()
             .p(px(CARD_PAD))
             .rounded(px(BUBBLE_RADIUS))
@@ -733,14 +809,7 @@ impl ThreadPane {
             // 8 under the line when words follow it, as its paragraph spacing
             // is on the Mac: TextKit leaves a last paragraph's off.
             .child(div().when(text.is_some(), |d| d.mb(px(8.))).child(title))
-            .when_some(text, |d, text| {
-                d.child(
-                    div()
-                        .text_size(px(size::BODY))
-                        .line_height(px(size::BODY_LINE))
-                        .child(text),
-                )
-            });
+            .when_some(text, |d, text| d.child(text));
         h_flex()
             .w_full()
             .px(px(SIDE_INSET))
@@ -754,6 +823,42 @@ impl ThreadPane {
                     .child(card),
             )
             .into_any_element()
+    }
+
+    /// A message's words as a reply's: its pictures, thread chips, link
+    /// marks and links' own menus. None when it has none.
+    pub(crate) fn message_text(
+        &mut self,
+        ix: usize,
+        row: &Row,
+        body: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        // Its pictures as a reply's: another Mac's thread draws none from
+        // this Mac, and only picture files are drawn (`markdown::pictures`).
+        let body = markdown::pictures(body.trim(), self.summary.runner_id.is_none()).into_owned();
+        let body = self.with_thread_chips(body, cx);
+        let body = self.with_link_marks(body, cx);
+        if body.is_empty() {
+            return None;
+        }
+        let doc = self.markdown_state(&format!("agent-{ix}"), &body, cx);
+        let text_style = self.reading_style(cx);
+        // Its links' own menus and cards, as a reply's (reply_links.rs).
+        let text = self
+            .linked_text(&doc, &format!("agent-{ix}"), cx)
+            .selectable(true)
+            .style(text_style)
+            .shared_code_block_highlighter(code_blocks(cx));
+        let text = crate::shell_blocks::with_header(text, &body, &self.summary.id);
+        let text = crate::reply_links::link_aware(text, ix, row, &self.summary.id, cx);
+        Some(
+            div()
+                .text_size(px(size::BODY))
+                .line_height(px(size::BODY_LINE))
+                .child(text)
+                .into_any_element(),
+        )
     }
 
     /// A row's markdown, its links going to `link_clicked` (and from there
@@ -813,7 +918,7 @@ impl ThreadPane {
             // A PR's state before a link to it (pr_view.rs).
             .plugin(crate::pr_view::PrMarks)
             // A closed ```mermaid or ```html fence as what it shows (rich_boxes.rs).
-            .plugin(crate::rich_boxes::RichBoxes)
+            .plugin(crate::rich_boxes::RichBoxes::default())
             // A live page's card (live_pages.rs).
             .plugin(crate::live_pages::Cards)
     }
@@ -833,7 +938,7 @@ impl ThreadPane {
         // After `prepare`, which links paths in backticks: a dead one of those
         // goes back to plain code too.
         // A page shown in the reply as a live page's card (live_pages.rs), first.
-        let text = if local && crate::live_pages::on(cx) {
+        let text = if local {
             markdown::live_pages(&item.text)
         } else {
             std::borrow::Cow::Borrowed(item.text.as_str())
@@ -847,10 +952,35 @@ impl ThreadPane {
         // to another thread (thread_link_marks.rs).
         let source = self.with_thread_chips(source, cx);
         let source = self.with_link_marks(source, cx);
+        // A task's number as its pill (task_pills.rs).
+        let tasks = self.task_pills(ix, cx);
+        let source = if tasks.is_empty() || row.in_group {
+            source
+        } else {
+            let (linked, named) = threadbear_core::task_mentions::with_task_links(&source, &|n| {
+                tasks.contains_key(&n)
+            });
+            let linked = linked.into_owned();
+            self.rows
+                .task_receipts
+                .mentioned
+                .insert(ix, named.into_iter().collect());
+            linked
+        };
         let doc = self.markdown_state(&item.item_id, &source, cx);
         let text_style = self.reading_style(cx);
+        let text_style = if row.in_group {
+            text_style
+        } else {
+            text_style.with_reading_width(px(MAX_CONTENT_WIDTH))
+        };
         let text = self
             .linked_text(&doc, &row.id, cx)
+            .when(local, |text| text.plugin(markdown::pictures::Pictures))
+            .plugin(crate::task_pills::Pills {
+                row: row.id.clone(),
+                tasks,
+            })
             .selectable(true)
             .style(text_style)
             .shared_code_block_highlighter(code_blocks(cx));
@@ -866,16 +996,19 @@ impl ThreadPane {
         };
         // Its links' own menus and cards (reply_links.rs).
         let text = crate::reply_links::link_aware(text, ix, row, &self.summary.id, cx);
-        row_wrap(
-            row,
-            div()
-                .pt(px(top))
-                .pb(px(10.))
-                .text_size(px(size::BODY))
-                .line_height(px(size::BODY_LINE))
-                .text_color(style::label_text(cx))
-                .child(text),
-        )
+        let body = div()
+            .w_full()
+            .pt(px(top))
+            .pb(px(10.))
+            .text_size(px(size::BODY))
+            .line_height(px(size::BODY_LINE))
+            .text_color(style::label_text(cx))
+            .child(text);
+        if row.in_group {
+            row_wrap(row, body)
+        } else {
+            wide_row_wrap(body)
+        }
     }
 
     /// The plan an agent is working through (`planText`): a title and its
@@ -912,29 +1045,45 @@ impl ThreadPane {
             .into_any_element()
     }
 
-    /// `footerText`: how long it took and what it cost; a failure the runner
-    /// doesn't explain says why after it.
-    fn footer_row(&mut self, done: &TurnCompletion, cx: &mut Context<Self>) -> AnyElement {
+    /// `footerText`: how long it took, what it cost and how long ago it was
+    /// sent; a failure the runner doesn't explain says why after it.
+    fn footer_row(
+        &mut self,
+        row: &Row,
+        done: &TurnCompletion,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let failed = done.outcome == TurnOutcome::Failed;
         let color = if failed {
             style::failed_text(cx)
         } else {
             style::faint_text(cx)
         };
-        // The tokens broken out, with what they'd cost at API prices, over the
-        // words only (`footerTip`).
-        let words = div().truncate().child(footer_text(done));
-        let words: AnyElement = match TurnTokens::from_usage(done.usage.as_ref()) {
-            Some(tokens) => crate::highlights::tipped_as(
+        // "3 days ago" (Mike, 19 Dec 2026), redrawn each minute while a footer
+        // is on screen so it keeps up.
+        let sent = row.at.as_deref().and_then(threadbear_core::inbox::parse_ms);
+        let age = sent.map(|ms| threadbear_core::context_breakdown::age(ms, crate::now_ms()));
+        self.ensure_age_ticking(sent.is_some(), cx);
+        // When it was sent, and the tokens broken out with what they'd cost
+        // at API prices, over the words only (`footerTip`).
+        let words = div().truncate().child(footer_text(done, age.as_deref()));
+        let tip: Vec<String> = sent
+            .and_then(sent_words)
+            .into_iter()
+            .chain(TurnTokens::from_usage(done.usage.as_ref()).map(|t| t.tip(done.cost_usd)))
+            .collect();
+        let words: AnyElement = if tip.is_empty() {
+            words.into_any_element()
+        } else {
+            crate::highlights::tipped_as(
                 div()
                     .id(SharedString::from(format!("footer-{}", done.turn_id)))
                     .min_w_0()
                     .child(words),
-                tokens.tip(done.cost_usd),
+                tip.join("\n"),
                 gpui_kit::Role::GenericContainer,
             )
-            .into_any_element(),
-            None => words.into_any_element(),
+            .into_any_element()
         };
         h_flex()
             .w_full()
@@ -952,29 +1101,6 @@ impl ThreadPane {
                     .child(words),
             )
             .into_any_element()
-    }
-
-    /// A quiet centred system note.
-    fn note_row(&mut self, row: &Row, note: &str, cx: &mut Context<Self>) -> AnyElement {
-        let quiet = style::quiet_text(cx);
-        // A block as wide as the column, centred line by line. It used to be
-        // a flex row centring a text box with no width of its own, so a long
-        // note (the same-work one naming several threads) never wrapped and
-        // ran off both sides of the window (13 Nov).
-        let content = div()
-            .py(px(ROW_TOP))
-            .w_full()
-            .text_size(px(size::SMALL))
-            .line_height(px(17.))
-            .text_color(quiet)
-            .text_center()
-            .child(note.to_owned());
-        // A line naming something that acts by itself (the quiet inbox)
-        // says what it is on hover.
-        match row.content.note_tip() {
-            Some(tip) => row_wrap(row, content.id(SharedString::from(row.id.clone())).tip(tip)),
-            None => row_wrap(row, content),
-        }
     }
 
     /// A failed turn's message in its pink box, and what to do about it when
@@ -1044,6 +1170,83 @@ impl ThreadPane {
         }
     }
 
+    /// The open card (Needs you / Decision or Done) at the bottom of the
+    /// transcript: scrolls naturally with the thread instead of pinning over
+    /// the composer (the composer shows a slim sticky jump bar once this row
+    /// scrolls out of view).
+    fn open_asks_row(
+        &mut self,
+        row: &Row,
+        asks: &threadbear_core::reducer::AsksCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if asks.is_done() && crate::composer_card::done_card_empty_for(&self.summary, asks) {
+            return div().into_any_element();
+        }
+        let origin = if self.summary.is_remote() {
+            crate::open_gate::Origin::OtherMac
+        } else {
+            crate::open_gate::Origin::ThisMac
+        };
+        let cwd = self.summary.cwd.clone();
+        let hides_done_archive = self.summary.hides_done_archive();
+        let is_archived = self.summary.is_archived();
+        let mut link_cards = HashMap::new();
+        if !asks.is_done() {
+            // Pre-build any hovered link peek card while we hold `&self`, so the
+            // composer never reads back into this pane while it is being updated.
+            let home = crate::files::home_dir();
+            for (a, ask) in asks.asks.iter().enumerate() {
+                for (n, link) in ask.links.iter().enumerate() {
+                    let Some(target) = link.target(&home) else {
+                        continue;
+                    };
+                    if !crate::reply_links::has_card(&target) {
+                        continue;
+                    }
+                    let key = format!("ask-link:{}:{a}:{n}", self.summary.id);
+                    if crate::chips::card_shown(&key, crate::chips::SLOWER) {
+                        if let Some(card) = self.ask_link_card(&link.title, &target, cx) {
+                            link_cards.insert((link.title.clone(), target), card);
+                        }
+                    }
+                }
+            }
+        }
+        // The thread's tasks, for a `#N` in a done card's row, read here as
+        // the card can't read this pane while it's being drawn.
+        let tasks = if asks.is_done() {
+            self.task_pills(usize::MAX, cx)
+        } else {
+            Default::default()
+        };
+        let body = self.composer.update(cx, |composer, cx| {
+            composer.render_transcript_open_card(
+                asks,
+                origin,
+                cwd,
+                hides_done_archive,
+                is_archived,
+                link_cards,
+                tasks,
+                window,
+                cx,
+            )
+        });
+        let accent = if !asks.is_done() {
+            Some(style::needs_you(cx))
+        } else if !asks.still_running()
+            && !crate::composer_card::done_heading_dropped_for(&self.summary)
+            && !self.summary.waiting_on_work()
+        {
+            Some(style::tick_green(cx))
+        } else {
+            None
+        };
+        cards::card_row(row, cards::card_frame(body, accent, cx))
+    }
+
     /// A closed card left in the transcript (`asksText` once `isOpen` is
     /// false): quiet, as nothing waits on it now. A done card is one grey
     /// "✓ Done" line with Archive at its right (`doneText`); a card of asks
@@ -1076,6 +1279,13 @@ impl ThreadPane {
             let (app, id) = (self.app.clone(), self.summary.id.clone());
             let archive_words =
                 crate::composer_card::done_archive_words(self.summary.is_archived());
+            let archive_tip = match app.upgrade().and_then(|a| {
+                a.read(cx)
+                    .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive)
+            }) {
+                Some(key) => format!("{} ({key})", archive_words.1),
+                None => archive_words.1.to_owned(),
+            };
             body = body.child(
                 h_flex()
                     .w_full()
@@ -1097,13 +1307,13 @@ impl ThreadPane {
                             ("past-done-archive", ix),
                             archive_words.0,
                             ButtonLook::Plain,
-                            archive_words.1,
+                            archive_tip,
                             cx,
                         )
-                        .on_click(move |ev, window, cx| {
+                        .on_click(move |_ev, window, cx| {
                             if let Some(app) = app.upgrade() {
-                                let (at, id) = (ev.position(), id.clone());
-                                app.update(cx, |app, cx| app.archive_from_card(id, at, window, cx));
+                                let id = id.clone();
+                                app.update(cx, |app, cx| app.toggle_archive_of(id, window, cx));
                             }
                         }),
                     ),
@@ -1249,6 +1459,24 @@ pub(crate) fn row_wrap(row: &Row, inner: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
+/// Wider container for top-level replies so wide tables and wide Mermaid
+/// diagrams can break out symmetrically past `MAX_CONTENT_WIDTH`, while prose
+/// stays centred inside `reading_width`.
+fn wide_row_wrap(inner: impl IntoElement) -> AnyElement {
+    h_flex()
+        .w_full()
+        .px(px(SIDE_INSET))
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w(px(MAX_WIDE_WIDTH))
+                .child(inner),
+        )
+        .into_any_element()
+}
+
 /// What a message that answered asks or a review draws (`userWords`): each
 /// question with its answer, then what he wrote under them. None for any
 /// other message, and for text that doesn't start with its answers, which is
@@ -1381,8 +1609,25 @@ fn error_advice(kind: TurnErrorKind) -> Option<&'static str> {
     }
 }
 
-/// `footerText`: "12s · 1.7k out · 381k in".
-fn footer_text(done: &TurnCompletion) -> String {
+/// The footer's tooltip line for when a reply was sent:
+/// "Sent Wed 16 Dec 2026, 2:05 pm".
+fn sent_words(ms: i64) -> Option<String> {
+    use threadbear_core::chrono::{Local, TimeZone as _};
+    let when = Local.timestamp_millis_opt(ms).single()?;
+    let clock = if style::uses_24_hour_clock() {
+        "%H:%M"
+    } else {
+        "%-I:%M %P"
+    };
+    Some(format!(
+        "Sent {}, {}",
+        when.format("%a %-d %b %Y"),
+        when.format(clock)
+    ))
+}
+
+/// `footerText`: "12s · 1.7k out · 381k in · 3 days ago".
+fn footer_text(done: &TurnCompletion, age: Option<&str>) -> String {
     let mut parts = vec![match done.outcome {
         TurnOutcome::Completed => duration(done.duration_ms),
         TurnOutcome::Interrupted => format!("Stopped after {}", duration(done.duration_ms)),
@@ -1397,6 +1642,7 @@ fn footer_text(done: &TurnCompletion) -> String {
     } else if let Some(cost) = cost_text(done.cost_usd) {
         parts.push(cost);
     }
+    parts.extend(age.map(str::to_owned));
     let mut text = parts.join(" · ");
     if let Some(error) = done
         .error
@@ -1457,6 +1703,27 @@ impl crate::thread::ThreadPane {
                 _ => None,
             })
             .ok_or_else(|| format!("no row of {count} pictures in this thread"))
+    }
+}
+
+#[cfg(test)]
+mod footer_tests {
+    use super::footer_text;
+    use threadbear_core::reducer::TurnCompletion;
+
+    /// How long ago it was sent goes on the end, after the tokens.
+    #[test]
+    fn the_footer_ends_with_how_long_ago() {
+        let done = TurnCompletion {
+            duration_ms: 12_000.,
+            usage: Some(serde_json::json!({"inputTokens": 381_000, "outputTokens": 1_700})),
+            ..TurnCompletion::default()
+        };
+        assert_eq!(
+            footer_text(&done, Some("3 days ago")),
+            "12s · 1.7k out · 381k in · 3 days ago"
+        );
+        assert_eq!(footer_text(&done, None), "12s · 1.7k out · 381k in");
     }
 }
 

@@ -36,7 +36,7 @@ export function codeOfUnhashedPatch(file: string, from: string, now: number, max
   const key = `${file}\0${from}`;
   const hit = scans.get(key);
   if (hit && now - hit.at < Math.max(SCAN_TTL_MS, maxAgeMs) && hit.h.looked.same()) return hit;
-  const h = patchHash(file);
+  const h = patchHash(file, { unhashed: true });
   const files = new Set<string>();
   const add = (f: string) => files.add(canonicalPath(f).toLowerCase());
   // Code it can't follow: any edit might be what it runs.
@@ -167,7 +167,7 @@ export function codeOfUnhashedPatch(file: string, from: string, now: number, max
 // A command's words roughly as a shell splits them, quotes taken off, so a
 // quoted path with a space is one word (Codex's review). Only for finding
 // paths in it: the follower is what reads it properly.
-export function shellWords(command: string): string[] {
+function shellWords(command: string): string[] {
   const words: string[] = [];
   let word = '';
   let quote: string | undefined;

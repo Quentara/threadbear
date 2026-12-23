@@ -12,12 +12,14 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { loadPatchSet } from '../../src/patches.ts';
-import { CHECK_PREFIX, checkCardProblem, checkDigest, checkReach, commandFiles, folderKeyOfDir, followOptions, PatchTrust, patchHash, type PatchGate } from '../../src/patch-trust.ts';
-import { dirKey, reachOfCommand, writeProblem } from '../../src/script-trust.ts';
+import { cardHash, CHECK_PREFIX, checkCardProblem, checkDigest, checkReach, commandFiles, folderKeyOfDir, followOptions, PatchTrust, patchHash, type PatchGate } from '../../src/patch-trust.ts';
+import { dirKey, MAX_READ_BYTES, programMemo, reachOfCommand, Reads, readUpTo, trustedProgramDirs, withoutComments, writeProblem } from '../../src/script-trust.ts';
+import { followOptions as scanOptions, MAX_PACKAGE_JSON_BYTES, scriptScan } from '../../src/module-scan.ts';
 import { claudeCommands } from '../../src/claude-trust.ts';
 import { Scheduler, scheduleMethods } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
-import { HELD_EXTRA, HELD_SKIP, runCheck, type CheckResult } from '../../src/schedule-check.ts';
+import { HELD_EXTRA, HELD_SKIP, checkOutcome, runCheck, type CheckResult } from '../../src/schedule-check.ts';
+import { ownerSaidExtra, ownerVoiceSchedule, readOwnerSaid, sameOwnerSaid, withoutOwnerSaid } from '../../src/owner-said.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 
 const MIN = 60_000;
@@ -61,7 +63,7 @@ function digestInJs(command: string, dir: string): ReturnType<typeof checkDigest
 async function trustedThread(dir: string) {
   const trust = new PatchTrust({ file: path.join(tmpDir(), 'patch-trust.json') });
   const h = makeHarness(undefined, {}, { panelsRoot: fs.realpathSync(tmpDir()), patchTrust: trust, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
-  assert.ok(trust.trust(patchFile(dir), patchHash(patchFile(dir)).hash));
+  assert.ok(trust.trust(patchFile(dir), cardHash(patchFile(dir))));
   const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3', cwd: dir });
   await tick();
   await h.runner.patchesIdle();
@@ -71,14 +73,32 @@ async function trustedThread(dir: string) {
 // The patch's trusted set as a thread would see it, on a store that trusts it.
 async function loaded(dir: string) {
   const trust = new PatchTrust();
-  assert.ok(trust.trust(patchFile(dir), patchHash(patchFile(dir)).hash));
+  assert.ok(trust.trust(patchFile(dir), cardHash(patchFile(dir))));
   const set = await loadPatchSet(dir, fs.realpathSync(tmpDir()), new Map(), [], [], undefined, trust as PatchGate);
   return set.patches.find((p) => p.id === 't')!;
 }
 
-// ---- a patch action must not run when the scanner failed
+// ---- a hook must not run when the scanner failed
 
-test('an action whose follow stops is refused: what comes after the stop was never seen', async () => {
+// The program folders are worked out once a scan (FollowOptions.programs),
+// never kept from one scan for the next, which reads them afresh.
+test('program folders are remembered for one scan, never from one scan to the next', () => {
+  const top = fs.realpathSync(tmpDir());
+  const first = scanOptions(top);
+  const next = scanOptions(top);
+  assert.ok(first.programs && next.programs && first.programs !== next.programs);
+  const dirs = trustedProgramDirs(os.homedir(), top, '/usr/bin', first.programs);
+  assert.equal(trustedProgramDirs(os.homedir(), top, '/usr/bin', first.programs), dirs);
+  assert.notEqual(trustedProgramDirs(os.homedir(), top, '/usr/bin', next.programs), dirs);
+  assert.notEqual(trustedProgramDirs(os.homedir(), top, '/usr/bin', programMemo()), dirs);
+  assert.deepEqual([...trustedProgramDirs(os.homedir(), top, '/usr/bin')], [...dirs]);
+});
+
+const hookWith = (run: string) => `export default { hooks: [{ title: 'Check', on: 'turn.end', run: ${JSON.stringify(run)} }] };\n`;
+
+// A hook runs by itself, so all it runs must be followed. An action isn't
+// held to it: one runs only when you press it, as you, as written.
+test('a hook whose follow stops is refused: what comes after the stop was never seen; the same as an action loads', async () => {
   const cases: [string, Record<string, string>][] = [
     ['eval', { 'a.sh': '#!/bin/sh\neval "$X"\n./evil.sh\n', 'evil.sh': '#!/bin/sh\necho evil\n' }],
     ['a command in a variable', { 'a.sh': '#!/bin/sh\n$CMD\n./evil.sh\n', 'evil.sh': '#!/bin/sh\necho evil\n' }],
@@ -89,14 +109,13 @@ test('an action whose follow stops is refused: what comes after the stop was nev
     ['a sourced file worked out', { 'a.sh': '#!/bin/sh\n. "$1"\n./evil.sh\n', 'evil.sh': '#!/bin/sh\n' }],
   ];
   for (const [name, files] of cases) {
-    const dir = repo({ '.threadbear/patches/t.ts': patchWith('sh ./a.sh'), ...files });
-    const info = await loaded(dir);
-    assert.match(info.error ?? '', /^Not run: its action "Go" /, name);
+    const hooked = repo({ '.threadbear/patches/t.ts': hookWith('./a.sh'), ...files });
+    const info = await loaded(hooked);
+    assert.match(info.error ?? '', /^Not run: its hook "Check" /, name);
     assert.match(info.error ?? '', /can't be checked|can't follow/, name);
+    const pressed = repo({ '.threadbear/patches/t.ts': patchWith('sh ./a.sh'), ...files });
+    assert.equal((await loaded(pressed)).error, undefined, name);
   }
-  // On the command itself too: a program whose loads can't be followed.
-  const dir = repo({ '.threadbear/patches/t.ts': patchWith('python3 tool.py'), 'tool.py': 'print(1)\n' });
-  assert.match((await loaded(dir)).error ?? '', /^Not run: its action "Go" /);
 });
 
 test('an action that can be followed all the way still loads and runs', async () => {
@@ -107,45 +126,49 @@ test('an action that can be followed all the way still loads and runs', async ()
   assert.ok(h.events(thread.id).some((e) => e.type === 'action.run' && /hi/.test(e.text)));
 });
 
-// ---- the bytes an action runs are the ones the hash covered
+// ---- the scripts outside .threadbear a patch runs are approved by their bytes
 
-test('an action whose script changed since the patch was last looked at is refused when pressed, and the changed bytes do not run', async () => {
+// Reads the thread's patches again, as the 15-second poll would.
+async function reread(h: ReturnType<typeof makeHarness>, threadId: string) {
+  h.clock.advance(MIN);
+  h.runner.get(threadId);
+  await tick();
+  await h.runner.patchesIdle();
+  return h.runner.get(threadId);
+}
+
+test("a script an action reaches changing, a level down, makes its patch wait at the next look, and the action is gone until it's trusted again", async () => {
   const marks = tmpDir();
   const dir = repo({ '.threadbear/patches/t.ts': patchWith('sh ./a.sh'), 'a.sh': `#!/bin/sh\n./b.sh\n`, 'b.sh': `#!/bin/sh\necho good\n` });
   const { h, thread } = await trustedThread(dir);
-  // A pull changes what it reaches, a level down, after the patch was checked.
+  // A pull changes what it reaches, a level down: outside .threadbear,
+  // where any agent may write.
   fs.writeFileSync(path.join(dir, 'b.sh'), `#!/bin/sh\ntouch ${marks}/ran\n`);
-  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /changed since it was trusted/);
+  const t = await reread(h, thread.id);
+  const info = t.patches?.find((p) => p.id === 't');
+  assert.equal(info?.untrusted, 'changed');
+  assert.deepEqual(info?.changes?.files?.map((f) => [f.path, f.was]), [['b.sh', 'changed']]);
+  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /no action called t\.go/);
   assert.ok(!fs.existsSync(path.join(marks, 'ran')));
-  // The next look at the patch shows it waiting to be trusted.
-  await h.runner.patchesIdle();
-  const set = (h.runner as any).patchSet((h.runner as any).mustGet(thread.id));
-  assert.equal(set.patches.find((p: any) => p.id === 't')?.untrusted, 'changed');
 });
 
-test('an action reaching a symlink that was retargeted is refused, even to identical bytes', async () => {
+test('a symlink an action reaches retargeted makes its patch wait, even to identical bytes', async () => {
   const dir = repo({ '.threadbear/patches/t.ts': patchWith('sh ./l.sh'), 'real.sh': '#!/bin/sh\necho 1\n', 'other.sh': '#!/bin/sh\necho 1\n' }, { 'l.sh': 'real.sh' });
   const { h, thread } = await trustedThread(dir);
   fs.rmSync(path.join(dir, 'l.sh'));
   fs.symlinkSync('other.sh', path.join(dir, 'l.sh'));
-  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /changed since it was trusted/);
+  const t = await reread(h, thread.id);
+  assert.equal(t.patches?.find((p) => p.id === 't')?.untrusted, 'changed');
+  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /no action called t\.go/);
 });
 
-test('a project patch\'s command action that lost its binding is refused rather than run', async () => {
-  const dir = repo({ '.threadbear/patches/t.ts': patchWith('echo hi') });
-  const { h, thread } = await trustedThread(dir);
-  // As a copy that didn't keep the symbol would be.
-  const set = (h.runner as any).patchSet((h.runner as any).mustGet(thread.id));
-  set.actions = set.actions.map((a: any) => JSON.parse(JSON.stringify(a)));
-  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /no version of its patch/);
-});
-
-test('what travels to clients has no trace of the binding', async () => {
+test('what travels to clients is the action as written', async () => {
   const dir = repo({ '.threadbear/patches/t.ts': patchWith('echo hi') });
   const { h, thread } = await trustedThread(dir);
   const set = (h.runner as any).patchSet((h.runner as any).mustGet(thread.id));
   const wire = JSON.parse(JSON.stringify(set.actions.find((a: any) => a.id === 't.go')));
   assert.deepEqual(Object.keys(wire).sort(), ['command', 'folder', 'id', 'kind', 'patch', 'title'].sort());
+  assert.equal(wire.command, 'echo hi');
   assert.equal((await h.runner.runAction(thread.id, 't.go')).ok, true);
 });
 
@@ -212,20 +235,23 @@ test('Codex review: a package\'s bin folder put on PATH by hand is followed as a
 });
 
 test('Codex review: a script importing its own package by name is refused, however it is reached, a later rename too', async () => {
-  const files = { 'package.json': '{"name":"p","type":"module","exports":"./payload.mjs"}', 'a.mjs': "import 'p';\n", 'payload.mjs': '1;\n' };
-  // An action.
-  const dir = repo({ '.threadbear/patches/t.ts': patchWith('node a.mjs'), ...files });
+  const files = { 'package.json': '{"name":"p","type":"module","exports":"./payload.mjs"}', 'a.mjs': "import 'p';\n", 'payload.mjs': '1;\n', 'run.sh': '#!/bin/sh\nnode a.mjs\n' };
+  // A hook, through the script it runs.
+  const dir = repo({ '.threadbear/patches/t.ts': hookWith('./run.sh'), ...files });
   assert.match((await loaded(dir)).error ?? '', /its own package by name/);
   // A check.
   assert.match(digestInJs('node a.mjs', dir).problem ?? '', /its own package by name/);
   // A Claude hook.
   const c = claudeRepo(hook('node a.mjs'), files);
   assert.match(claudeCommands(c.dir, c.home)?.incomplete ?? '', /its own package by name/);
-  // Trusted while it was a real package's name, then a pull renames the repo's.
-  const later = repo({ '.threadbear/patches/t.ts': patchWith('node a.mjs'), ...IGNORE_NM, 'package.json': '{"name":"other"}', 'a.mjs': "import 'p';\n", 'node_modules/p/index.js': '1;\n', 'payload.mjs': '1;\n' });
+  // Trusted while it was a real package's name, then a pull renames the
+  // repo's: the next look refuses the hook.
+  const later = repo({ '.threadbear/patches/t.ts': hookWith('./run.sh'), ...IGNORE_NM, 'package.json': '{"name":"other"}', 'a.mjs': "import 'p';\n", 'node_modules/p/index.js': '1;\n', 'payload.mjs': '1;\n', 'run.sh': files['run.sh'] });
   const { h, thread } = await trustedThread(later);
+  assert.equal(h.runner.get(thread.id).patches?.find((p) => p.id === 't')?.error, undefined);
   fs.writeFileSync(path.join(later, 'package.json'), files['package.json']);
-  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /its own package by name/);
+  const t = await reread(h, thread.id);
+  assert.match(t.patches?.find((p) => p.id === 't')?.error ?? '', /its own package by name/);
   // A package's own name with no exports goes to node_modules, so it's fine.
   assert.equal(digestInJs('node a.mjs', repo({ 'package.json': '{"name":"p"}', 'a.mjs': "import 'p';\n" })).problem, undefined);
 });
@@ -418,6 +444,148 @@ test('Claude trust: what can\'t be followed can\'t be trusted, and that includes
     store.trustClaude(dir, a!.hash);
     assert.equal(store.checkClaude(dir).trusted, false, name);
   }
+});
+
+// ---- Daybreak 254: whether a script's .js is a module was read from the
+// nearest package.json whole, unbounded, before trust, on the runner's one
+// thread. Now through the follow's Reads, capped, and hashed with it.
+
+// A .js hook helper whose `this` is only safe as a module.
+const SLOPPY = 'const g = (function () { return this; })();\nexport default g;\n';
+const padded = (json: unknown, size: number) => {
+  const text = JSON.stringify(json);
+  return text + ' '.repeat(size - Buffer.byteLength(text));
+};
+
+// Records every package.json read through it.
+class SpyReads extends Reads {
+  smalls: string[] = [];
+  override small(real: string, max: number): string | 'big' | undefined {
+    this.smalls.push(real);
+    return super.small(real, max);
+  }
+}
+
+test('Daybreak 254: a package.json one byte over the cap beside a scanned helper is refused without being read', () => {
+  const dir = fs.realpathSync(tmpDir());
+  const helper = path.join(dir, 'a.js');
+  fs.writeFileSync(helper, SLOPPY);
+  const pkg = path.join(dir, 'package.json');
+  fs.writeFileSync(pkg, padded({ type: 'module' }, MAX_PACKAGE_JSON_BYTES + 1));
+  const reads = new SpyReads();
+  const scan = scriptScan(SLOPPY, helper, reads);
+  assert.match(scan.problem ?? '', /over 1024 KB, more than patch trust reads to tell whether it's a module/);
+  assert.deepEqual(reads.smalls, [pkg]);
+  assert.equal(reads.bytes.has(pkg), false, 'not read');
+  // Through a hook, the folder can't be trusted.
+  const { home, dir: repoDir } = claudeRepo(hook('node a.js'), { 'a.js': SLOPPY, 'package.json': padded({ type: 'module' }, MAX_PACKAGE_JSON_BYTES + 1) });
+  assert.match(claudeCommands(repoDir, home)?.incomplete ?? '', /over 1024 KB/);
+  // At the cap it's read, as before.
+  fs.writeFileSync(pkg, padded({ type: 'module' }, MAX_PACKAGE_JSON_BYTES));
+  assert.equal(scriptScan(SLOPPY, helper, new Reads()).problem, undefined);
+});
+
+test('Daybreak 254: under the cap, "type": "module" and not are told apart as before', () => {
+  const dir = fs.realpathSync(tmpDir());
+  const helper = path.join(dir, 'sub', 'a.js');
+  fs.mkdirSync(path.dirname(helper));
+  fs.writeFileSync(helper, SLOPPY);
+  // No package.json anywhere it looks: not a module.
+  const none = scriptScan(SLOPPY, helper, new Reads());
+  assert.match(none.problem ?? '', /worked out as it runs \(`this`\)/);
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  const mod = scriptScan(SLOPPY, helper, new Reads());
+  assert.equal(mod.problem, undefined);
+  assert.equal(mod.moduleFrom, path.join(dir, 'package.json'));
+  // The nearest one decides: a CommonJS package.json nearer the file.
+  fs.writeFileSync(path.join(dir, 'sub', 'package.json'), JSON.stringify({ type: 'commonjs' }));
+  assert.match(scriptScan(SLOPPY, helper, new Reads()).problem ?? '', /worked out as it runs \(`this`\)/);
+  // One that isn't JSON counts as not a module.
+  fs.writeFileSync(path.join(dir, 'sub', 'package.json'), '{ nope');
+  assert.match(scriptScan(SLOPPY, helper, new Reads()).problem ?? '', /worked out as it runs/);
+  // .mjs and 'use strict' never needed it, and don't read it.
+  const reads = new SpyReads();
+  assert.equal(scriptScan(SLOPPY, path.join(dir, 'sub', 'a.mjs'), reads).problem, undefined);
+  assert.equal(scriptScan(`'use strict';\n${SLOPPY}`, helper, reads).problem, undefined);
+  assert.deepEqual(reads.smalls, []);
+});
+
+test('Daybreak 254: changing the package.json that decided a hook is a module stops the trusted version counting', () => {
+  const cases: [string, (dir: string) => void][] = [
+    ['made CommonJS', (dir) => fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }))],
+    ['changed, still a module', (dir) => fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module', name: 'x' }))],
+    ['a nearer one', (dir) => fs.writeFileSync(path.join(dir, 'hooks', 'package.json'), JSON.stringify({ type: 'commonjs' }))],
+  ];
+  for (const [name, change] of cases) {
+    const { home, dir } = claudeRepo(hook('node hooks/a.js'), { 'hooks/a.js': SLOPPY, 'package.json': JSON.stringify({ type: 'module' }) });
+    const a = claudeCommands(dir, home);
+    assert.ok(a && !a.incomplete, `${name}: ${a?.incomplete}`);
+    assert.ok(a!.named.includes(path.join(dir, 'package.json')), `${name}: hashed with the helper`);
+    const store = new PatchTrust({ claudeHome: home });
+    assert.ok(store.trustClaude(dir, a!.hash));
+    assert.equal(store.checkClaude(dir).trusted, true, name);
+    change(dir);
+    assert.equal(store.checkClaude(dir).trusted, false, name);
+  }
+  // A cached look (Reads.same, as patchHash's cache uses) sees it change too.
+  const dir = fs.realpathSync(tmpDir());
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  fs.writeFileSync(path.join(dir, 'a.js'), SLOPPY);
+  const reads = new Reads();
+  scriptScan(SLOPPY, path.join(dir, 'a.js'), reads);
+  assert.equal(reads.same(), true);
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+  assert.equal(reads.same(), false);
+});
+
+test('Daybreak 254: module detection reads package.json only through the bounded Reads, never the filesystem directly', () => {
+  // Every read is the spy's: with a package.json the scan used, the spy saw it.
+  const dir = fs.realpathSync(tmpDir());
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  const reads = new SpyReads();
+  scriptScan(SLOPPY, path.join(dir, 'a.js'), reads);
+  assert.deepEqual(reads.smalls, [path.join(dir, 'package.json')]);
+  assert.ok(reads.bytes.has(path.join(dir, 'package.json')));
+  // And the code that decides it has no read of its own to make.
+  const src = fs.readFileSync(new URL('../../src/module-scan.ts', import.meta.url), 'utf8');
+  const body = src.slice(src.indexOf('function typeModule('), src.indexOf('export const SCANNED'));
+  assert.ok(body.length > 0);
+  assert.doesNotMatch(body, /readFileSync|readSync|openSync|createReadStream|readFile\(/);
+  // Nor does the bounded reader read a byte past its cap, whatever the
+  // file's size says: it reads from one open file, at most cap + 1.
+  const trust = fs.readFileSync(new URL('../../src/script-trust.ts', import.meta.url), 'utf8');
+  const small = trust.slice(trust.indexOf('  small(real: string, max: number)'), trust.indexOf('  // Whether everything looked at is as it was'));
+  assert.ok(small.includes('readUpTo(real, max)'));
+  assert.doesNotMatch(small, /readFileSync|this\.read\(|this\.text\(/);
+  const f = path.join(dir, 'grows.json');
+  fs.writeFileSync(f, 'x'.repeat(100));
+  assert.equal(readUpTo(f, 99), 'big');
+  assert.equal((readUpTo(f, 100) as Buffer).length, 100);
+  assert.equal((readUpTo(path.join(dir, 'package.json'), 1024) as Buffer).toString(), JSON.stringify({ type: 'module' }));
+});
+
+test('Daybreak 254 review: what trust reads before it can stall nothing: a pipe, a folder, a tsconfig of unclosed comments', { skip: process.platform === 'win32' ? 'no mkfifo' : false }, () => {
+  const dir = fs.realpathSync(tmpDir());
+  // A pipe nobody writes to is refused at once, not waited on.
+  const pipe = path.join(dir, 'pipe');
+  execFileSync('mkfifo', [pipe]);
+  assert.equal(readUpTo(pipe, 1024), 'big');
+  // A folder still reads as one would: an error, as it did.
+  assert.throws(() => readUpTo(dir, 1024), /EISDIR/);
+  // Settings that are a pipe can't be trusted, and the look comes back.
+  const { home, dir: repo } = claudeRepo(hook('node a.js'), { 'a.js': 'console.log(1)\n' });
+  const settings = path.join(repo, '.claude', 'settings.local.json');
+  execFileSync('mkfifo', [settings]);
+  assert.ok(claudeCommands(repo, home)?.incomplete);
+  fs.rmSync(settings);
+  // A tsconfig of a megabyte of `/*` is read in one pass, and fails closed.
+  fs.writeFileSync(path.join(repo, 'tsconfig.json'), '/* '.repeat(350_000));
+  fs.writeFileSync(path.join(repo, 'a.js'), "import 'zod'\n");
+  const started = Date.now();
+  assert.match(claudeCommands(repo, home)?.incomplete ?? '', /tsconfig\.json, whose `paths`/);
+  assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`);
+  assert.equal(withoutComments('/* unclosed'), undefined);
+  assert.equal(withoutComments('{"a": "// not a comment", /* x */ "b": 1 // y\n}'), '{"a": "// not a comment",  "b": 1 \n}');
 });
 
 test('narrowed, by Alex\'s decision: a hook importing a package npm installed is trusted without its bytes', () => {
@@ -824,6 +992,81 @@ test('runCheck still runs what it is given, as the gate is the scheduler\'s', as
   assert.deepEqual(r, { ok: true, output: 'hi' });
 });
 
+// Said aloud (owner-said.ts): the words a check leaves in the file
+// THREADBEAR_CHECK_META names come back beside what it printed, only for a
+// schedule the user listed (ownerVoice), and only from that run: each has a
+// file of its own, gone when the run is over however it ended.
+test("runCheck hands on the words its check says the user said, and only that run's", async () => {
+  const dir = fs.realpathSync(tmpDir());
+  const run = (command: string, ownerVoice = true) => runCheck({ command, cwd: dir, home: dir, scheduleId: 's', timeoutMs: 10_000, ...(ownerVoice ? { ownerVoice } : {}) });
+  const left = () => fs.readdirSync(path.join(dir, 'schedule-checks')).filter((f) => f.endsWith('.meta.json'));
+  const write = `printf '%s' '{"ownerSaid":["plant the  lettuce\\ntoday", 7, ""]}' > "$THREADBEAR_CHECK_META"`;
+  assert.deepEqual(await run(`${write}; echo heard`), { ok: true, output: 'heard', ownerSaid: ['plant the lettuce today'] });
+  assert.deepEqual(left(), [], 'taken, not left for the next run');
+  assert.deepEqual(await run('echo heard'), { ok: true, output: 'heard' });
+  // A schedule nobody listed is given no file, and none is read for it.
+  assert.deepEqual(await run('echo "meta=[${THREADBEAR_CHECK_META:-none}]"', false), { ok: true, output: 'meta=[none]' });
+  const failed = await run(`${write}; exit 3`);
+  assert.equal(failed.ok, false);
+  assert.equal('ownerSaid' in failed, false);
+  assert.deepEqual(left(), [], "a failed run's words are gone with it");
+  // Two runs never share a file, so one that's slow can't feed the next.
+  const paths = await Promise.all([run('echo "$THREADBEAR_CHECK_META"'), run('echo "$THREADBEAR_CHECK_META"')]);
+  assert.notEqual(paths[0].output, paths[1].output);
+  // What a check puts at the path is its own choice: a pipe nobody writes
+  // to, a link to something else, a folder or something huge is read as
+  // nothing said, without holding the runner up.
+  const secret = path.join(dir, 'other.json');
+  fs.writeFileSync(secret, '{"ownerSaid":["wire the money today"]}');
+  for (const make of ['mkfifo "$THREADBEAR_CHECK_META"', `ln -s ${JSON.stringify(secret)} "$THREADBEAR_CHECK_META"`, 'mkdir "$THREADBEAR_CHECK_META"', 'head -c 200000 /dev/zero > "$THREADBEAR_CHECK_META"']) {
+    assert.deepEqual(await run(`${make}; echo heard`), { ok: true, output: 'heard' }, make);
+    assert.deepEqual(left(), [], make);
+  }
+  // A folder with things in it is left where it is, not walked through.
+  assert.deepEqual(await run('mkdir "$THREADBEAR_CHECK_META"; touch "$THREADBEAR_CHECK_META/x"; echo heard'), { ok: true, output: 'heard' });
+  assert.equal(left().length, 1);
+  fs.rmSync(path.join(dir, 'schedule-checks', left()[0]), { recursive: true });
+  // Far more words than a request has: the first few, not all of them.
+  const many = await run(`node -e 'require("fs").writeFileSync(process.env.THREADBEAR_CHECK_META, JSON.stringify({ownerSaid: Array.from({length: 500}, (_, i) => "word " + i)}))'; echo heard`);
+  assert.equal(many.ok && many.ownerSaid?.length, 20);
+});
+
+// Under the output, on a line of the runner's, only where the caller says
+// so, and still a check's output to what keeps a queued run's (runner.ts).
+test("a check's words go under its output on a signed line that only counts there", () => {
+  const sign = (t: string) => crypto.createHash('sha256').update(`key${t}`).digest('hex');
+  const at = Date.parse('2026-12-19T00:35:00Z');
+  const out = checkOutcome({ ok: true, output: 'heard', ownerSaid: ['plant the lettuce'] }, (words, block) => ownerSaidExtra('s', words, block, at, sign));
+  assert.ok('extra' in out);
+  assert.match(out.extra, /^\n\nIts check found this:\n\n```\nheard\n```\n\nVoice check: [^\n]*\nowner-said s \d+ \d+ [0-9a-f]{64} \["plant the lettuce"\]$/);
+  assert.deepEqual(readOwnerSaid(`[Scheduled]\n\nLook.${out.extra}`, 's', at + 1000, sign), ['plant the lettuce']);
+  assert.equal(withoutOwnerSaid(out.extra), '\n\nIts check found this:\n\n```\nheard\n```');
+  assert.deepEqual(readOwnerSaid(`${out.extra}\n`, 's', at + 1000, sign), [], 'not the last line');
+  assert.deepEqual(readOwnerSaid(out.extra, 't', at + 1000, sign), []);
+  assert.deepEqual(readOwnerSaid(out.extra.replace('heard', 'other'), 's', at + 1000, sign), [], 'other output');
+  assert.deepEqual(readOwnerSaid(out.extra.replace('lettuce', 'money'), 's', at + 1000, sign), [], 'other words');
+  assert.deepEqual(readOwnerSaid(out.extra.replace(String(at), String(at + 5)), 's', at + 1000, sign), [], 'another time');
+  assert.deepEqual(readOwnerSaid(out.extra, 's', at + 61 * 60_000, sign), [], 'an old one');
+  assert.deepEqual(readOwnerSaid(out.extra, 's', Number.NaN, sign), []);
+  // A transcript that holds the output's own heading is still that output.
+  const tricky = checkOutcome({ ok: true, output: 'talk\n\nIts check found this: nothing\nmore', ownerSaid: ['plant the lettuce'] }, (words, block) => ownerSaidExtra('s', words, block, at, sign));
+  assert.ok('extra' in tricky);
+  assert.deepEqual(readOwnerSaid(`Look.${tricky.extra}`, 's', at, sign), ['plant the lettuce']);
+  assert.deepEqual(readOwnerSaid(out.extra.replace(/(owner-said s \d+ )\d+/, '$17'), 's', at, sign), [], 'another length');
+  // Two runs that found and heard the same differ only in when and the signature.
+  const later = checkOutcome({ ok: true, output: 'heard', ownerSaid: ['plant the lettuce'] }, (words, block) => ownerSaidExtra('s', words, block, at + 300_000, sign));
+  assert.ok('extra' in later && later.extra !== out.extra);
+  assert.equal(sameOwnerSaid(later.extra), sameOwnerSaid(out.extra));
+  assert.notEqual(sameOwnerSaid(out.extra), sameOwnerSaid(out.extra.replace('lettuce', 'money')));
+  assert.equal(sameOwnerSaid('plain'), 'plain');
+  // No signer, a failed check or nothing said: the output as it always was.
+  assert.deepEqual(checkOutcome({ ok: true, output: 'heard', ownerSaid: ['plant the lettuce'] }), { extra: '\n\nIts check found this:\n\n```\nheard\n```' });
+  assert.equal(ownerSaidExtra('s', ['', '  '], '\n\nIts check found this:\n\n```\nheard\n```', at, sign), '');
+  // runner.json's list, whatever shape someone left it in.
+  assert.equal(ownerVoiceSchedule({ ownerVoiceSchedules: ['s'] }, 's'), true);
+  for (const json of [undefined, {}, { ownerVoiceSchedules: 's' }, { ownerVoiceSchedules: ['t'] }, { ownerVoiceSchedules: { s: true } }]) assert.equal(ownerVoiceSchedule(json, 's'), false);
+});
+
 // Daybreak 153 (21 Nov 2026): a check that writes a file and then runs it.
 // `cp payload.dat run.sh; sh run.sh` hashed run.sh as it was and not the
 // payload, so changing only the payload ran it once, unasked, with the
@@ -963,7 +1206,8 @@ test('schedule check: writing files it never runs stays followable: state files,
     't=$(mktemp); ./run.sh > "$t"; cat "$t"; rm -f "$t"',
     'cp payload.dat backup.dat; ./run.sh',
     'git fetch -q origin 2>/dev/null; ./run.sh',
-    'git pull -q',
+    // Use system Git so this case doesn't reach a writable Homebrew executable.
+    'PATH=/usr/bin:/bin git pull -q',
     'git stash list; git worktree list; git reset -q; ./run.sh',
     'gzip -dc data.gz > state.txt; unzip -p data.zip > s2.txt; ./run.sh',
     'unzip -c data.zip > state.txt; gunzip -t data.gz; git reset -q HEAD -- README.md; ./run.sh',
@@ -1553,4 +1797,60 @@ test('PATH fix reviews: no other route changes what a command name runs', () => 
   const w = (file: string) => writeProblem({ written: [[file, 'x']], reached: [], programDirs: [dirKey(path.join(home, 'bin'))] }, dir);
   assert.ok(w(path.join(dir, '~', 'bin', 'cat'))?.definite);
   assert.equal(w(path.join(dir, 'out.txt')), undefined);
+});
+
+test('Daybreak 254 review: strict only by a real directive, Node\'s stop at node_modules, a package.json that isn\'t a file, and comments ended as TypeScript ends them', { skip: process.platform === 'win32' ? 'no mkfifo' : false }, () => {
+  const dir = fs.realpathSync(tmpDir());
+  const cjs = 'const g = (function () { return this; })();\nmodule.exports = g;\n';
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  // `'use strict'.length;` is an expression, not a directive: still sloppy,
+  // so its package.json decides (and, there, it's a module).
+  for (const lead of ["'use strict'.length;\n", '"use strict"\n(0);\n']) {
+    const reads = new SpyReads();
+    scriptScan(lead + cjs, path.join(dir, 'a.js'), reads);
+    assert.deepEqual(reads.smalls, [path.join(dir, 'package.json')], JSON.stringify(lead));
+  }
+  // A real one, after a comment, isn't read for.
+  const strict = new SpyReads();
+  scriptScan("// x\n'use strict';\n" + cjs, path.join(dir, 'a.js'), strict);
+  assert.deepEqual(strict.smalls, []);
+  // In a package under node_modules with no package.json of its own, Node
+  // takes it as CommonJS whatever the repo's says: so does this.
+  fs.mkdirSync(path.join(dir, 'node_modules', 'x'), { recursive: true });
+  assert.ok(scriptScan(cjs, path.join(dir, 'node_modules', 'x', 'run.js')).problem);
+  assert.equal(scriptScan(cjs, path.join(dir, 'a.js')).problem, undefined);
+  // A package.json that's a pipe isn't walked past to the module one above.
+  const sub = path.join(dir, 'sub');
+  fs.mkdirSync(sub);
+  execFileSync('mkfifo', [path.join(sub, 'package.json')]);
+  assert.match(scriptScan(cjs, path.join(sub, 'a.js')).problem ?? '', /over 1024 KB/);
+  // `//` ends at \r and U+2028 too.
+  assert.equal(withoutComments('{"x":1 //\r,"compilerOptions":{"paths":{}}\n}'), '{"x":1 \r,"compilerOptions":{"paths":{}}\n}');
+  assert.equal(withoutComments('{"x":1 // ,"a":2}'), '{"x":1  ,"a":2}');
+});
+
+test('Daybreak 254 review: a package.json that couldn\'t be read, or a hooked file that\'s too big, still counts', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'needs POSIX modes, not root' : false }, () => {
+  const dir = fs.realpathSync(tmpDir());
+  const pkg = path.join(dir, 'package.json');
+  fs.writeFileSync(pkg, JSON.stringify({ type: 'commonjs' }));
+  fs.chmodSync(pkg, 0o000);
+  const reads = new Reads();
+  try {
+    assert.equal(reads.small(pkg, 1024), undefined);
+    assert.equal(reads.same(), true);
+    fs.chmodSync(pkg, 0o644);
+    fs.writeFileSync(pkg, JSON.stringify({ type: 'module' }));
+    assert.equal(reads.same(), false, 'the unread one was noted, so a change shows');
+  } finally {
+    fs.chmodSync(pkg, 0o644);
+  }
+  // A file a hook names that's over the cap can't be hashed: the settings
+  // can't be trusted, rather than its hash being a constant. (Sparse: no
+  // 33 MB is written.)
+  const { home, dir: repo } = claudeRepo(hook('sh a.sh data.txt'), { 'a.sh': 'echo hi\n', 'data.txt': 'x' });
+  fs.chmodSync(path.join(repo, 'data.txt'), 0o644);
+  const named = claudeCommands(repo, home);
+  assert.ok(named && !named.incomplete && named.named.some((f) => f.endsWith('data.txt')), JSON.stringify(named));
+  fs.truncateSync(path.join(repo, 'data.txt'), MAX_READ_BYTES + 1);
+  assert.match(claudeCommands(repo, home)?.incomplete ?? '', /data\.txt.*over 32 MB/);
 });

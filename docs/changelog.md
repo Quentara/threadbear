@@ -64,6 +64,12 @@ that has no file yet (`git tag -l 'release/*'` against `ls site/changelog`).
      the page, as a card or a line: it goes on the day it's made standard, as Added. Mike, 22
      Nov: "You shouldn't put anything that's not live in the updates." The build refuses the
      word "experiment" from 21 Nov on.
+   - For the desktop tour, check each highlight against the **tagged** code, including
+     `git ls-tree --name-only release/YYYY-MM-DD:runner/src/experiments` and the feature’s
+     entry point. Add `"audience": "public"` to that highlight only after confirming a standard
+     install has the change. A switch enabled on the machine filming the clip proves nothing
+     about another copy. Leave out anything still in trial, including the tour itself.
+     Without a public decision the card cannot enter the tour.
    - `added` / `changed` / `fixed`: every other change a user would notice, one plain line each,
      several commits about one thing as one line. Leave out tests, refactors, docs, CI, agent
      instructions, review rounds and security-scan internals; security fixes users should know
@@ -74,7 +80,8 @@ that has no file yet (`git tag -l 'release/*'` against `ls site/changelog`).
 3. Pictures for the highlights (below), then their `media` fields.
 4. `cd site && npm run build`, look at `/changelog` with `npm run serve`, then
    `npm run media -- upload <this>`, land the commit, `npm run deploy` from the main checkout
-   and `npm run media -- check`.
+   and `npm run media -- check`. Upload and deploy run the Wrangler `site/package-lock.json`
+   pins, never `npx`: run `npm ci` in `site/` first if they say it isn't installed.
 
 ## Making the pictures
 
@@ -97,6 +104,18 @@ as it holds Tinker Desk's build lock meanwhile.
   filmed window, so use dev-app commands: a panel cramped under the threads goes full height
   with `{"cmd":"dock-move","panel":"usage","edge":"right"}`; the model picker's `search` also
   presses Return, so it picks the first match.
+- `--fixtures DIR` replaces the demo threads rather than adding to them: for a made-up thread of
+  your own (a done card, a returned review), copy `mock-runner/fixtures/` to a scratch folder
+  with yours beside it and pass that. Settle the fixtures and `--mock-env` before the first
+  `start`: each `stop` frees Tinker Desk's build lock, and the next `start` can wait behind
+  another thread's build.
+- The review window is a window of its own: its number is in `film.sh do
+  '{"cmd":"window","review":"<id>"}'`, and `film.sh record <out.mov> --window <number>` records it
+  alone. The mock's demo reviews use the account picker pictures, with real email addresses, so
+  give it pictures of your own: a turns file's `threads.<id>.review` (pictures in a `mockups`
+  folder beside the file, which `film.sh start` copies over; site/scripts/clips/turns.json does
+  this), or `{"cmd":"mock","method":"review","params":{"threadId":...,"review":...}}` with
+  pictures copied to the host (absolute paths there).
 - A recording starts about three seconds after `film.sh record` returns to the background, so
   wait six or seven seconds before the first command.
 - Settings opens in a window of its own, which `film.sh record` doesn't record and scripted

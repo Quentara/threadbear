@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { land, parseCheckTimes, LAND_TIMES_KEEP, LAND_TIMES_MAX_BYTES, type LandTarget } from '../../src/worktrees.ts';
 
 const sh = (cwd: string, cmd: string) => execSync(cmd, { cwd, encoding: 'utf8' }).trim();
@@ -39,6 +39,8 @@ test('parseCheckTimes reads check.sh lines: host, copy, steps, skips and a step 
     'ok    runner unit tests     304s  (passed on a second run of the files that failed:)',
     '        ✖ a test that needed it (6622.234ms)',
     'FAIL  web tests               7s  /tmp/logs/web-tests.log',
+    'FAIL  runner deploy tests    12s  /tmp/logs/again.log (failed again on its own; the whole run: /tmp/logs/deploy.log)',
+    'FAIL  runner unit tests      30s  /tmp/logs/unit.log',
     'skip  app release build    (nothing in app/ or dock/ changed; --all runs it)',
   ].join('\n');
   assert.deepEqual(parseCheckTimes(text), {
@@ -48,21 +50,36 @@ test('parseCheckTimes reads check.sh lines: host, copy, steps, skips and a step 
       { name: 'runner typecheck', status: 'ok', seconds: 1 },
       { name: 'runner unit tests', status: 'ok', seconds: 304, secondRun: ['a test that needed it'] },
       { name: 'web tests', status: 'FAIL', seconds: 7 },
+      // How it failed, in the step's own words, up to its first semicolon.
+      { name: 'runner deploy tests', status: 'FAIL', seconds: 12, why: 'failed again on its own' },
+      { name: 'runner unit tests', status: 'FAIL', seconds: 30 },
       { name: 'app release build', status: 'skip' },
     ],
   });
+});
+
+test('parallel hosts wait at the same time and quick failures are distinct from a timeout', () => {
+  const r = parseCheckTimes([
+    'Checking on busy (copied in 3s)', 'Left check host queue after 27s',
+    'Checking on cloud+desk (copied in 4s; split)',
+    'Check host wait: 11s', 'Check host wait: 3s', 'Quick check stopped before the slow steps.',
+  ].join('\n'));
+  assert.equal(r.hostWaitSeconds, 11);
+  assert.equal(r.abandonedWaitSeconds, 27);
+  assert.equal(r.stoppedEarly, true);
 });
 
 // The updater reads `host` as where the steps ran (update.ts,
 // passedLandCheck), so steps from a host that dropped out, or run here
 // after none could take it, mustn't be logged as a host's.
 test('parseCheckTimes: the host and steps are the last run\'s, and a run that fell back to this Mac has no host', () => {
-  const dropped = ['Checking on build-box (copied in 2s; x)', 'ok    runner typecheck        1s', 'FAIL  runner unit tests      9s  /x.log'];
+  const dropped = ['Checking on build-box (copied in 2s; x)', 'Check host wait: 94s', 'ok    runner typecheck        1s', 'FAIL  runner unit tests      9s  /x.log'];
   assert.deepEqual(parseCheckTimes([...dropped, 'Checking on cloud (its copy is already there)', 'ok    runner typecheck        2s', 'ok    runner unit tests    300s'].join('\n')), {
     host: 'cloud',
     steps: [{ name: 'runner typecheck', status: 'ok', seconds: 2 }, { name: 'runner unit tests', status: 'ok', seconds: 300 }],
   });
   assert.deepEqual(parseCheckTimes([...dropped, 'So the checks run on this Mac instead, at low priority.', 'ok    runner typecheck        2s', 'ok    runner unit tests    300s'].join('\n')), {
+    here: true,
     steps: [{ name: 'runner typecheck', status: 'ok', seconds: 2 }, { name: 'runner unit tests', status: 'ok', seconds: 300 }],
   });
 });
@@ -93,6 +110,10 @@ test('a landing logs its check, and what it prints is unchanged', async () => {
   assert.equal(e.ok, true);
   assert.equal(typeof e.seconds, 'number');
   assert.equal(typeof e.waitedSeconds, 'number');
+  assert.equal(typeof e.lockGapSeconds, 'number');
+  assert.equal(e.attempt, 1);
+  assert.equal(typeof e.landingId, 'string');
+  assert.equal(typeof e.checkGapSeconds, 'number');
   assert.deepEqual(e.steps, [{ name: 'runner typecheck', status: 'ok', seconds: 3 }]);
   assert.ok(!Number.isNaN(Date.parse(e.at)));
   assert.equal(e.dryRun, undefined);

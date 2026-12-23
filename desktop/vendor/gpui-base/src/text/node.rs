@@ -1,23 +1,26 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::HashMap,
     ops::Range,
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock},
 };
 
 use gpui::{
-    AnyElement, App, Axis, Bounds, DefiniteLength, Div, Element, ElementId, FontStyle, FontWeight,
-    GlobalElementId, HighlightStyle, Hsla, Image, ImageFormat, ImageSource, InspectorElementId,
-    InteractiveElement as _, IntoElement, IsZero as _, LayoutId, ObjectFit, Overflow,
-    ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
-    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, TextStyleRefinement,
-    WhiteSpace, Window, div, img, prelude::FluentBuilder as _, px, relative, rems,
+    AnyElement, App, Axis, Bounds, DefiniteLength, Div, Edges, Element, ElementId, FontStyle,
+    FontWeight, GlobalElementId, HighlightStyle, Hsla, Image, ImageFormat, ImageSource,
+    InspectorElementId, InteractiveElement as _, IntoElement, IsZero as _, LayoutId, ObjectFit,
+    Overflow, ParentElement, Pixels, Point, Position, Refineable as _, Rems, ScrollHandle,
+    SharedString, SharedUri, StatefulInteractiveElement, Style, StyleRefinement, Styled,
+    StyledImage as _, TextStyleRefinement, WhiteSpace, Window, div, fill, img, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, px, relative, rems, size,
 };
 use markdown::mdast;
 
 use crate::{
-    GlobalState, ScrollableMask, Scrollbar, StyledExt, h_flex,
-    scrollable_mask::horizontal_scroll_area,
+    GlobalState, ScrollableMask, Scrollbar, ScrollbarHandle as _, ScrollbarMode, StyledExt, h_flex,
+    scrollable_mask::horizontal_scroll_area_with_overlay,
     text::{
         CodeBlockActionsFn, CodeBlockHeaderFn, CodeBlockHighlighterFn, LinkClickHandlerFn, MarkdownExtensions,
         MarkdownNode, TableActionsFn,
@@ -185,6 +188,133 @@ fn custom_block_selection(
     } else {
         BlockSelection::Empty
     })
+}
+
+/// Tracks whether a scrolling table currently overflows horizontally (so an
+/// always-visible horizontal scrollbar can reserve its own strip below the
+/// rows without covering text) and paints subtle edge fades over whichever
+/// horizontal edge still has clipped columns off-screen.
+struct TableOverflowOverlay {
+    scroll_handle: ScrollHandle,
+    fade_color: Hsla,
+    draw_fade: bool,
+    border_inset: Edges<Pixels>,
+    overflows: Rc<Cell<bool>>,
+}
+
+impl IntoElement for TableOverflowOverlay {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for TableOverflowOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.position = Position::Absolute;
+        style.inset.top = px(0.).into();
+        style.inset.left = px(0.).into();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let now_overflows = self.scroll_handle.max_offset().x > px(0.5);
+        if self.overflows.replace(now_overflows) != now_overflows {
+            let view = window.current_view();
+            window.defer(cx, move |_, cx| cx.notify(view));
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        if !self.draw_fade {
+            return;
+        }
+        let max_x = self.scroll_handle.max_offset().x;
+        if max_x <= px(0.5) {
+            return;
+        }
+        let raw_bounds = self.scroll_handle.viewport_bounds();
+        let inner_w = (raw_bounds.size.width - self.border_inset.left - self.border_inset.right)
+            .max(px(0.));
+        let inner_h = (raw_bounds.size.height - self.border_inset.top - self.border_inset.bottom)
+            .max(px(0.));
+        if inner_w <= px(48.) || inner_h <= px(0.) {
+            return;
+        }
+        let bounds = Bounds {
+            origin: point(
+                raw_bounds.origin.x + self.border_inset.left,
+                raw_bounds.origin.y + self.border_inset.top,
+            ),
+            size: size(inner_w, inner_h),
+        };
+        let offset_x = self.scroll_handle.offset().x.clamp(-max_x, px(0.));
+        let fade_w = px(28.).min(bounds.size.width * 0.15);
+        if offset_x > -max_x + px(0.5) {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(bounds.right() - fade_w, bounds.top()),
+                    size: size(fade_w, bounds.size.height),
+                },
+                linear_gradient(
+                    90.,
+                    linear_color_stop(self.fade_color.opacity(0.), 0.),
+                    linear_color_stop(self.fade_color.opacity(0.95), 1.),
+                ),
+            ));
+        }
+        if offset_x < -px(0.5) {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: bounds.origin,
+                    size: size(fade_w, bounds.size.height),
+                },
+                linear_gradient(
+                    270.,
+                    linear_color_stop(self.fade_color.opacity(0.), 0.),
+                    linear_color_stop(self.fade_color.opacity(0.95), 1.),
+                ),
+            ));
+        }
+    }
 }
 
 /// A table cell, laid out as its content. Text painted inside it knows its
@@ -599,7 +729,17 @@ impl BlockNode {
                 text.push_str(&Self::children_text(children, kind));
             }
             BlockNode::Blockquote { children, .. } => {
-                let block_text = Self::children_text(children, kind);
+                let block_text = if matches!(kind, BlockTextKind::SelectedSource) {
+                    children
+                        .iter()
+                        .map(|child| child.text_by_kind(kind))
+                        .map(|s| s.trim_end_matches('\n').to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                } else {
+                    Self::children_text(children, kind)
+                };
 
                 if !block_text.is_empty() {
                     if matches!(kind, BlockTextKind::SelectedSource) {
@@ -2963,11 +3103,15 @@ impl Paragraph {
                     );
                 }
                 let link_click_handler = node_cx.link_click_handler.clone();
+                let pressed = image.url.clone();
                 child_nodes.push(
                     img(node_cx.image_source(image))
                         .id(ix)
                         .object_fit(ObjectFit::Contain)
                         .max_w(relative(1.))
+                        .on_mouse_down(gpui::MouseButton::Right, move |event, _, _| {
+                            super::pressed_image::note_pressed_image(pressed.clone(), event.position)
+                        })
                         .when_some(image.width, |this, width| this.w(width))
                         .when_some(image.link.clone(), |this, link| {
                             let link_click_handler = link_click_handler.clone();
@@ -3191,6 +3335,7 @@ impl Paragraph {
 
                 items.push(InlineFlowItem::Image {
                     source: node_cx.image_source(image),
+                    url: image.url.clone(),
                     link: image.link.clone(),
                     title: image.title(),
                     width: image.width,
@@ -3388,6 +3533,18 @@ fn table_cell_padding_x(style: &TextViewStyle, rem_size: Pixels) -> f32 {
 
 const CELL_PAD_PX: f32 = 24.0; // px_3 horizontal padding
 const CELL_MIN_PX: f32 = 48.0;
+/// The width a table cell's picture asks for when it names none: wide
+/// enough to read a screenshot, and small enough that the column's floor
+/// (half of it, at least 160) lets two fit a narrow pane without scrolling.
+const TABLE_PICTURE_PX: f32 = 320.0;
+/// The most a table cell's picture asks for, whatever width it names.
+const TABLE_PICTURE_MAX_PX: f32 = 960.0;
+
+/// A source that can't draw anything: an empty path, which is what a view
+/// that leaves a picture out gives for it.
+fn draws_nothing(source: &ImageSource) -> bool {
+    matches!(source, ImageSource::Resource(gpui::Resource::Path(path)) if path.as_os_str().is_empty())
+}
 const CELL_BORDER_PX: f32 = 1.0; // border_r_1 drawn by every column but the last
 
 /// The max-content width of every table column: the widest cell line,
@@ -3487,7 +3644,33 @@ fn measure_table_text_columns(
             }
             let text = cell.children.text();
             let highlights = cell.children.inline_highlights(node_cx, cx);
-            let mut w = 0.0_f32;
+            // A picture isn't text, so measuring the text alone left a
+            // column of screenshots as wide as its header (Threadbear, 18
+            // Dec 2026): it gets its own width, or a thumbnail's, and is
+            // drawn shrunk to fit (`max_w(relative(1.))`). Only one the
+            // view will draw: its `image_source` gives an empty path for
+            // one it won't (a badge from a site it doesn't fetch from).
+            let mut w = cell
+                .children
+                .children
+                .iter()
+                .filter_map(|node| node.image.as_ref())
+                .filter(|image| !draws_nothing(&node_cx.image_source(image)))
+                .map(|image| {
+                    let asked = match image.width {
+                        Some(DefiniteLength::Absolute(width)) => {
+                            f32::from(width.to_pixels(window.rem_size()))
+                        }
+                        _ => TABLE_PICTURE_PX,
+                    };
+                    // `width="inf"` or a huge one parses (html.rs).
+                    if asked.is_finite() && asked > 0. {
+                        asked.min(TABLE_PICTURE_MAX_PX)
+                    } else {
+                        TABLE_PICTURE_PX
+                    }
+                })
+                .fold(0.0_f32, f32::max);
             let mut line_start = 0;
             for line in text.split('\n') {
                 let start = line_start + (line.len() - line.trim_start().len());
@@ -3997,6 +4180,11 @@ impl BlockNode {
         };
 
         let style = &node_cx.style;
+        let cell_wrap_min = style
+            .table_column_min_width()
+            .map(f32::from)
+            .unwrap_or(CELL_WRAP_MIN_PX);
+        let cell_wrap_max = CELL_WRAP_MAX_PX.max(cell_wrap_min);
         let col_count = table
             .children
             .iter()
@@ -4024,7 +4212,7 @@ impl BlockNode {
                     w
                 } else if scroll {
                     (w / CELL_WRAP_MAX_LINES)
-                        .clamp(CELL_WRAP_MIN_PX, CELL_WRAP_MAX_PX)
+                        .clamp(cell_wrap_min, cell_wrap_max)
                         .min(w)
                 } else {
                     w.min(wrap_min_px)
@@ -4045,11 +4233,12 @@ impl BlockNode {
 
         let natural_width = columns.iter().map(|column| column.max + column.divider).sum::<f32>() + TABLE_BORDER_PX;
         let rows = Self::render_table_rows(table, &columns, node_cx, window, cx);
+        let table_bg = style
+            .table_background()
+            .unwrap_or(cx.theme().tokens.colors.surface);
         let mut frame = StyleRefinement::default()
             .text_size(text_size)
-            .bg(style
-                .table_background()
-                .unwrap_or(cx.theme().tokens.colors.surface))
+            .bg(table_bg)
             .border_1()
             .border_color(style.border())
             .refine_style(style.table());
@@ -4063,11 +4252,22 @@ impl BlockNode {
                 )
                 .read(cx)
                 .clone();
+            let overflows_state = window
+                .use_keyed_state(
+                    block_element_id("table-overflows", table.span, options.ix),
+                    cx,
+                    |_, _| Rc::new(Cell::new(false)),
+                )
+                .read(cx)
+                .clone();
             let min_total_w = columns
                 .iter()
                 .map(|column| column.min + column.divider)
                 .sum::<f32>()
                 + TABLE_BORDER_PX;
+            let scrollbar_mode = style.table_scrollbar_mode();
+            let reserve_bar = scrollbar_mode == Some(ScrollbarMode::Always)
+                && overflows_state.get();
             // Scroll viewport owns the visible frame, including any
             // caller-provided radius. Keeping the border here makes the
             // rounded frame stable while the wider row track moves below it.
@@ -4077,18 +4277,90 @@ impl BlockNode {
             // gesture is locked to its starting axis and a horizontal swipe
             // is consumed before an ancestor scroller (`gpui::list` under
             // `TextView::scrollable`) can take its vertical component.
-            horizontal_scroll_area(
-                block_element_id("table", table.span, options.ix),
-                &scroll_handle,
-                &frame,
-                // Row track sized to `max(viewport, column floors)`:
-                // `min_w_full` fills the frame while the columns can still
-                // shrink-to-fit (their text wrapping), the definite
-                // `w(min_total_w)` keeps the floors once they are reached,
-                // letting the track exceed the viewport and scroll.
-                div().min_w_full().w(px(min_total_w)).children(rows),
-            )
-            .into_any_element()
+            let border_inset = Edges {
+                top: frame
+                    .border_widths
+                    .top
+                    .map(|len| len.to_pixels(rem_size))
+                    .unwrap_or_default(),
+                right: frame
+                    .border_widths
+                    .right
+                    .map(|len| len.to_pixels(rem_size))
+                    .unwrap_or_default(),
+                bottom: frame
+                    .border_widths
+                    .bottom
+                    .map(|len| len.to_pixels(rem_size))
+                    .unwrap_or_default(),
+                left: frame
+                    .border_widths
+                    .left
+                    .map(|len| len.to_pixels(rem_size))
+                    .unwrap_or_default(),
+            };
+            let table_box = div().w_full().relative().child(
+                horizontal_scroll_area_with_overlay(
+                    block_element_id("table", table.span, options.ix),
+                    &scroll_handle,
+                    &frame,
+                    // Row track sized to `max(viewport, column floors)`:
+                    // `min_w_full` fills the frame while the columns can still
+                    // shrink-to-fit (their text wrapping), the definite
+                    // `w(min_total_w)` keeps the floors once they are reached,
+                    // letting the track exceed the viewport and scroll.
+                    div().min_w_full().w(px(min_total_w)).children(rows),
+                    Some(TableOverflowOverlay {
+                        scroll_handle: scroll_handle.clone(),
+                        fade_color: table_bg,
+                        draw_fade: style.table_overflow_fade(),
+                        border_inset,
+                        overflows: overflows_state,
+                    }),
+                ),
+            );
+            let mut scrollbar = Scrollbar::horizontal(&scroll_handle)
+                .id(block_element_id("table-hscroll", table.span, options.ix));
+            if let Some(mode) = scrollbar_mode {
+                scrollbar = scrollbar.mode(mode);
+            }
+            if reserve_bar {
+                // Match any caller-provided table width constraints so the
+                // reserved scrollbar strip and its thumb travel span the exact
+                // viewport width, and cover the strip with a horizontal scroll
+                // mask so swiping or Shift+wheeling over the scrollbar scrolls
+                // the table instead of triggering page navigation.
+                let mut strip_width = StyleRefinement::default();
+                strip_width.size.width = frame.size.width;
+                strip_width.min_size.width = frame.min_size.width;
+                strip_width.max_size.width = frame.max_size.width;
+                div()
+                    .w_full()
+                    .when(style.table_natural_width(), |el| el.max_w(px(natural_width)))
+                    .child(table_box)
+                    .child(
+                        div()
+                            .w_full()
+                            .refine_style(&strip_width)
+                            .h(Scrollbar::themed_track_width(cx))
+                            .relative()
+                            .child(
+                                ScrollableMask::new(Axis::Horizontal, &scroll_handle).id(
+                                    block_element_id("table-hscroll-mask", table.span, options.ix),
+                                ),
+                            )
+                            .child(scrollbar.viewport_from_layout()),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .relative()
+                    .when(style.table_natural_width(), |el| el.max_w(px(natural_width)))
+                    .child(table_box)
+                    .child(scrollbar)
+                    .into_any_element()
+            }
         } else {
             div()
                 .w_full()
@@ -4098,7 +4370,7 @@ impl BlockNode {
                 .into_any_element()
         };
 
-        div()
+        let content = div()
             .pb(block_gap(options, style))
             .w_full()
             .child(body)
@@ -4113,8 +4385,21 @@ impl BlockNode {
                     .id(block_element_id("table-actions", table.span, options.ix))
                     .mt_1()
                     .child(f(&table.cached_table_data(), window, cx))
-            }))
-            .into_any_element()
+            }));
+
+        if options.depth == 0
+            && let Some(reading_width) = style.reading_width()
+        {
+            let mut slot = div().w_full().min_w_0().child(content);
+            if natural_width <= f32::from(reading_width) {
+                slot = slot.max_w(reading_width);
+            } else if style.table_natural_width() {
+                slot = slot.max_w(px(natural_width));
+            }
+            return h_flex().w_full().justify_center().child(slot).into_any_element();
+        }
+
+        content.into_any_element()
     }
 
     /// Corner radii for the first and last table rows, derived from the
@@ -5697,6 +5982,40 @@ mod tests {
         assert_eq!(
             quote.selected_text(SelectionFormat::Source),
             "> quoted text\n"
+        );
+    }
+
+    #[test]
+    fn blockquote_selected_source_separates_blocks_with_blank_lines() {
+        let quote = BlockNode::Blockquote {
+            span: None,
+            children: vec![
+                BlockNode::Paragraph(selected_paragraph("intro")),
+                BlockNode::List {
+                    ordered: false,
+                    start: None,
+                    span: None,
+                    children: vec![
+                        BlockNode::ListItem {
+                            children: vec![BlockNode::Paragraph(selected_paragraph("one"))],
+                            spread: false,
+                            checked: None,
+                            span: None,
+                        },
+                        BlockNode::ListItem {
+                            children: vec![BlockNode::Paragraph(selected_paragraph("two"))],
+                            spread: false,
+                            checked: None,
+                            span: None,
+                        },
+                    ],
+                },
+                BlockNode::Paragraph(selected_paragraph("outro")),
+            ],
+        };
+        assert_eq!(
+            quote.selected_text(SelectionFormat::Source),
+            "> intro\n>\n> - one\n> - two\n>\n> outro\n"
         );
     }
 

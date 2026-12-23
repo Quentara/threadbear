@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hookTrust, onlyProjectTrust, shareCodexHome, type MainHook } from '../../src/codex-home-share.ts';
+import { dropPluginLoginCopies, hookTrust, linkTargetInside, onlyProjectTrust, sameLinkTarget, shareCodexHome, symlinkTypeFor, type MainHook } from '../../src/codex-home-share.ts';
 
 function homes() {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-share-')));
@@ -190,4 +190,52 @@ test('a config.toml Codex saves while it is being moved aside is kept, not dropp
   // The next pass sees settings of its own and leaves it.
   assert.equal(shareCodexHome(main, login, 'file').skipped.length, 1);
   assert.ok(!fs.lstatSync(cfg).isSymbolicLink());
+});
+
+test('Windows uses junctions for skill directories and matches trailing-slash junction targets', () => {
+  const { main } = homes();
+  assert.equal(symlinkTypeFor(path.join(main, 'skills', 'delegate'), 'win32'), 'junction');
+  assert.equal(symlinkTypeFor(path.join(main, 'hooks.json'), 'win32'), 'file');
+  assert.equal(symlinkTypeFor(path.join(main, 'skills', 'delegate'), 'darwin'), undefined);
+  assert.equal(
+    sameLinkTarget('C:\\Users\\me\\Accounts\\codex-1\\skills\\delegate', 'C:\\Users\\me\\.codex\\skills\\delegate\\', 'C:\\Users\\me\\.codex\\skills\\delegate', path.win32),
+    true,
+  );
+  assert.equal(
+    sameLinkTarget('C:\\Users\\me\\Accounts\\codex-1\\skills\\delegate', '\\\\?\\c:\\Users\\me\\.codex\\skills\\delegate\\', 'C:\\Users\\me\\.codex\\skills\\delegate', path.win32),
+    true,
+  );
+  assert.equal(
+    sameLinkTarget('C:\\Users\\me\\Accounts\\codex-1\\skills\\delegate', 'C:\\Users\\me\\.codex\\skills\\other\\', 'C:\\Users\\me\\.codex\\skills\\delegate', path.win32),
+    false,
+  );
+  assert.equal(
+    linkTargetInside('C:\\Users\\me\\Accounts\\codex-1\\skills\\gone', '\\\\?\\C:\\Users\\me\\.codex\\skills\\gone\\', 'C:\\Users\\me\\.codex\\skills', path.win32),
+    true,
+  );
+  assert.equal(
+    linkTargetInside('C:\\Users\\me\\Accounts\\codex-1\\skills\\mine', '\\\\?\\C:\\Users\\me\\other\\mine\\', 'C:\\Users\\me\\.codex\\skills', path.win32),
+    false,
+  );
+});
+
+test("a plugin's second copy of the login goes, hard link or copy; the login's own stays", () => {
+  const { main, login } = homes();
+  const linked = path.join(main, 'state', 'plugins', 'codex-security', 'codex-home');
+  const copied = path.join(login, 'state', 'plugins', 'codex-security', 'codex-home');
+  const empty = path.join(login, 'state', 'plugins', 'other', 'codex-home');
+  for (const d of [linked, copied, empty]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(main, 'auth.json'), '{"main":1}');
+  fs.linkSync(path.join(main, 'auth.json'), path.join(linked, 'auth.json'));
+  fs.writeFileSync(path.join(copied, 'auth.json'), '{}');
+  fs.writeFileSync(path.join(linked, 'config.toml'), '');
+  assert.deepEqual(dropPluginLoginCopies(main), [path.join(linked, 'auth.json')]);
+  assert.deepEqual(dropPluginLoginCopies(login), [path.join(copied, 'auth.json')]);
+  assert.equal(fs.statSync(path.join(main, 'auth.json')).nlink, 1);
+  assert.equal(fs.readFileSync(path.join(main, 'auth.json'), 'utf8'), '{"main":1}');
+  assert.ok(fs.existsSync(path.join(login, 'auth.json')));
+  assert.ok(fs.existsSync(path.join(linked, 'config.toml')));
+  // Nothing left, or no plugins folder at all: nothing to do.
+  assert.deepEqual(dropPluginLoginCopies(main), []);
+  assert.deepEqual(dropPluginLoginCopies(path.join(main, 'nowhere')), []);
 });

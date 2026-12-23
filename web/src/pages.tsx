@@ -2,19 +2,24 @@
 // column, like a thread and the threads list. They only subscribe while they're
 // showing. Most of what they say comes from the queries the phone reads, and
 // most of it is for reading: a schedule can be paused or run from here, and any
-// other change to one, or to a project, happens on the Mac or through an agent.
+// other change to one, or to a project (bar ticking its tasks), happens on the
+// Mac or through an agent.
+import { useClock } from './clock';
 import { useEffect, useState, type ReactNode } from 'react';
+import { BudgetedPicture } from './budgeted-picture';
 import { useMutation } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import { useLiveQuery, usePageAway } from './live';
 import { useInbox } from './inbox';
 import { MessageText } from './messages';
+import { ProjectTasks } from './project-tasks-view';
 import { CommandNote, useCommand } from './command-state';
 import { go, projectPath, threadPath, type RailView, viewPath } from './route';
 import { ago, day, folderName } from './format';
 import { readTheme, setTheme, type Theme } from './theme';
 import { bytesWords, statsFresh, isOnline, matchesSchedule, runnersShown, runnerState, scheduleSections, sinceWords, tightest, untilWords } from './view-logic';
-import { busy, type Row } from './sidebar';
+import { type Row } from './sidebar';
+import { showsWorking } from './sections';
 import * as Icon from './icons';
 import { defaultRunner, effortTitle, efforts, keeps, models as modelsOn, type AccountModels } from './new-thread-choices';
 
@@ -133,20 +138,10 @@ function Meter({ label, value, sub, percent, low }: { label: string; value: stri
   );
 }
 
-// Re-renders every half minute, for "in 3h" and "heard from 12s ago".
-function useClock(): number {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(t);
-  }, []);
-  return now;
-}
-
 const ThreadRows = ({ rows }: { rows: Row[] }) => (
   <ul className="list">
     {rows.map((t) => (
-      <ListRow key={t.threadId} href={threadPath(t.threadId)} on={false} title={t.title || 'Untitled'} sub={t.projects?.length ? t.projects.map((p) => p.title).join(', ') : folderName(t.cwd)} right={busy(t) ? <span className="spinner" /> : ago(t.lastActivityMs)} />
+      <ListRow key={t.threadId} href={threadPath(t.threadId)} on={false} title={t.title || 'Untitled'} sub={t.projects?.length ? t.projects.map((p) => p.title).join(', ') : folderName(t.cwd)} right={showsWorking(t) ? <span className="spinner" /> : ago(t.lastActivityMs)} />
     ))}
   </ul>
 );
@@ -380,7 +375,7 @@ export function ProjectsList({ token, selected }: { token: string; selected?: { 
                 title={p.title}
                 sub={`${p.threadCount} ${p.threadCount === 1 ? 'thread' : 'threads'}`}
                 right={p.lastActivityAt ? ago(Date.parse(p.lastActivityAt)) : undefined}
-                icon={iconOf(p) ? <img className="row-icon" src={iconOf(p)} alt="" /> : undefined}
+                icon={iconOf(p) ? <BudgetedPicture className="row-icon" src={iconOf(p)} alt="" width={24} height={24} /> : undefined}
               />
             ))}
           </ul>
@@ -408,8 +403,10 @@ export function ProjectPage({ token, runnerId, id }: { token: string; runnerId?:
   // Archived threads too, so the list matches the "22 threads" in the
   // sidebar rather than only the ones still in the inbox.
   const threads = useLiveQuery(api.phone.projectThreads, head ? { token, runnerId: head.runnerId, projectId: id, limit } : 'skip');
+  // A task's threads can be past the first page: the inbox has the live ones.
+  const inbox = useInbox();
   // A new project starts from the first page again.
-  useEffect(() => setLimit(PROJECT_THREADS_FIRST), [id]);
+  useEffect(() => { setLimit(PROJECT_THREADS_FIRST); }, [id]);
   if (!rows) return <div className="pad muted">Loading…</div>;
   if (!head || p === null) return <PageGone view="projects" what="That project has gone." />;
   if (!p) return <div className="pad muted">Loading…</div>;
@@ -430,6 +427,7 @@ export function ProjectPage({ token, runnerId, id }: { token: string; runnerId?:
         <div className="page-col">
           {block('Goals', p.goals)}
           {block('Where it stands', p.state)}
+          <ProjectTasks token={token} runnerId={head.runnerId} projectId={id} threads={[...(threads ?? []), ...(inbox ?? [])]} />
           {live.length ? (
             <section className="block">
               <h2>Live threads</h2>
@@ -513,7 +511,7 @@ export function RunnersList({ token, selected }: { token: string; selected?: str
   const list = (items: typeof shown) => (
     <ul className="list">
       {items.map((r) => {
-        const running = (inbox ?? []).filter((t) => t.runnerId === r.runnerId && busy(t)).length;
+        const running = (inbox ?? []).filter((t) => t.runnerId === r.runnerId && showsWorking(t)).length;
         const s = stats?.find((x) => x.runnerId === r.runnerId);
         const sub =
           s && isOnline(r, now) && statsFresh(s, now) ? (
@@ -559,7 +557,7 @@ export function RunnerPage({ token, id }: { token: string; id: string }) {
   const r = rows.find((x) => x.runnerId === id);
   if (!r) return <PageGone view="runners" what="That runner has gone." />;
   const mine = (inbox ?? []).filter((t) => t.runnerId === id);
-  const running = mine.filter(busy);
+  const running = mine.filter(showsWorking);
   const logins = (accounts ?? []).filter((a) => a.runnerId === id).map((a) => a.title);
   const s = stats?.find((x) => x.runnerId === id);
   const fresh = !!s && isOnline(r, now) && statsFresh(s, now);

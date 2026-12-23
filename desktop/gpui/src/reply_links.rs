@@ -17,10 +17,12 @@
 // any button's release, so a probe then would click early or end the drag. A
 // right-click's menu asks with the right button down, whose release nothing
 // in a reply acts on.
+use crate::a11y::A11yRole as _;
 use crate::highlights::{PanePreview, Target};
 use crate::open_gate::{self, Origin};
 use crate::style::{self, size};
 use crate::thread::ThreadPane;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
@@ -38,7 +40,7 @@ use threadbear_core::highlights as hl;
 use threadbear_core::open_policy::{self as policy, LinkKind};
 use threadbear_core::reducer::{Row, RowContent};
 use threadbear_core::reply_links::{
-    self as rules, ChromeProfile, FileLinkAction, LinkChoice, LinkMenuEntry, PeekPicture,
+    self as rules, ChromeOffer, FileLinkAction, LinkChoice, LinkMenuEntry, PeekPicture,
     WebLinkAction,
 };
 
@@ -64,6 +66,9 @@ struct LinkPrefs {
     web_link_click: Option<String>,
     /// The PR tab's Merge, as its menu's Default set it (pr_view.rs).
     pr_merge_method: Option<String>,
+    /// `prsInPane`: Settings > General > Panels' Open pull requests in the pane.
+    /// None is on. Off, a PR link goes where any other web link goes.
+    prs_in_pane: Option<bool>,
     /// Kinds of file Mike said always open in their app, from the open
     /// gate's question ("Always open .tandem in Tandem"). Read one by one,
     /// so an entry edited by hand into something else is dropped alone,
@@ -132,6 +137,15 @@ pub(crate) fn web_click() -> WebLinkAction {
     .unwrap_or_default()
 }
 
+/// Whether a plain click on a PR link opens its panel beside the thread.
+pub(crate) fn prs_in_pane() -> bool {
+    with_prefs(|p| p.prs_in_pane).unwrap_or(true)
+}
+
+pub(crate) fn set_prs_in_pane(on: bool) {
+    save_prefs(|p| p.prs_in_pane = Some(on));
+}
+
 pub(crate) fn set_file_click(action: FileLinkAction) {
     save_prefs(|p| p.file_link_click = Some(action.key().to_owned()));
 }
@@ -166,29 +180,104 @@ pub(crate) fn set_pr_merge_method(method: threadbear_core::pull_requests::MergeM
     save_prefs(|p| p.pr_merge_method = Some(method.id().to_owned()));
 }
 
-// ---------------------------------------------------------------- Chrome's profiles
+// ---------------------------------------------------------------- Chrome's windows and profiles
 
-/// Chrome's open profiles, when Chrome is the default browser and running
-/// and more than one has a window: what "Open in Chrome: <profile>" lists.
-/// Read from Chrome's "Local State" each time a menu opens, as the Swift app
-/// does, since Chrome rewrites it as windows open and close.
-pub(crate) fn offered_profiles() -> Vec<ChromeProfile> {
-    let chrome = open_gate::default_browser_app().is_some_and(|b| {
-        b.bundle_id
-            .as_deref()
-            .is_some_and(|id| id.eq_ignore_ascii_case(rules::CHROME_BUNDLE_ID))
-    }) && open_gate::is_running(rules::CHROME_BUNDLE_ID);
+/// What a web link's menu offers for Chrome, when it's the default browser
+/// and running: with more than one window open, each of them, named by
+/// profile, as BrowserBear lists them when the menu opens (a few
+/// milliseconds). Without BrowserBear, the profiles with a window that
+/// Chrome's "Local State" names, where the system lets Threadbear read it
+/// (macOS doesn't).
+pub(crate) fn offered_chrome() -> ChromeOffer {
+    // A spec's Chrome, taken as the browser in use and running so the menu
+    // asks its stand-in BrowserBear (`BROWSERBEAR_HOME`) for the windows.
+    #[cfg(feature = "automation")]
+    let assumed = std::env::var_os("THREADBEAR_AUTOMATION").is_some()
+        && std::env::var_os("THREADBEAR_TEST_CHROME_RUNNING").is_some();
+    #[cfg(not(feature = "automation"))]
+    let assumed = false;
+    let chrome = assumed
+        || open_gate::default_browser_app().is_some_and(|b| {
+            b.bundle_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(rules::CHROME_BUNDLE_ID))
+        }) && open_gate::is_running(rules::CHROME_BUNDLE_ID);
     if !chrome {
-        return Vec::new();
+        return ChromeOffer::Nothing;
     }
-    let folder = rules::chrome_data_folder(&crate::files::home_dir());
-    let Ok(state) = std::fs::read_to_string(folder.join("Local State")) else {
-        return Vec::new();
-    };
-    rules::offered_profiles(
-        rules::chrome_profiles(&state, &folder, &|p| p.exists()),
-        true,
-    )
+    ChromeOffer::new(true, crate::agent_browser::chrome_windows(), || {
+        let folder = rules::chrome_data_folder(&crate::files::home_dir());
+        let state = std::fs::read_to_string(folder.join("Local State")).unwrap_or_default();
+        rules::chrome_profiles(&state, &folder, &|p| p.exists())
+    })
+}
+
+/// A Chrome window's row in "Open in Chrome ›": its profile's name over its
+/// tabs' icons, the tab it's showing ringed (Mike's pick, 19 Dec), so two
+/// windows of one profile can be told apart. A tab with no icon gets a
+/// globe; past `WINDOW_ICONS`, a count.
+pub(crate) fn chrome_window_row(
+    title: &str,
+    profile: &str,
+    icons: &[(Option<String>, bool)],
+    more: usize,
+    pictures: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> PopupMenuItem {
+    let icons: Vec<(Option<std::sync::Arc<Image>>, bool)> = icons
+        .iter()
+        .map(|(key, active)| {
+            let picture = key.as_ref().and_then(|k| pictures.get(k)).map(|bytes| {
+                std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()))
+            });
+            (picture, *active)
+        })
+        .collect();
+    let title = SharedString::from(title.to_owned());
+    let profile = SharedString::from(profile.to_owned());
+    PopupMenuItem::element(move |_, cx| {
+        let ring = cx.theme().primary;
+        let muted = cx.theme().muted_foreground;
+        let strip = h_flex()
+            .gap(px(4.))
+            .children(icons.iter().map(|(picture, active)| {
+                let cell = div()
+                    .size(px(18.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .when(*active, |c| c.border_1().border_color(ring));
+                match picture {
+                    Some(picture) => cell.child(
+                        img(crate::fit_picture::bytes_source(picture.clone())).size(px(14.)),
+                    ),
+                    None => cell.child(
+                        crate::icons::symbol("globe")
+                            .size(px(12.))
+                            .text_color(muted),
+                    ),
+                }
+            }));
+        let strip = strip.when(more > 0, |s| {
+            s.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(format!("+{more}")),
+            )
+        });
+        v_flex()
+            .id(ElementId::Name(title.clone()))
+            .test_support()
+            .a11y_role(Role::MenuItem)
+            .aria_label(title.clone())
+            .py(px(3.))
+            .gap(px(4.))
+            .child(profile.clone())
+            .child(strip)
+    })
+    .icon(crate::icons::symbol("person.crop.circle"))
 }
 
 /// The default browser's name, for "Open in Google Chrome".
@@ -409,9 +498,7 @@ impl ThreadPane {
 
     /// Whether the pane beside the transcript is this thread's: it is for
     /// the selected thread, but a sub-agent's transcript or a thread in a
-    /// panel of its own has none showing. On a project's page it's the
-    /// coordinator's (`pane_thread`): a PR link in its conversation went to
-    /// the browser until 26 Nov.
+    /// panel of its own has none showing.
     fn owns_pane(&self, cx: &App) -> bool {
         let Some(app) = self.composer.read(cx).app.upgrade() else {
             return false;
@@ -461,13 +548,21 @@ impl ThreadPane {
                     cx,
                 );
             }
-            // A PR opens as a tab in the pane; ⌘-click still takes it to
-            // the browser.
+            // A PR opens as a panel beside the thread (unless turned off in
+            // Settings); ⌘-click still takes it to the browser.
             Some(LinkTarget::Web(web))
-                if !command && crate::pr_view::pr_url(&web).is_some() && self.owns_pane(cx) =>
+                if !command
+                    && prs_in_pane()
+                    && crate::pr_view::pr_url(&web).is_some()
+                    && self.owns_pane(cx) =>
             {
                 self.open_pr_link(&web, cx)
             }
+            // A page on the site of one of the thread's web panels (a
+            // Storybook story) opens in that panel; ⌘-click still takes it
+            // to the browser.
+            Some(LinkTarget::Web(web))
+                if !command && self.owns_pane(cx) && self.open_in_its_panel(&web, cx) => {}
             Some(LinkTarget::Web(web)) => {
                 self.open_web_link(&web, WebLinkAction::for_click(command, web_click()), cx)
             }
@@ -524,31 +619,49 @@ impl ThreadPane {
             FileLinkAction::Finder => open_gate::reveal(&path, Origin::ThisMac, cx),
             // The pane belongs to the selected thread: a sub-agent's or a
             // project page's link goes to its app.
-            _ => open_gate::open_file(&path, Origin::ThisMac, cx),
+            _ => open_gate::open_link_file(&path, Origin::ThisMac, cx),
         }
     }
 
-    /// A PR's tab in the pane beside this thread, opening the pane if it's shut.
+    /// A PR's panel beside this thread (tabbed with Highlights if open, else
+    /// down the right).
     fn open_pr_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        let thread = self.summary.clone();
+        let cwd = Some(self.summary.cwd.clone());
         let Some(app) = self.composer.read(cx).app.upgrade() else {
             return;
         };
+        app.update(cx, |app, cx| app.open_pr_panel(url, cwd, cx));
+    }
+
+    /// `url` in the thread's web panel on its site, shown in the pane, if
+    /// it has one: false if not.
+    fn open_in_its_panel(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = crate::web_panels::panel_for_link(&self.summary, url).map(|p| p.id)
+        else {
+            return false;
+        };
+        let Some(app) = self.composer.read(cx).app.upgrade() else {
+            return false;
+        };
+        let thread = self.summary.clone();
+        crate::web_panels::visit(&thread, &panel, url, cx);
         let side = app.read(cx).side.clone();
-        let section = side.update(cx, |side, cx| {
-            side.open_pr(url, &thread, cx);
-            side.section_for(&thread)
-        });
-        show_pane(&app, &section, cx);
+        side.update(cx, |side, cx| side.choose_section(&thread.id, &panel, cx));
+        show_pane(&app, &panel, cx);
+        true
     }
 
     /// A web page where `action` says: the browser, or the pane (only the
     /// selected thread's has one; elsewhere the browser). A PR in the pane
-    /// is its own tab, not GitHub's page.
+    /// is its own tab, not GitHub's page, and a page on a web panel's site
+    /// opens in that panel.
     fn open_web_link(&mut self, url: &str, action: WebLinkAction, cx: &mut Context<Self>) {
         if action == WebLinkAction::Panel && self.owns_pane(cx) {
             if crate::pr_view::pr_url(url).is_some() {
                 return self.open_pr_link(url, cx);
+            }
+            if self.open_in_its_panel(url, cx) {
+                return;
             }
             let thread = self.summary.clone();
             if let Some(app) = self.composer.read(cx).app.upgrade() {
@@ -573,9 +686,8 @@ impl ThreadPane {
         open_gate::open_link(url, self.origin(), &self.summary.cwd, cx);
     }
 
-    /// A file in the pane beside the transcript, opening the pane if it's
-    /// closed (`PaneModel.show`), with the `lines` a link named (`a.ts:12-18`)
-    /// tinted and scrolled to.
+    /// A file or folder in a normal panel beside the transcript, with the
+    /// `lines` a link named (`a.ts:12-18`) tinted and scrolled to.
     fn preview_in_pane(
         &mut self,
         path: &str,
@@ -586,12 +698,9 @@ impl ThreadPane {
         let Some(app) = self.composer.read(cx).app.upgrade() else {
             return;
         };
-        let side = app.read(cx).side.clone();
-        let section = side.update(cx, |side, cx| {
-            side.preview_path_at(path, None, lines, &thread, cx);
-            side.section_for(&thread)
+        app.update(cx, |app, cx| {
+            app.open_preview_panel(path, None, lines, false, None, &thread, cx)
         });
-        show_pane(&app, &section, cx);
     }
 }
 
@@ -607,8 +716,13 @@ fn show_pane(app: &Entity<crate::app::Threadbear>, section: &str, cx: &mut App) 
 /// A project file with an app here to open it: a `.tandem` goes to Tandem
 /// whatever Default says. The file itself counts, not the name a symlink
 /// gives it (`FileLinkAction.opensInItsApp`); the gate looks again before
-/// anything opens.
+/// anything opens. An app opens as itself whatever Default says too: with
+/// Default on Panel, an ask's "Open Bearmail" browsed the bundle (7 Dec
+/// 2026).
 fn opens_in_its_app(path: &str) -> bool {
+    if rules::is_app_bundle(path) {
+        return true;
+    }
     if !hl::is_app_project(path) {
         return false;
     }
@@ -654,6 +768,7 @@ pub(crate) fn link_aware(
     let menu_row = row.clone();
     div()
         .id(("reply-links", ix))
+        .w_full()
         .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
             pointer_moved(&moved_pane, &moved_thread, &moved_row, event, window, cx)
         })
@@ -772,15 +887,15 @@ fn link_menu(
             ThreadPane::row_context_menu(row.clone(), menu, pane.clone(), open, window, cx)
         }
         Some(LinkTarget::Web(url)) => {
-            let profiles = offered_profiles();
-            let entries = rules::web_link_menu(browser_name().as_deref(), &profiles, web_click());
+            let chrome = offered_chrome();
+            let entries = rules::web_link_menu(browser_name().as_deref(), &chrome, web_click());
             fill_menu(
                 menu,
                 &entries,
                 &MenuTarget {
                     pane: pane.clone(),
                     link: LinkTarget::Web(url),
-                    profiles,
+                    chrome,
                 },
                 window,
                 cx,
@@ -799,7 +914,7 @@ fn link_menu(
                 &MenuTarget {
                     pane: pane.clone(),
                     link: LinkTarget::File(file),
-                    profiles: Vec::new(),
+                    chrome: ChromeOffer::Nothing,
                 },
                 window,
                 cx,
@@ -813,7 +928,7 @@ fn link_menu(
 struct MenuTarget {
     pane: WeakEntity<ThreadPane>,
     link: LinkTarget,
-    profiles: Vec<ChromeProfile>,
+    chrome: ChromeOffer,
 }
 
 fn fill_menu(
@@ -843,6 +958,37 @@ fn fill_menu(
                     PopupMenuItem::new(title.clone())
                         .icon(crate::icons::symbol(symbol))
                         .on_click(move |_, _, cx| choose(&target, &choice, cx)),
+                );
+            }
+            LinkMenuEntry::Window {
+                title,
+                profile,
+                icons,
+                more,
+                choice,
+            } => {
+                let pictures = match &target.chrome {
+                    ChromeOffer::Windows(windows) => windows.icons.clone(),
+                    _ => Default::default(),
+                };
+                let (target, choice) = (target.clone(), choice.clone());
+                menu = menu.item(
+                    chrome_window_row(title, profile, icons, *more, &pictures)
+                        .on_click(move |_, _, cx| choose(&target, &choice, cx)),
+                );
+            }
+            LinkMenuEntry::Submenu {
+                title,
+                symbol,
+                entries,
+            } => {
+                let (entries, target) = (entries.clone(), target.clone());
+                menu = menu.submenu_with_icon(
+                    Some(crate::icons::symbol(symbol)),
+                    title.clone(),
+                    window,
+                    cx,
+                    move |sub, window, cx| fill_menu(sub, &entries, &target, window, cx),
                 );
             }
             LinkMenuEntry::Defaults { choices } => {
@@ -883,8 +1029,17 @@ fn choose(target: &MenuTarget, choice: &LinkChoice, cx: &mut App) {
             cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
         }
         (LinkChoice::OpenInProfile(index), LinkTarget::Web(url)) => {
-            if let Some(profile) = target.profiles.get(*index) {
-                open_gate::open_in_chrome_profile(url, &profile.directory, cx);
+            if let ChromeOffer::Profiles(profiles) = &target.chrome {
+                if let Some(profile) = profiles.get(*index) {
+                    open_gate::open_in_chrome_profile(url, &profile.directory, cx);
+                }
+            }
+        }
+        (LinkChoice::OpenInWindow(index), LinkTarget::Web(url)) => {
+            if let ChromeOffer::Windows(windows) = &target.chrome {
+                if let Some(w) = windows.windows.get(*index) {
+                    open_gate::open_in_chrome_window(url, &w.profile_id, w.window_id, cx);
+                }
             }
         }
         (LinkChoice::OpenWeb(action), LinkTarget::Web(url)) => {
@@ -1130,7 +1285,7 @@ fn rested(
 
 /// A rest on a PR link starts reading the PR, ahead of the click (pr_view.rs `preload_pr`).
 fn preload_pr(pane: &WeakEntity<ThreadPane>, url: &str, cx: &mut App) {
-    if crate::pr_view::pr_url(url).is_none() {
+    if !prs_in_pane() || crate::pr_view::pr_url(url).is_none() {
         return;
     }
     let Some(app) = pane.upgrade().and_then(|p| p.read(cx).app.upgrade()) else {
@@ -1190,6 +1345,7 @@ enum Card {
     Page {
         title: String,
         detail: String,
+        footer: String,
     },
     File {
         words: rules::PeekWords,
@@ -1297,17 +1453,36 @@ fn first_lines_of(path: &Path) -> Option<Vec<String>> {
 }
 
 impl ThreadPane {
+    /// A web page's card: what a click does says so when it opens in one of
+    /// the thread's web panels (`open_in_its_panel`).
+    fn page_card(&self, web: &str, words: &str) -> Card {
+        let words = rules::page_peek(web, words);
+        let footer = match crate::web_panels::panel_for_link(&self.summary, web) {
+            Some(panel) => format!(
+                "Click to open in {}. {} for your browser.",
+                panel.title,
+                if cfg!(target_os = "macos") {
+                    "⌘-click"
+                } else {
+                    "Ctrl-click"
+                }
+            ),
+            None => words.footer,
+        };
+        Card::Page {
+            title: words.title,
+            detail: words.detail,
+            footer,
+        }
+    }
+
     /// The card for the link `url` in `row`, or None for one with no card:
     /// another Mac's file, which isn't here to look at.
     fn peek_card(&self, url: &str, row: &str) -> Option<Card> {
         match self.link_target(url)? {
             LinkTarget::Web(web) => {
                 let words = self.link_words(row, url).unwrap_or_default();
-                let words = rules::page_peek(&web, &words);
-                Some(Card::Page {
-                    title: words.title,
-                    detail: words.detail,
-                })
+                Some(self.page_card(&web, &words))
             }
             LinkTarget::File(_) if self.summary.is_remote() => None,
             LinkTarget::File(None) => None,
@@ -1353,7 +1528,11 @@ impl ThreadPane {
             return None;
         }
         Some(match self.peek_card_named(url, title)? {
-            Card::Page { title, detail } => crate::chips::words_card(&title, &detail, cx),
+            Card::Page {
+                title,
+                detail,
+                footer,
+            } => crate::chips::words_card_saying(&title, &detail, &footer, cx),
             Card::File { words, picture } => file_card(&words, &picture, cx),
         })
     }
@@ -1363,20 +1542,14 @@ impl ThreadPane {
     pub(crate) fn ask_link_words(&self, title: &str, url: &str) -> Option<(String, String)> {
         has_card(url).then_some(())?;
         Some(match self.peek_card_named(url, title)? {
-            Card::Page { title, detail } => (title, detail),
+            Card::Page { title, detail, .. } => (title, detail),
             Card::File { words, .. } => (words.title, words.detail),
         })
     }
 
     fn peek_card_named(&self, url: &str, words: &str) -> Option<Card> {
         match self.link_target(url)? {
-            LinkTarget::Web(web) => {
-                let words = rules::page_peek(&web, words);
-                Some(Card::Page {
-                    title: words.title,
-                    detail: words.detail,
-                })
-            }
+            LinkTarget::Web(web) => Some(self.page_card(&web, words)),
             LinkTarget::File(_) if self.summary.is_remote() => None,
             LinkTarget::File(None) => None,
             LinkTarget::File(Some(file)) => {
@@ -1453,7 +1626,11 @@ pub(crate) fn peek_overlay(pane: &ThreadPane, cx: &App) -> Option<AnyElement> {
             .and_then(|h| h.card.clone().map(|c| (c, h.spot)))
     })?;
     let card = match card {
-        Card::Page { title, detail } => crate::chips::words_card(&title, &detail, cx),
+        Card::Page {
+            title,
+            detail,
+            footer,
+        } => crate::chips::words_card_saying(&title, &detail, &footer, cx),
         Card::File { words, picture } => file_card(&words, &picture, cx),
     };
     // 4 under the link's line, lined up with it, or 4 over the line when
@@ -1839,7 +2016,8 @@ pub(crate) fn link_point(
 
 /// `peek` with `menu`, `click` or `default`: the right-click (`peek_command`),
 /// then, once the kit has built the menu, it read back; `click` presses one
-/// of its items and `default` one of Default's, through real events, a
+/// of its items and `default` one of Default's (`under` names another
+/// submenu to read or press in), through real events, a
 /// command's turn each, as each waits on the one before to be drawn.
 #[cfg(feature = "automation")]
 pub(crate) async fn menu_command(
@@ -1885,12 +2063,17 @@ pub(crate) async fn menu_command(
     if items.is_empty() {
         return Err(format!("no menu came up on {words}"));
     }
-    if let Some(title) = cmd["default"].as_str() {
-        let Some((_, default)) = items.iter().find(|(t, _)| t == rules::DEFAULT_TITLE) else {
-            return Err("no Default in that menu".into());
+    // `default` picks one of Default's choices; `under` opens another
+    // submenu ("Open in Chrome") to list its items or, with `click`, press one.
+    let under = cmd["under"]
+        .as_str()
+        .or(cmd["default"].as_str().map(|_| rules::DEFAULT_TITLE));
+    if let Some(parent) = under {
+        let Some((_, opener)) = items.iter().find(|(t, _)| t == parent) else {
+            return Err(format!("no {parent} in that menu: {items:?}"));
         };
-        // Its choices open beside it once the pointer's on it.
-        let at = default.center();
+        // Its items open beside it once the pointer's on it.
+        let at = opener.center();
         cx.update_window(window, |_, window, cx| {
             crate::thread::scripted_input(|| window.pointer_move(at, None, cx))
         })
@@ -1899,8 +2082,20 @@ pub(crate) async fn menu_command(
             .timer(Duration::from_millis(400))
             .await;
         let choices = read(1, cx)?;
+        let Some(title) = cmd["default"].as_str().or(cmd["click"].as_str()) else {
+            let titles: Vec<&str> = choices.iter().map(|(t, _)| t.as_str()).collect();
+            // Left up for a picture with `keep: true`, as the menu is.
+            if cmd["keep"].as_bool() != Some(true) {
+                cx.update_window(window, |_, window, cx| window.press("escape", cx))
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(json!(format!(
+                "ok {}",
+                serde_json::to_string(&titles).unwrap_or_default()
+            )));
+        };
         let Some((_, choice)) = choices.iter().find(|(t, _)| t == title) else {
-            return Err(format!("no Default item {title} in {choices:?}"));
+            return Err(format!("no {parent} item {title} in {choices:?}"));
         };
         press(choice.center(), cx)?;
         return Ok(json!("ok"));

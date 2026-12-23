@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DELEGATE_DAYS, keyFilesHash, keyOf, keysIn, KEYS_EXTENSION, parseCert, type ReleaseCert, withAuthorities } from './release-keys.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 
 export const RENEW_AHEAD_MS = 3 * 24 * 60 * 60_000;
 export const REMIND_AHEAD_MS = 36 * 60 * 60_000;
@@ -77,16 +78,14 @@ export function readDelegateState(home: string): DelegateState {
 }
 
 export function writeDelegateState(home: string, s: DelegateState): void {
-  const file = delegatePaths(home).state;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n');
+  atomicWriteFileSync(delegatePaths(home).state, JSON.stringify(s, null, 2) + '\n');
 }
 
 export type Run = (cmd: string, args: string[], opts?: { env?: Record<string, string>; timeoutMs?: number; input?: Buffer }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 // In its own process group, so a deadline also stops what it started
 // (ssh-sk-helper, and the Touch ID prompt with it).
-export const runCommand: Run = (cmd, args, opts = {}) =>
+const runCommand: Run = (cmd, args, opts = {}) =>
   new Promise((resolve, reject) => {
     const group = process.platform !== 'win32';
     const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...opts.env }, detached: group });

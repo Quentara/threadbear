@@ -3,15 +3,16 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { makeHarness, tmpDir } from '../helpers/fakes.ts';
 import { FakeClock } from '../../src/clock.ts';
 import type { UpdateFailure } from '../../src/fix-update.ts';
 import { nullLogger } from '../../src/log.ts';
-import { CHECK_INTERVAL_MS, FIRST_CHECK_MS, MACHINE_WAIT_MS, MAX_MACHINE_TRIES, MAX_SLEPT_TRIES, SOON_MS, RunnerUpdater, runDeploy, launcherDiffers, launchAgentBehind, launcherSourcesHash, appOfExecutable, updateDir, watchMainRef, decideUpdate, failedAlready, releaseTreeAt, syncClone, updateFilePath, buildTreeAt, landChecked, passedLandCheck, LAND_CHECK_COMMANDS, LAND_CHECK_STEPS, type UpdateDeps } from '../../src/update.ts';
+import { BACKGROUND_WAIT_MS, CHECK_INTERVAL_MS, FIRST_CHECK_MS, MACHINE_WAIT_MS, MAX_MACHINE_TRIES, MAX_SLEPT_TRIES, SOON_MS, RunnerUpdater, runDeploy, launcherDiffers, launchAgentBehind, launcherSourcesHash, appOfExecutable, updateDir, watchMainRef, decideUpdate, failedAlready, releaseTreeAt, syncClone, updateFilePath, buildTreeAt, landChecked, passedLandCheck, LAND_CHECK_COMMANDS, LAND_CHECK_STEPS, type UpdateDeps } from '../../src/update.ts';
 import { APP_STAGED_REASON } from '../../src/reinstall.ts';
 import { LAND_TIMES_FILE } from '../../src/land-queue.ts';
-import type { ReleaseJson } from '../../src/release.ts';
-import { noFileWatches, patiently } from '../helpers/patience.ts';
+import { currentLink, readState, statePath, type ReleaseJson } from '../../src/release.ts';
+import { Restarter, restartPath } from '../../src/restart.ts';
+import { noFileWatches, PATIENCE_MS, patiently } from '../helpers/patience.ts';
 
 const running = { id: 'r1', tree: 'a+b+c+d' };
 const none = { pendingRestart: false, crashedTrees: new Set<string>() };
@@ -77,6 +78,29 @@ function makeRepo(): { repo: string; first: string; commit: (msg: string, file?:
   return { repo, first, commit };
 }
 
+// A git on PATH that answers `rev-parse HEAD` with nothing and exit 0, as a
+// cut-short read can, and passes everything else to the real git.
+function emptyHeadGit(): string {
+  const bin = tmpDir('tb-update-git-');
+  const real = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase "$*" in\n  *" rev-parse HEAD") exit 0 ;;\nesac\nexec '${real.replaceAll("'", "'\\''")}' "$@"\n`, { mode: 0o755 });
+  return bin;
+}
+
+test("syncClone refuses an empty commit ID rather than reporting it, and the next read works", async () => {
+  if (process.platform === 'win32') return;
+  const { repo, first } = makeRepo();
+  const dir = path.join(tmpDir('tb-update-clone-'), 'src');
+  const before = process.env.PATH;
+  process.env.PATH = `${emptyHeadGit()}${path.delimiter}${before}`;
+  try {
+    await assert.rejects(syncClone(repo, 'runner/', dir), /commit ID/);
+  } finally {
+    process.env.PATH = before;
+  }
+  assert.equal((await syncClone(repo, 'runner/', dir)).commit, first);
+});
+
 test('syncClone brings a clone to main and reports its release tree; docs and tests do not change it', async () => {
   const { repo, first, commit } = makeRepo();
   const dir = path.join(tmpDir('tb-update-clone-'), 'src');
@@ -136,7 +160,7 @@ type Harness = {
   deployResult: { ok: true; id: string } | { ok: false; error: string; transient?: boolean; slept?: boolean; unavailable?: boolean };
   backendDeploys: string[];
   backendResult: { ok: boolean; error?: string };
-  pending: boolean;
+  pending?: { release: string };
 };
 
 function harness(releaseExtra: Partial<ReleaseJson> = {}, depsExtra: Partial<UpdateDeps> = {}): Harness {
@@ -158,7 +182,6 @@ function harness(releaseExtra: Partial<ReleaseJson> = {}, depsExtra: Partial<Upd
     deployResult: { ok: true, id: 'r2' },
     backendDeploys: [] as string[],
     backendResult: { ok: true } as { ok: boolean; error?: string },
-    pending: false,
   };
   const u = new RunnerUpdater({
     home,
@@ -169,7 +192,7 @@ function harness(releaseExtra: Partial<ReleaseJson> = {}, depsExtra: Partial<Upd
     notice: (_l, m) => h.notices.push(m),
     restart: (p) => {
       h.restarts.push({ release: p.release, reason: p.reason });
-      h.pending = true;
+      h.pending = { release: p.release };
       return { scheduled: true, waitingFor: ['t1'] };
     },
     pendingRestart: () => h.pending,
@@ -220,6 +243,218 @@ test('a change to main is built and a restart asked for; the next check sees the
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   assert.equal(h.deploys, 1);
+  assert.equal(h.restarts.length, 1);
+});
+
+// State left by an automatic deploy that finished the checks and changed
+// current, but died before it could finish recording the activation.
+function interruptedActivation(h: Harness, automatic = true): void {
+  const dir = path.join(h.home, 'runner');
+  const next = path.join(dir, 'releases', 'r2');
+  const at = '2026-11-25T12:00:00.000Z';
+  fs.mkdirSync(path.join(next, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(next, 'src', 'main.ts'), '');
+  fs.writeFileSync(path.join(next, 'release.json'), JSON.stringify({ id: 'r2', commit: h.main.commit, builtAt: at, dirty: false, node: '24' }));
+  if (automatic) {
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...readState(h.home), stagedUpdate: { release: 'r2', from: 'r1', at } }));
+  }
+  const current = path.join(dir, 'current');
+  fs.unlinkSync(current);
+  fs.symlinkSync(path.join('releases', 'r2'), current);
+}
+
+test('a deploy child that dies just after switching current leaves a restart to recover once', async () => {
+  let h: Harness;
+  h = harness({}, {
+    deploy: async () => {
+      h.deploys++;
+      interruptedActivation(h);
+      return { ok: false, error: 'stopped by SIGKILL' };
+    },
+  });
+
+  await h.u.check();
+  await h.u.check();
+
+  assert.equal(h.u.status().state, 'waiting');
+  assert.equal(h.u.status().release, 'r2');
+  assert.deepEqual(h.restarts.map((p) => p.release), ['r2']);
+  assert.equal(h.deploys, 1, 'the release already passed its checks');
+  assert.deepEqual(h.notices, []);
+  assert.ok(!fs.existsSync(updateFilePath(h.home)), 'the verified release is not a failed build');
+  const state = readState(h.home);
+  assert.equal(state?.current, 'r2');
+  assert.equal(state?.previous, 'r1', 'manual rollback still goes to the running release');
+  assert.equal(state?.activated?.release, 'r2');
+});
+
+for (const interrupted of [false, true]) {
+  test(`a restart requested during a build picks up the ${interrupted ? 'interrupted' : 'successful'} update and can be cancelled`, async () => {
+    let restarter: Restarter;
+    const h = harness({}, {
+      deploy: async () => {
+        restarter.request({ when: 'idle' });
+        interruptedActivation(h);
+        if (interrupted) return { ok: false, error: 'stopped by SIGKILL' };
+        const state = readState(h.home);
+        fs.writeFileSync(statePath(h.home), JSON.stringify({ ...state, current: 'r2', previous: 'r1' }));
+        return { ok: true, id: 'r2' };
+      },
+      restart: (p) => restarter.request({ when: 'idle', ...p }),
+      pendingRestart: () => restarter.status().pendingRestart,
+    });
+    const { runner, adapter } = makeHarness(h.home);
+    const { thread } = runner.create({ text: 'Keep working', accountId: 'claude-3' });
+    adapter.last.init();
+    const source = path.join(h.home, 'runner', 'releases', 'r1', 'src');
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(source, 'main.ts'), '');
+    restarter = new Restarter({ runner, home: h.home, clock: h.clock, log: nullLogger, release: 'r1', restart: () => assert.fail('the turn is still running') });
+
+    await h.u.check();
+
+    const pending = restarter.status().pendingRestart;
+    assert.equal(pending?.release, 'r2');
+    assert.deepEqual(pending.waitingFor, [thread.id]);
+    const deadline = new Date(h.clock.now() + BACKGROUND_WAIT_MS).toISOString();
+    assert.equal(pending.backgroundUntil, deadline);
+    assert.equal(h.u.status().release, 'r2');
+    const saved = JSON.parse(fs.readFileSync(restartPath(h.home), 'utf8'));
+    assert.equal(saved.release, 'r2');
+    assert.equal(saved.backgroundUntil, deadline);
+
+    assert.equal(restarter.request({ cancel: true }).scheduled, false);
+    assert.equal(currentLink(h.home), 'r1');
+    assert.ok(!fs.existsSync(restartPath(h.home)));
+  });
+}
+
+test('a restart already pending is kept for the staged release', async () => {
+  const h = harness();
+  interruptedActivation(h);
+  h.pending = { release: 'r2' };
+
+  await h.u.check();
+
+  assert.equal(h.deploys, 0);
+  assert.deepEqual(h.restarts, []);
+  assert.equal(h.u.status().state, 'waiting');
+  // A cancellation that could not reset current still withdraws the restart.
+  h.pending = undefined;
+  await h.u.check();
+  assert.deepEqual(h.restarts, []);
+});
+
+test('the next check recovers a staged update once the deploy has stopped', async () => {
+  const h = harness();
+  interruptedActivation(h);
+  const lock = path.join(h.home, 'runner', 'deploy.lock');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'pid'), String(process.pid));
+
+  await h.u.check();
+  assert.deepEqual(h.restarts, []);
+  assert.equal(readState(h.home)?.current, 'r1', 'the deploy still owns the activation');
+
+  fs.rmSync(lock, { recursive: true });
+  await h.u.check();
+  assert.equal(h.restarts.length, 1);
+  assert.equal(h.deploys, 0);
+
+  // An explicit cancellation, even if putting current back failed.
+  h.pending = undefined;
+  await h.u.check();
+  assert.equal(h.restarts.length, 1);
+});
+
+test('checks keep following main while a staged update waits and after cancellation', async () => {
+  let fetches = 0;
+  let h: Harness;
+  h = harness({}, {
+    followsOrigin: () => true,
+    fetchOrigin: async () => {
+      fetches++;
+      return { ref: 'refs/remotes/origin/main', problem: { kind: 'fetch', message: 'could not resolve host' } };
+    },
+    oldestMissing: async () => h.clock.now() - 7 * 60 * 60_000,
+    deploy: async () => {
+      h.deploys++;
+      interruptedActivation(h);
+      return { ok: false, error: 'stopped by SIGKILL' };
+    },
+  });
+  await h.u.check();
+  assert.equal(h.restarts.length, 1);
+
+  h.clock.advance(CHECK_INTERVAL_MS);
+  h.main = { commit: 'c3', short: 'c3', subject: 'Schema', tree: 'y+b+c+d' };
+  await h.u.check();
+  assert.equal(fetches, 2);
+  assert.deepEqual(h.backendDeploys, ['c2', 'c3']);
+  assert.equal(h.u.status().checkedAt, new Date(h.clock.now()).toISOString());
+  assert.equal(h.u.status().commit, 'c3');
+  assert.match(h.u.status().followProblem ?? '', /7 hours behind GitHub/);
+
+  // Cancelling could not restore current, so the staged update stays there.
+  h.pending = undefined;
+  h.clock.advance(60 * 60_000);
+  await h.u.check();
+  assert.equal(fetches, 3);
+  assert.equal(h.u.status().checkedAt, new Date(h.clock.now()).toISOString());
+  assert.match(h.u.status().followProblem ?? '', /could not resolve host/);
+  assert.equal(h.deploys, 1);
+  assert.equal(h.restarts.length, 1);
+});
+
+test('a release manually left on current is not started by the updater', async () => {
+  const h = harness();
+  interruptedActivation(h, false);
+
+  await h.u.check();
+
+  assert.equal(h.deploys, 0);
+  assert.deepEqual(h.restarts, []);
+});
+
+test('a release that crash-looped is not recovered if the launcher could not switch current back', async () => {
+  const h = harness();
+  interruptedActivation(h);
+  const file = path.join(h.home, 'runner', 'state.json');
+  fs.writeFileSync(file, JSON.stringify({ ...readState(h.home), rolledBack: { from: 'r2', to: 'r1', at: '2026-11-25T12:03:00.000Z' } }));
+
+  await h.u.check();
+
+  assert.equal(h.deploys, 0);
+  assert.deepEqual(h.restarts, []);
+});
+
+test('a switched release that booted before state was saved repairs previous and activated on check', async () => {
+  const h = harness({ id: 'r2', tree: 'b+b+c+d' });
+  h.main = { commit: 'c2', short: 'c2', subject: 'Steering', tree: 'b+b+c+d' };
+  const dir = path.join(h.home, 'runner');
+  const at = '2026-11-25T12:00:00.000Z';
+  const current = path.join(dir, 'current');
+  fs.unlinkSync(current);
+  fs.symlinkSync(path.join('releases', 'r2'), current);
+  // launch.mjs updated state.current to r2 on boot, leaving previous and activated from before.
+  fs.writeFileSync(
+    path.join(dir, 'state.json'),
+    JSON.stringify({
+      current: 'r2',
+      previous: 'r0',
+      activated: { release: 'r1', at: '2026-11-24T12:00:00.000Z' },
+      stagedUpdate: { release: 'r2', from: 'r1', at },
+    }),
+  );
+
+  await h.u.check();
+
+  const state = readState(h.home);
+  assert.equal(state?.current, 'r2');
+  assert.equal(state?.previous, 'r1');
+  assert.deepEqual(state?.activated, { release: 'r2', at });
+  assert.equal(h.deploys, 0);
+  assert.deepEqual(h.restarts, []);
 });
 
 test('a failed build or backend deploy goes to a fix thread instead of the notice, and to the notice when that fails', async () => {
@@ -350,7 +585,7 @@ test('a release with no tree recorded works it out from its commit', async () =>
 });
 
 test('off: from a checkout, when switched off, when the release has no checkout, when the checkout is gone, or when it is the updater\'s own clone', () => {
-  const base = { home: tmpDir('tb-update-off-'), enabled: true, clock: new FakeClock(), log: nullLogger, notice: () => {}, restart: () => ({ scheduled: true, waitingFor: [] }), pendingRestart: () => false };
+  const base = { home: tmpDir('tb-update-off-'), enabled: true, clock: new FakeClock(), log: nullLogger, notice: () => {}, restart: () => ({ scheduled: true, waitingFor: [] }), pendingRestart: () => undefined };
   const release: ReleaseJson = { id: 'r1', commit: 'c1', dirty: false, builtAt: '', node: '24', checkout: '/nonexistent/checkout', prefix: 'runner/', tree: 't' };
   const cases: [Partial<UpdateDeps>, RegExp][] = [
     [{}, /checkout, not a release/],
@@ -414,18 +649,29 @@ test('watchMainRef hears a commit on main, from a worktree too', async (t) => {
   const { repo, commit } = makeRepo();
   let heard = 0;
   const stop = watchMainRef(repo, () => heard++);
+  // A Mac's FSEvents stream can start a moment after fs.watch returns, and
+  // on a loaded CI runner a change made in that moment went unheard for the
+  // whole minute (macos-26, 15 Dec). So the change is made again every few
+  // seconds until one is heard: a watch that never works still fails.
+  const untilHeard = async (change: (n: number) => void) => {
+    const end = Date.now() + PATIENCE_MS;
+    for (let n = 0; heard === 0 && Date.now() < end; n++) {
+      change(n);
+      await patiently(() => heard > 0, 20, 3000);
+    }
+  };
   try {
-    commit('second', 'notes.md', 'hello');
-    await patiently(() => heard > 0);
+    await untilHeard((n) => commit(`second ${n}`, 'notes.md', `hello ${n}`));
     assert.ok(heard > 0, 'a commit in the checkout');
     const wt = path.join(tmpDir('tb-update-wt-'), 'wt');
     const added = spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', '--detach', wt], { encoding: 'utf8' });
     assert.equal(added.status, 0, `${added.stdout}${added.stderr}${added.error ?? ''}`);
     heard = 0;
     const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' };
-    spawnSync('git', ['-C', wt, 'commit', '-q', '--allow-empty', '-m', 'from a worktree'], { env });
-    spawnSync('git', ['-C', wt, 'update-ref', 'refs/heads/main', 'HEAD'], { env });
-    await patiently(() => heard > 0);
+    await untilHeard((n) => {
+      spawnSync('git', ['-C', wt, 'commit', '-q', '--allow-empty', '-m', `from a worktree ${n}`], { env });
+      spawnSync('git', ['-C', wt, 'update-ref', 'refs/heads/main', 'HEAD'], { env });
+    });
     assert.ok(heard > 0, 'main moved from a worktree');
   } finally {
     stop();
@@ -530,6 +776,35 @@ test('the backend is deployed at main before the runner is built, once per commi
   assert.deepEqual(h.backendDeploys, ['c2']);
 });
 
+test('a failed migration status read holds the runner and retries the same commit on the next check', async () => {
+  const h = harness({}, { deployBackend: undefined });
+  const script = path.join(updateDir(h.home), 'src', 'runner', 'scripts', 'deploy-backend.mjs');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, 'console.error("migration status timed out"); process.exitCode = 74;');
+  h.u.start();
+  await h.u.check();
+  assert.equal(h.deploys, 0);
+  assert.equal(h.notices.length, 0);
+  assert.match(h.u.status().reason ?? '', /Retrying at the next check/);
+  fs.writeFileSync(script, 'process.exitCode = 0;');
+  await h.u.check();
+  assert.equal(h.deploys, 1);
+});
+
+test('repeated migration status failures eventually report the problem once', async () => {
+  let attempts = 0;
+  const h = harness({}, { deployBackend: async () => {
+    attempts++;
+    return { ok: false, error: 'migration status timed out', retryable: true };
+  } });
+  h.u.start();
+  for (let i = 0; i < 4; i++) await h.u.check();
+  assert.equal(attempts, 3);
+  assert.equal(h.deploys, 0);
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0], /migration status timed out/);
+});
+
 test('a failed backend deploy holds the runner back until main changes', async () => {
   const h = harness();
   h.backendResult = { ok: false, error: 'convex deploy failed' };
@@ -589,8 +864,9 @@ test('a build that failed while the Mac slept is tried again later, and words in
 });
 
 // deploy.mjs's exit when no check step failed on the check host (ChecksUnavailable):
-// the host's trouble, tried again later, and given up on after the same few tries.
-test('a build whose check host could not run the checks is tried again, then marked failed', async () => {
+// the host's trouble, tried again later for as long as a sick machine
+// (MACHINE_WAIT_MS), since an update now waits for an unreachable host.
+test('a build whose check host could not run the checks is tried again for hours, then marked failed', async () => {
   const root = tmpDir();
   fs.mkdirSync(path.join(root, 'scripts'));
   const stepsUrl = new URL('../../scripts/deploy-steps.mjs', import.meta.url).href;
@@ -601,15 +877,38 @@ test('a build whose check host could not run the checks is tried again, then mar
   const failures: UpdateFailure[] = [];
   const h = harness({}, { onFailed: (f) => (failures.push(f), true) });
   h.deployResult = { ok: false, error: 'No check host has room', transient: true, unavailable: true };
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ checkHosts: ['cloud', 'tinker-desk', 'bad host'] }));
   h.u.start();
   h.main = { ...h.main, buildTree: 'B1' };
-  for (let i = 1; i < MAX_SLEPT_TRIES; i++) {
+  assert.equal(h.u.status().hostWait, undefined);
+  // More than the few tries a sleep gets: a host off for a while. Time moves
+  // on without firing the updater's own timer, so only these checks build.
+  let now = h.clock.now();
+  h.clock.now = () => now;
+  for (let i = 1; i <= MAX_SLEPT_TRIES + 2; i++) {
     await h.u.check();
     assert.equal(h.u.status().state, 'idle', `try ${i}`);
+    now += CHECK_INTERVAL_MS;
   }
+  assert.equal(failures.length, 0);
+  // Updates says it's waiting, and for which hosts, not that it's up to date.
+  const first = Date.parse(h.u.status().hostWait!.since);
+  assert.deepEqual(h.u.status().hostWait, { since: new Date(first).toISOString(), until: new Date(first + MACHINE_WAIT_MS).toISOString(), hosts: ['cloud', 'tinker-desk'] });
+  // A sleep, or another deploy running, in the middle of it ends nothing
+  // (Codex's and Gemini's reviews, 21 Dec 2026).
+  h.deployResult = { ok: false, error: "The Mac slept during Unit tests, so it's tried again later", transient: true, slept: true };
+  await h.u.check();
+  assert.equal(h.u.status().state, 'idle');
+  h.deployResult = { ok: false, error: 'Another deploy (pid 1) is running', transient: true };
+  await h.u.check();
+  assert.equal(h.u.status().state, 'idle');
+  assert.equal(failures.length, 0);
+  h.deployResult = { ok: false, error: 'No check host has room', transient: true, unavailable: true };
+  now += MACHINE_WAIT_MS;
   await h.u.check();
   assert.equal(h.u.status().state, 'failed');
-  assert.match(failures[0]!.error, /no check host could run the checks in all 3 tries/);
+  assert.match(failures[0]!.error, /no check host could run the checks in 7 tries over 6 hours/);
+  assert.equal(h.u.status().hostWait, undefined);
 });
 
 test('a commit the Mac slept through every build of is marked failed after a few tries', async () => {
@@ -788,7 +1087,7 @@ test('followOrigin: main is fetched from GitHub before the clone syncs, and the 
     log: nullLogger,
     notice: () => {},
     restart: () => ({ scheduled: true, waitingFor: [] }),
-    pendingRestart: () => false,
+    pendingRestart: () => undefined,
     env: {},
     followsOrigin: () => follow,
     fetchOrigin: async () => result,
@@ -836,7 +1135,7 @@ test('followOrigin: GitHub out of reach is said only once it has lasted an hour'
     log: nullLogger,
     notice: () => {},
     restart: () => ({ scheduled: true, waitingFor: [] }),
-    pendingRestart: () => false,
+    pendingRestart: () => undefined,
     env: {},
     followsOrigin: () => true,
     fetchOrigin: async () => (reachable ? { ref: 'refs/remotes/origin/main' } : { ref: 'refs/remotes/origin/main', problem: { kind: 'fetch', message: 'could not resolve host' } }),
@@ -871,7 +1170,7 @@ function originRig(over: Partial<UpdateDeps>, releaseOver: Partial<ReleaseJson> 
     log: nullLogger,
     notice: () => {},
     restart: () => ({ scheduled: true, waitingFor: [] }),
-    pendingRestart: () => false,
+    pendingRestart: () => undefined,
     env: {},
     followsOrigin: () => true,
     sync: async () => ({ commit: 'c1', short: 'c1', subject: 's', tree: 'same' }),
@@ -948,9 +1247,9 @@ test('followOrigin: a stuck clone does not clear an hours-behind warning', async
 
 test('the follower compares the same release paths deploy.mjs records, or it rebuilds the same commit for ever', async () => {
   const { RELEASE_PATHS } = await import('../../src/update.ts');
-  const deploy = fs.readFileSync(new URL('../../scripts/deploy.mjs', import.meta.url), 'utf8');
+  const deploy = fs.readFileSync(new URL('../../scripts/deploy-git.mjs', import.meta.url), 'utf8');
   const m = deploy.match(/const RELEASE_PATHS = (\[[^\]]*\]);/);
-  assert.ok(m, 'deploy.mjs has RELEASE_PATHS');
+  assert.ok(m, 'deploy-git.mjs has RELEASE_PATHS');
   const recorded = JSON.parse(m[1].replace(/'/g, '"')) as string[];
   assert.deepEqual([...RELEASE_PATHS].sort(), [...recorded].sort());
 });
@@ -1102,9 +1401,12 @@ test("a build's own checks are no more than tb land's: the same steps, command a
   assert.match(sh, /^\s*local name="runner unit tests" /m);
   assert.deepEqual(LAND_CHECK_STEPS, ['runner typecheck', 'runner unit tests']);
   // --runner (a build's, on a check host) is --quick with less, so the deploy
-  // tests, which --quick leaves out, aren't something only a build runs.
+  // tests, which run in --quick on macOS and not --runner, aren't something
+  // only a build runs.
   assert.match(sh, /^\s*--runner\) QUICK=1; RUNNER_ONLY=1 ;;$/m);
-  assert.match(sh, /if \[ "\$QUICK" = 0 \]; then\n\s*if needed '[^']*'; then\n\s*step "runner deploy tests" /);
+  assert.match(sh, /if \[ "\$RUNNER_ONLY" = 0 \] && in_part "runner deploy tests"; then[\s\S]*?step "runner deploy tests" /);
+  const remote = fs.readFileSync(new URL('../../../scripts/check-remote.sh', import.meta.url), 'utf8');
+  assert.match(remote, /runner\/\(scripts\/\[\^\/\]\*\\\.\(mjs\|sh\)\$\|launch\\\.mjs\$\|launcher\/\|test\/deploy\/\|src\//);
   // This repo's landings run one of the commands that counts.
   const patch = fs.readFileSync(new URL('../../../.threadbear/patches/checks.ts', import.meta.url), 'utf8');
   const check = /^\s*check: "([^"]+)",$/m.exec(patch)?.[1];
@@ -1141,14 +1443,14 @@ test('runDeploy leaves the checks out only when asked to', async () => {
   fs.mkdirSync(path.join(root, 'runner', 'releases', 'r9'), { recursive: true });
   fs.symlinkSync(path.join('releases', 'r9'), path.join(root, 'runner', 'current'));
   const args = path.join(root, 'args.json');
-  fs.writeFileSync(path.join(root, 'scripts', 'deploy.mjs'), `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(args)}, JSON.stringify(process.argv.slice(2)));\n`);
-  const read = () => JSON.parse(fs.readFileSync(args, 'utf8')) as string[];
+  fs.writeFileSync(path.join(root, 'scripts', 'deploy.mjs'), `import fs from 'node:fs';\nif (process.env.THREADBEAR_DEPLOY_UPDATER !== '1') process.exit(1);\nfs.writeFileSync(${JSON.stringify(args)}, JSON.stringify({ argv: process.argv.slice(2), from: process.env.THREADBEAR_DEPLOY_FROM ?? null }));\n`);
+  const read = () => JSON.parse(fs.readFileSync(args, 'utf8')) as { argv: string[]; from: string | null };
   assert.deepEqual(await runDeploy(root, root, path.join(root, 'build.log'), root), { ok: true, id: 'r9' });
-  assert.deepEqual(read(), ['--no-restart', '--home', root, '--follow', root]);
-  await runDeploy(root, root, path.join(root, 'build.log'), root, { skipChecks: false });
-  assert.deepEqual(read(), ['--no-restart', '--home', root, '--follow', root]);
-  await runDeploy(root, root, path.join(root, 'build.log'), root, { skipChecks: true });
-  assert.deepEqual(read(), ['--no-restart', '--home', root, '--follow', root, '--skip-checks']);
+  assert.deepEqual(read(), { argv: ['--no-restart', '--home', root, '--follow', root], from: null });
+  await runDeploy(root, root, path.join(root, 'build.log'), root, { skipChecks: false, from: 'r8' });
+  assert.deepEqual(read(), { argv: ['--no-restart', '--home', root, '--follow', root], from: 'r8' });
+  await runDeploy(root, root, path.join(root, 'build.log'), root, { skipChecks: true, from: 'r8' });
+  assert.deepEqual(read(), { argv: ['--no-restart', '--home', root, '--follow', root, '--skip-checks'], from: 'r8' });
 });
 
 test("a build leaves its checks out when a landing passed them at that commit, and never on a machine following GitHub's main", async () => {
@@ -1206,4 +1508,13 @@ test('beforeBuild runs ahead of deploy and its failure does not stop the build',
   });
   await h.u.check();
   assert.deepEqual(order, ['before', 'deploy']);
+});
+
+test("tb status names the check hosts main's build is waiting for", async () => {
+  const { hostWaitWords } = await import('../../src/tb-dev.ts');
+  const w = { since: '2026-12-21T01:12:00.000Z', until: '2026-12-21T07:12:00.000Z' };
+  assert.match(hostWaitWords({ ...w, hosts: ['cloud', 'tinker-desk'] }, '301f86584abc'), /^waiting for cloud or tinker-desk to check main at 301f865 \(neither has been free since .+; it keeps trying until .+, then says the update failed\)$/);
+  assert.match(hostWaitWords({ ...w, hosts: ['cloud'] }), /^waiting for cloud to check main \(it hasn't been free since /);
+  assert.match(hostWaitWords({ ...w, hosts: ['a', 'b', 'c'] }), /^waiting for a, b or c to check main \(none has been free since /);
+  assert.match(hostWaitWords({ ...w, hosts: [] }), /^waiting for a check host to check main \(none has been free since /);
 });

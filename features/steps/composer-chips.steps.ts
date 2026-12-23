@@ -5,6 +5,14 @@ import type { ThreadbearWorld } from '../support/world.ts';
 
 // A chip's menu as text lines: `composer-menu` gives the same list on both
 // apps, the Swift one after "ok ".
+type WithBusy = { busy?: string[] };
+
+// A login, pool or folder change spins its chip and hides its popover until
+// the runner answers, so a real click can't open or pick from it until then.
+async function waitUntilChipReady(world: ThreadbearWorld, chip: string): Promise<void> {
+  await world.until(`the ${chip} chip ready`, (d) => !((d.composer as WithBusy).busy ?? []).includes(chip));
+}
+
 async function menuLines(world: ThreadbearWorld, menu: string): Promise<string[]> {
   const out = await world.app.do({ cmd: 'composer-menu', menu });
   return JSON.parse(out.slice(out.indexOf('['))) as string[];
@@ -21,8 +29,13 @@ Then('the {string} menu shows {string} ticked', async function (this: Threadbear
 });
 
 Then('the {string} menu has a row {string}', async function (this: ThreadbearWorld, menu: string, row: string) {
-  const lines = await menuLines(this, menu);
-  assert.ok(lines.some((l) => l.startsWith(row)), `no row "${row}" in the ${menu} menu:\n${lines.join('\n')}`);
+  let lines: string[] = [];
+  for (let tries = 0; tries < 40; tries += 1) {
+    lines = await menuLines(this, menu);
+    if (lines.some((l) => l.startsWith(row))) return;
+    await sleep(150);
+  }
+  assert.fail(`no row "${row}" in the ${menu} menu:\n${lines.join('\n')}`);
 });
 
 // Once a pick has landed, which takes a moment.
@@ -54,8 +67,18 @@ for (const [step, want] of [
   });
 }
 
+Given('Claude and Codex will each list a new model on the next refresh', async function (this: ThreadbearWorld) {
+  await this.app.do({
+    cmd: 'mock', method: 'nextPickerModels', params: {
+      claude: { id: 'fable', model: 'claude-fable-5-2', title: 'Fable 5.2' },
+      codex: { id: 'gpt-6.4-sol', model: 'gpt-6.4-sol', title: 'GPT-6.4-Sol' },
+    },
+  });
+});
+
 // The model chip clicked, as a person does, which opens its popover.
 When('I open the model picker', async function (this: ThreadbearWorld) {
+  await waitUntilChipReady(this, 'model');
   await this.app.do({ cmd: 'composer-menu', menu: 'model', show: true });
 });
 
@@ -68,6 +91,10 @@ When('I click {string} in the model picker', async function (this: ThreadbearWor
 });
 
 When('I pick {string} from the {string} menu', async function (this: ThreadbearWorld, title: string, menu: string) {
+  const chip = menu === '+' ? 'plus' : menu;
+  if (chip === 'model' || chip === 'account' || chip === 'plus') {
+    await waitUntilChipReady(this, chip);
+  }
   await this.app.do({ cmd: 'composer-menu', menu, click: title });
 });
 
@@ -108,6 +135,62 @@ Given('the runner also has logins outside any pool', async function (this: Threa
   assert.fail(`No pool tab didn't appear:\n${lines.join('\n')}`);
 });
 
+Given('the Claude pool has 10 logins', async function (this: ThreadbearWorld) {
+  const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
+  type MockAccount = { id: string; provider: string; defaultModel?: string; models?: unknown[] };
+  type MockPool = { id: string; title: string; accountIds: string[] };
+  const { accounts, pools } = JSON.parse(out.slice(out.indexOf('{'))) as { accounts: MockAccount[]; pools: MockPool[] };
+  const claude = accounts.find((a) => a.provider === 'claude');
+  assert.ok(claude, 'expected a demo Claude account');
+  const readAt = new Date().toISOString();
+  const specs: Array<[string, string, number, boolean?]> = [
+    ['claude-10-1', 'gmail', 100],
+    ['claude-10-2', 'work-eu', 88],
+    ['claude-10-3', 'studio', 76],
+    ['claude-10-4', 'convex', 64],
+    ['claude-10-5', 'team-us', 52],
+    ['claude-10-6', 'gangbusters', 21],
+    ['claude-10-7', 'client-a', 14],
+    ['claude-10-8', 'client-b', 9],
+    ['claude-10-9', 'sandbox', 0, true],
+    ['claude-10-10', 'cannstudios', 0, true],
+  ];
+  const ten = specs.map(([id, name, room, blocked]) => ({
+    id,
+    provider: 'claude',
+    title: `${name}@example.com`,
+    email: `${name}@example.com`,
+    configDir: `~/.claude-${name}`,
+    defaultModel: claude.defaultModel,
+    models: claude.models,
+    usage: {
+      readAt,
+      source: 'live',
+      blocked: Boolean(blocked),
+      windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: room }],
+    },
+  }));
+  const nextAccounts = [...accounts.filter((a) => a.provider !== 'claude'), ...ten];
+  const nextPools = pools.map((p) => (p.id === 'claude' ? { ...p, accountIds: ten.map((a) => a.id) } : p));
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts: nextAccounts, pools: nextPools } });
+  let lines: string[] = [];
+  for (let tries = 0; tries < 40; tries += 1) {
+    lines = await menuLines(this, 'model');
+    if (lines.some((l) => l.includes('client-b'))) return;
+    await sleep(150);
+  }
+  assert.fail(`10 Claude logins didn't arrive:\n${lines.join('\n')}`);
+});
+
+When('OpenCode finishes checking effort levels for GPT-6 Astra', async function (this: ThreadbearWorld) {
+  const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
+  const { accounts } = JSON.parse(out.slice(out.indexOf('{'))) as { accounts: { id: string; models: { id: string; effortLevels?: string[] }[] }[] };
+  const model = accounts.find((a) => a.id === 'opencode-main')?.models.find((m) => m.id === 'opencode/gpt-6-astra');
+  assert.ok(model);
+  model.effortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts } });
+});
+
 Given('the runner also has a Gemini login and an OpenCode login', async function (this: ThreadbearWorld) {
   const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
   type MockAccount = { id: string; provider: string };
@@ -130,7 +213,7 @@ Given('the runner also has a Gemini login and an OpenCode login', async function
       title: 'OpenCode',
       configDir: '~/.config/opencode',
       models: [
-        { id: 'opencode/gpt-6-astra', model: 'opencode/gpt-6-astra', title: 'GPT-6 Astra', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        { id: 'opencode/gpt-6-astra', model: 'opencode/gpt-6-astra', title: 'GPT-6 Astra' },
         { id: 'opencode/big-pickle', model: 'opencode/big-pickle', title: 'Big Pickle' },
       ],
     },
@@ -147,6 +230,19 @@ Given('the runner also has a Gemini login and an OpenCode login', async function
 
 Then('the composer\'s permission mode is {string}', async function (this: ThreadbearWorld, mode: string) {
   await this.until(`permission mode ${mode}`, (d) => (d.composer as { mode?: string }).mode === mode);
+});
+
+When('an email holds {string} on Auto', async function (this: ThreadbearWorld, title: string) {
+  const t = await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
+  await this.app.do({ cmd: 'mock', method: 'outside', params: { threadId: t.id, source: 'email' } });
+});
+
+Then('the composer shows an {string} outside hold', async function (this: ThreadbearWorld, source: string) {
+  await this.until(`outside hold ${source}`, (d) => (d.composer as { outside?: string | null }).outside === source);
+});
+
+Then('the composer shows no outside hold', async function (this: ThreadbearWorld) {
+  await this.until('no outside hold', (d) => !(d.composer as { outside?: string | null }).outside);
 });
 
 Then('the model chip says {string}', async function (this: ThreadbearWorld, chip: string) {
@@ -180,6 +276,19 @@ Then('right-clicking Send doesn\'t offer {string}', async function (this: Thread
 
 When('I right-click Send and choose {string}', async function (this: ThreadbearWorld, item: string) {
   await this.app.do({ cmd: 'composer-menu', menu: 'send', click: item });
+});
+
+Then('the runner received {string} at {string} speed', async function (this: ThreadbearWorld, text: string, speed: string) {
+  const end = Date.now() + 5000;
+  for (;;) {
+    const out = await this.app.do({ cmd: 'mock', method: 'lastSendSpeed', params: {} });
+    const sent = JSON.parse(out.slice(out.indexOf('{')));
+    if (sent.text === text || Date.now() > end) {
+      assert.deepEqual(sent, { text, speed });
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
 });
 
 Then('the schedule editor is open on a new schedule that sends {string}', async function (this: ThreadbearWorld, text: string) {
@@ -231,6 +340,7 @@ Given('the runner takes its time to change threads', async function (this: Threa
 
 // One of the "+" menu's folders that isn't the thread's ("[ ] ~/dev/x").
 When('I pick another folder from the {string} menu', async function (this: ThreadbearWorld & { folder?: string }, _menu: string) {
+  await waitUntilChipReady(this, 'plus');
   const lines = await menuLines(this, 'plus');
   const other = lines.find((l) => l.startsWith('[ ] '));
   assert.ok(other, `no other folder in: ${lines.join(' | ')}`);
@@ -248,7 +358,6 @@ Then('the {string} menu has that folder ticked', async function (this: Threadbea
   assert.fail(`${this.folder} isn't ticked: ${lines.join(' | ')}`);
 });
 
-type WithBusy = { busy?: string[] };
 Then('the composer\'s {string} chip is spinning', async function (this: ThreadbearWorld, chip: string) {
   await this.until(`the ${chip} chip spinning`, (d) => ((d.composer as WithBusy).busy ?? []).includes(chip));
 });
@@ -306,11 +415,25 @@ Then('the schedule is set to send once, a minute after {string}\'s 5-hour window
   assert.equal(Date.parse(editor.at), Date.parse(reset) + 60_000);
 });
 
-When('I open the Send later menu beside Send', async function (this: ThreadbearWorld) {
-  await this.app.do({ cmd: 'click', title: 'Send later' });
+When('I open the Send menu from the corner arrow', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'More send options' });
 });
 
-Then('the Send later menu offers {string} and a time for when tokens reset', async function (this: ThreadbearWorld, item: string) {
+Then("there's no corner arrow on Send", async function (this: ThreadbearWorld) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      await this.app.do({ cmd: 'click', title: 'More send options' });
+    } catch (e) {
+      if (e instanceof Error && /no button called/.test(e.message)) return;
+      throw e;
+    }
+    if (Date.now() > deadline) assert.fail('the corner arrow is still visible on Send');
+    await new Promise((r) => setTimeout(r, 250));
+  }
+});
+
+Then('the Send menu offers {string} and a time for when tokens reset', async function (this: ThreadbearWorld, item: string) {
   const out = await this.app.do({ cmd: 'context-menus' });
   assert.ok(out.includes(item), out);
   assert.match(out, /Send when tokens reset \((?!time not known)/);

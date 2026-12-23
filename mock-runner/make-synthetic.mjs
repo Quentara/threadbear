@@ -158,7 +158,7 @@ function smallThread({ name, title, minutesAgo, status = 'idle', needsYou = fals
     const turnId = `turn_${index + 1}`;
     const ts = minutes(minutesAgo + (turns.length - index) * 5);
     events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'user.message', text: turn.user, images: [] });
-    events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'turn.started', turnId });
+    events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'turn.started' });
     for (const tool of turn.tools ?? []) {
       events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'tool.call', itemId: `${turnId}_${tool.id}`, name: tool.name, kind: tool.kind, title: tool.title, input: tool.input ?? {} });
       events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'tool.result', itemId: `${turnId}_${tool.id}`, ok: tool.ok ?? true, text: tool.output ?? '', truncated: false, images: [] });
@@ -174,8 +174,8 @@ function smallThread({ name, title, minutesAgo, status = 'idle', needsYou = fals
     }
     events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'assistant.text', itemId: `${turnId}_m`, text: turn.reply });
     // What the turn said it needs from Mike (docs/protocol/needs-you.md, "Needs you").
-    const said = turn.needs ? { needs: turn.needs, ...(turn.asks ? { asks: turn.asks } : {}), ...(turn.next ? { next: turn.next } : {}), needsFrom: 'tool' } : {};
-    events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'turn.completed', turnId, outcome: 'completed', durationMs: turn.ms ?? 18_000, costUsd: turn.cost ?? 0.05, ...said });
+    const said = turn.needs ? { needs: turn.needs, ...(turn.asks ? { asks: turn.asks } : {}), ...(turn.next ? { next: turn.next } : {}), ...(turn.nextNotes ? { nextNotes: turn.nextNotes } : {}), needsFrom: 'tool' } : {};
+    events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'turn.completed', outcome: 'completed', durationMs: turn.ms ?? 18_000, costUsd: turn.cost ?? 0.05, ...said });
   });
   const last = [...events].reverse().find((e) => e.type === 'assistant.text');
   const lastDone = [...events].reverse().find((e) => e.type === 'turn.completed');
@@ -234,7 +234,10 @@ function others() {
   // Done: finished, unread, and it said nothing waits on Mike, so it's in
   // the inbox with a tick rather than in Needs you.
   smallThread({ name: 'tidy-imports', title: 'Tidy the imports in the uploader', minutesAgo: 9, unread: true, turns: [
-    { user: 'Tidy the imports in the uploader.', reply: 'Sorted and de-duplicated the imports in all six files. The build and tests pass.', needs: 'nothing', next: ['Turn on the lint rule that sorts imports'], ms: 31_000, cost: 0.04 },
+    { user: 'Tidy the imports in the uploader.', reply: 'Sorted and de-duplicated the imports in all six files. The build and tests pass.', needs: 'nothing',
+      next: ['Turn on the lint rule that sorts imports', 'Run the upload end-to-end test', "Drop lodash and moment from the uploader's package.json now that nothing in it imports them"],
+      nextNotes: ['Nothing stops new files drifting back: ESLint runs in CI but has no import order rule yet.', "Only the unit tests ran. Moving the side-effect import in s3-client.ts could change start-up order.", 'Taking out the imports saves nothing until the packages go too, and a search found no other users of either anywhere in the repo.'],
+      ms: 31_000, cost: 0.04 },
   ] });
   smallThread({ name: 'settings-tabs', title: 'Rename the Settings tabs', minutesAgo: 47, turns: [
     { user: 'Rename the Settings tabs to General, Sync and Advanced.', tools: [{ id: 'e', name: 'Edit', kind: 'edit', title: 'Edit ~/dev/photo-sync/Sources/Settings/SettingsView.swift', input: { file_path: `${home}/dev/photo-sync/Sources/Settings/SettingsView.swift`, old_string: 'Tab("Prefs")', new_string: 'Tab("General")' } }], reply: 'Done. The tabs now read **General**, **Sync** and **Advanced**.' },

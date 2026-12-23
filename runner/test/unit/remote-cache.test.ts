@@ -13,6 +13,11 @@ import { closedTmpParent } from '../helpers/closed-tmp.ts';
 // These run Mike's build-host scripts for a Linux or Mac box with a stand-in
 // df and du on PATH, so there is nothing on Windows to run them against.
 const test = testSkippedOnWindows("desktop/scripts/remote.sh and trim-remote-cache.sh are for a Linux or Mac build host, and the tests fake df and du with bash scripts on PATH");
+// The runs that invoke remote.sh need ps (perf-children.pl finds the guardian
+// with it). A sandboxed shell (macOS Seatbelt) can't run ps at all; skip only
+// those four tests there while running them everywhere ps works.
+const psRuns = process.platform === 'win32' || spawnSync('ps', ['-o', 'pid=', '-p', String(process.pid)]).status === 0;
+const needsPs = { skip: !psRuns && "ps can't run here (a sandboxed shell): the host's guard finds its guardian with ps" };
 
 const SCRIPTS = path.join(import.meta.dirname, '..', '..', '..', 'desktop', 'scripts');
 const TRIM = path.join(SCRIPTS, 'trim-remote-cache.sh');
@@ -56,7 +61,11 @@ echo "fake 0 0 $f 0% /"
   // A built target is many GiB and these are tiny, so du goes by whether one
   // has a build in it.
   fs.writeFileSync(path.join(bin, 'du'), '#!/bin/bash\nif [ -f "$2/debug/out" ]; then echo "6000000 $2"; else echo "100 $2"; fi\n', { mode: 0o755 });
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: path.join(root, 'home') };
+  // remote.sh prepends Node's directory. Keep the host's df and cargo
+  // ahead of any installed alongside the real Node.
+  const node = path.join(bin, 'node');
+  fs.symlinkSync(process.execPath, node);
+  const env = { ...process.env, THREADBEAR_NODE: node, PATH: `${bin}:${process.env.PATH}`, HOME: path.join(root, 'home') };
   const left = () => fs.readdirSync(base).filter((n) => /^target(-|$)/.test(n)).sort();
   const trim = (own = 'aaa') => spawnSync('/bin/bash', [TRIM, own], { cwd: base, env, encoding: 'utf8', timeout: STUCK });
   return { root, bin, base, env, left, trim };
@@ -148,7 +157,7 @@ test('a df reporting less than nothing counts as full, and one it can not read b
   assert.equal(h.trim().status, 0);
 });
 
-test('remote.sh stops before copying anything when the host refuses, and marks its target as used', (t) => {
+test('remote.sh stops before copying anything when the host refuses, and marks its target as used', needsPs, (t) => {
   const h = host(t, 2, {});
   const log = path.join(h.root, 'rsync-ran');
   fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
@@ -161,7 +170,7 @@ test('remote.sh stops before copying anything when the host refuses, and marks i
   assert.ok(Date.now() - fs.statSync(path.join(h.base, own)).mtimeMs < HOUR);
 });
 
-test('a run marks its target in use and its copy as used, and ssh does not wait on the marking', (t) => {
+test('a run marks its target in use and its copy as used, and ssh does not wait on the marking', needsPs, (t) => {
   const h = host(t, 40, {});
   fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
   fs.writeFileSync(path.join(h.bin, 'npm'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
@@ -296,7 +305,7 @@ test("a trim waits for another one on the same host, so a run can't start betwee
 
 // 13 Nov: the cloud box filled during a spec run, every scenario failed with
 // ENOSPC, and the run still ended 0.
-test('a run that leaves the host nearly full fails, whatever its command said, and says why', (t) => {
+test('a run that leaves the host nearly full fails, whatever its command said, and says why', needsPs, (t) => {
   const h = host(t, 40, {});
   const full = path.join(h.root, 'full');
   fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
@@ -440,7 +449,7 @@ test('on a host running builds side by side, one warm shared folder beside a col
   assert.equal(r.status, 0, r.stderr);
 });
 
-test("remote.sh puts the shared cargo first and clears a checkout's target from before", (t) => {
+test("remote.sh puts the shared cargo first and clears a checkout's target from before", needsPs, (t) => {
   const h = host(t, 40, {});
   fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
   fs.writeFileSync(path.join(h.bin, 'npm'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
@@ -459,13 +468,7 @@ mkdir -p "$dest/desktop/scripts"
 cp -R "$source/desktop/scripts/shared-cargo" "$dest/desktop/scripts/"
 `, { mode: 0o755 });
   // The first run makes this checkout's folders; then its target gets an old-style build in it.
-  // remote.sh puts node's folder first on PATH. Where node sits beside a
-  // real cargo (Homebrew's /opt/homebrew/bin), that cargo came before the
-  // fake one below, so node goes in a folder of its own (teodorboev's fork).
-  const nodeDir = path.join(h.root, 'node-bin');
-  fs.mkdirSync(nodeDir);
-  fs.symlinkSync(process.execPath, path.join(nodeDir, 'node'));
-  const env = { ...h.env, THREADBEAR_NODE: path.join(nodeDir, 'node') };
+  const { env } = h;
   // A host each: the fake ssh runs here, so a run's in-use marker keeps the
   // last run's turn lock open.
   const run = (where: string, ...cmd: string[]) => spawnSync('/bin/bash', [path.join(SCRIPTS, 'remote.sh'), where, '--', ...cmd], { env, encoding: 'utf8', timeout: STUCK });

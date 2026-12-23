@@ -159,10 +159,53 @@ pub(crate) fn install(main: &mut Window, cx: &mut App) {
     cx.on_action(|_: &crate::shell::MinimizeWindow, cx| {
         with_front_window(cx, |window| window.minimize_window());
     });
+    // The same zoom as a double-click on a bar, so the two agree on whether
+    // the window is zoomed (threadbear_dock::platform::toggle_zoom). Once
+    // this is over: an action from a window's menu runs while GPUI has that
+    // window out to handle it, so it can't be had until then.
     cx.on_action(|_: &crate::shell::ZoomWindow, cx| {
-        with_front_window(cx, |window| window.zoom_window());
+        if let Some(front) = cx.active_window() {
+            cx.defer(move |cx| {
+                front
+                    .update(cx, |_, window, cx| {
+                        threadbear_dock::platform::toggle_zoom(window, cx);
+                    })
+                    .ok();
+            });
+        }
     });
     cx.on_action(|_: &crate::shell::BringAllToFront, cx| bring_all_to_front(cx));
+    // Quit and Hide too: with Settings (or another window with no handlers of
+    // its own) in front, nothing took them, so ⌘Q did nothing and Quit was
+    // greyed out. Asked first, as from the main window (quit_prompt.rs).
+    cx.on_action(|_: &crate::shell::QuitApp, cx| {
+        match cx
+            .try_global::<crate::open_gate::GateNotices>()
+            .map(|g| g.0.clone())
+        {
+            Some(app) => {
+                let asks = app
+                    .upgrade()
+                    .is_none_or(|a| a.read(cx).settings.asks_before_quitting());
+                crate::quit_prompt::quit(asks, app, cx);
+            }
+            None => cx.quit(),
+        }
+    });
+    // The app menu is also available with a floating panel or Settings
+    // in front. Only the main window has the update command handler.
+    cx.on_action(|_: &crate::shell::RestartToUpdate, cx| {
+        if let (Some(main), Some(app)) = (main_window(cx), crate::terminal::app(cx)) {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| app.restart_to_update(window, cx));
+                });
+            });
+        }
+    });
+    cx.on_action(|_: &crate::shell::HideApp, cx| cx.hide());
+    cx.on_action(|_: &crate::shell::HideOtherApps, cx| cx.hide_other_apps());
+    cx.on_action(|_: &crate::shell::ShowAllApps, cx| cx.unhide_other_apps());
     let paste_plain = if cfg!(target_os = "macos") {
         "alt-shift-cmd-v"
     } else {

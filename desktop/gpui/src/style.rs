@@ -5,6 +5,7 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use threadbear_core::task_views::BadgeColor;
 
 // The window's zoom (TextZoom in Theme.swift): ⌘= and ⌘- scale everything
 // together, like a browser's zoom. Every point size in the window goes through
@@ -84,12 +85,31 @@ pub enum Accent {
     Sky,
     Moss,
     Slate,
+    /// User-picked hex colour (`custom_accent`), remembered independently so
+    /// switching to a preset and back brings it right back.
+    Custom,
 }
 
 static ACCENT: AtomicU32 = AtomicU32::new(0);
+const NO_COLOUR: u32 = u32::MAX;
+static CUSTOM_ACCENT: AtomicU32 = AtomicU32::new(NO_COLOUR);
 
 impl Accent {
-    pub const ALL: [Accent; 9] = [
+    pub const ALL: [Accent; 10] = [
+        Accent::System,
+        Accent::Fur,
+        Accent::Honey,
+        Accent::Berry,
+        Accent::Rose,
+        Accent::Plum,
+        Accent::Sky,
+        Accent::Moss,
+        Accent::Slate,
+        Accent::Custom,
+    ];
+
+    /// The preset dots; Custom uses a colour picker instead.
+    pub const PRESETS: [Accent; 9] = [
         Accent::System,
         Accent::Fur,
         Accent::Honey,
@@ -113,6 +133,7 @@ impl Accent {
             Accent::Sky => "sky",
             Accent::Moss => "moss",
             Accent::Slate => "slate",
+            Accent::Custom => "custom",
         }
     }
 
@@ -135,6 +156,7 @@ impl Accent {
             Accent::Sky => "Sky",
             Accent::Moss => "Moss",
             Accent::Slate => "Slate",
+            Accent::Custom => "Custom",
         }
     }
 
@@ -142,6 +164,7 @@ impl Accent {
     pub fn rgb(self) -> Option<u32> {
         match self {
             Accent::System => None,
+            Accent::Custom => custom_accent(),
             Accent::Fur => Some(0xd69454),
             Accent::Honey => Some(0xe0a33a),
             Accent::Berry => Some(0xc2414b),
@@ -152,6 +175,22 @@ impl Accent {
             Accent::Slate => Some(0x6b7280),
         }
     }
+}
+
+pub fn custom_accent() -> Option<u32> {
+    Some(CUSTOM_ACCENT.load(Ordering::Relaxed)).filter(|c| *c != NO_COLOUR)
+}
+
+pub fn remember_custom_accent(rgb: Option<u32>) {
+    CUSTOM_ACCENT.store(
+        rgb.map_or(NO_COLOUR, |c| c & 0x00ff_ffff),
+        Ordering::Relaxed,
+    );
+}
+
+pub fn set_custom_accent(rgb: u32, cx: &mut App) {
+    remember_custom_accent(Some(rgb));
+    set_accent_choice(Accent::Custom, cx);
 }
 
 pub fn accent_choice() -> Accent {
@@ -204,6 +243,8 @@ pub enum Font {
     System,
     Serif,
     Mono,
+    /// OpenDyslexic 3 (opendyslexic.org), bundled in fonts/opendyslexic.
+    OpenDyslexic,
 }
 
 static FONT: AtomicU32 = AtomicU32::new(0);
@@ -212,12 +253,13 @@ impl Font {
     /// What a fresh install, or settings with no font saved, get. FONT starts
     /// at 0, so it's first in ALL as well.
     pub const DEFAULT: Font = Font::Geist;
-    pub const ALL: [Font; 5] = [
+    pub const ALL: [Font; 6] = [
         Font::Geist,
         Font::Allo,
         Font::System,
         Font::Serif,
         Font::Mono,
+        Font::OpenDyslexic,
     ];
 
     pub fn name(self) -> &'static str {
@@ -227,6 +269,7 @@ impl Font {
             Font::Mono => "mono",
             Font::Allo => "allo",
             Font::Geist => "geist",
+            Font::OpenDyslexic => "opendyslexic",
         }
     }
 
@@ -244,6 +287,7 @@ impl Font {
             Font::Mono => "Monospaced",
             Font::Allo => "Allo",
             Font::Geist => "Geist",
+            Font::OpenDyslexic => "OpenDyslexic 3",
         }
     }
 
@@ -259,6 +303,7 @@ impl Font {
             Font::Mono => Some(cx.theme().mono_font_family.clone()),
             Font::Allo => Some("Allo".into()),
             Font::Geist => app_fonts(&cx.text_system().all_font_names()).0,
+            Font::OpenDyslexic => Some("OpenDyslexic3".into()),
         }
     }
 }
@@ -393,8 +438,8 @@ pub mod size {
     pub const HEADER: f32 = 15.;
     pub const COMPOSER: f32 = 15.;
     pub const CHIP: f32 = 13.;
-    /// The send button, and the height of the controls row it sits in.
-    pub const SEND_BUTTON: f32 = 28.;
+    pub const COMPOSER_CONTROLS: f32 = 28.;
+    pub const SEND_BUTTON: f32 = 36.;
     /// A picture's chip among the words (PictureChip.Metrics at 15 pt).
     pub const CHIP_HEIGHT: f32 = 20.;
     /// A picture in the strip over the words (AttachmentThumbnail.size).
@@ -403,6 +448,9 @@ pub mod size {
 
 /// Widest the reading column gets; wider windows centre it.
 pub const MAX_CONTENT_WIDTH: f32 = 780.;
+/// Widest a wide block (table, wide Mermaid diagram) breaks out symmetrically
+/// past the reading column when the window has room.
+pub const MAX_WIDE_WIDTH: f32 = 1160.;
 pub const SIDE_INSET: f32 = 28.;
 
 /// The composer's card (ComposerView).
@@ -412,47 +460,135 @@ pub const COMPOSER_GAP: f32 = 10.;
 
 /// The window's background in each look, as the Swift app draws its panels,
 /// sidebar and transcript (NSColor.windowBackgroundColor, BearDock's
-/// `DockTheme.panel`). gpui-kit's own dark theme is a near-black #0a0a0a, so the
-/// whole GPUI app looked much darker than the Swift one (10 Nov). Put into
-/// gpui-kit's light and dark themes before the first switch to either, so
-/// every switch after (the system's, the automation's `appearance`) keeps it.
-/// Popovers and menus get it lifted a little, as macOS's own menus are on dark.
+/// `DockTheme.panel`), with optional per-look custom overrides from Settings ›
+/// Appearance. Popovers and menus get it lifted a little on dark.
 pub(crate) fn install_window_colours(cx: &mut App) {
-    use gpui_kit::component::Theme;
-    use std::rc::Rc;
-    let (light, dark) = window_backgrounds();
-    let hex = |c: Rgba| -> SharedString {
-        format!(
-            "#{:02x}{:02x}{:02x}",
-            (c.r * 255.).round() as u8,
-            (c.g * 255.).round() as u8,
-            (c.b * 255.).round() as u8
-        )
-        .into()
+    write_window_colours(cx);
+    refresh_system_accent(cx);
+    refresh_system_contrast(cx);
+    refresh_system_clock();
+}
+
+static DARK_BACKGROUND: AtomicU32 = AtomicU32::new(NO_COLOUR);
+static LIGHT_BACKGROUND: AtomicU32 = AtomicU32::new(NO_COLOUR);
+static DARK_BACKGROUND_CUSTOM: AtomicU32 = AtomicU32::new(NO_COLOUR);
+static LIGHT_BACKGROUND_CUSTOM: AtomicU32 = AtomicU32::new(NO_COLOUR);
+
+pub fn background_override(dark: bool) -> Option<u32> {
+    let slot = if dark {
+        &DARK_BACKGROUND
+    } else {
+        &LIGHT_BACKGROUND
     };
-    let lift = |c: Rgba, by: f32| Rgba {
+    Some(slot.load(Ordering::Relaxed)).filter(|c| *c != NO_COLOUR)
+}
+
+pub fn custom_background(dark: bool) -> Option<u32> {
+    let slot = if dark {
+        &DARK_BACKGROUND_CUSTOM
+    } else {
+        &LIGHT_BACKGROUND_CUSTOM
+    };
+    Some(slot.load(Ordering::Relaxed)).filter(|c| *c != NO_COLOUR)
+}
+
+pub fn remember_custom_background(dark: bool, colour: Option<u32>) {
+    let slot = if dark {
+        &DARK_BACKGROUND_CUSTOM
+    } else {
+        &LIGHT_BACKGROUND_CUSTOM
+    };
+    let value = colour
+        .filter(|c| threadbear_core::accent::background_readable(*c, dark))
+        .map_or(NO_COLOUR, |c| c & 0x00ff_ffff);
+    slot.store(value, Ordering::Relaxed);
+}
+
+fn lift(c: Rgba, by: f32) -> Rgba {
+    Rgba {
         r: c.r + (1. - c.r) * by,
         g: c.g + (1. - c.g) * by,
         b: c.b + (1. - c.b) * by,
         a: 1.,
+    }
+}
+
+fn hex_colour(c: Rgba) -> SharedString {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (c.r * 255.).round() as u8,
+        (c.g * 255.).round() as u8,
+        (c.b * 255.).round() as u8
+    )
+    .into()
+}
+
+fn effective_window_colours(
+    light_override: Option<u32>,
+    dark_override: Option<u32>,
+    (system_light, system_dark): (Rgba, Rgba),
+) -> ((Rgba, Rgba), (Rgba, Rgba)) {
+    let light = light_override.map_or(system_light, rgb);
+    let dark = dark_override.map_or(system_dark, rgb);
+    let dark_popover = if dark_override == Some(0x000000) {
+        srgb_rgba(17. / 255., 17. / 255., 17. / 255.)
+    } else {
+        lift(dark, 0.06)
     };
+    ((light, light), (dark, dark_popover))
+}
+
+fn write_window_colours(cx: &mut App) {
+    use gpui_kit::component::Theme;
+    use std::rc::Rc;
+    let ((light, light_popover), (dark, dark_popover)) = effective_window_colours(
+        background_override(false),
+        background_override(true),
+        window_backgrounds(),
+    );
     let (sans, mono) = app_fonts(&cx.text_system().all_font_names());
     let theme = Theme::global_mut(cx);
     for (config, background, popover) in [
-        (&mut theme.light_theme, light, light),
-        (&mut theme.dark_theme, dark, lift(dark, 0.06)),
+        (&mut theme.light_theme, light, light_popover),
+        (&mut theme.dark_theme, dark, dark_popover),
     ] {
         let mut changed = (**config).clone();
-        changed.colors.background = Some(hex(background));
-        changed.colors.sidebar = Some(hex(background));
-        changed.colors.popover = Some(hex(popover));
+        changed.colors.background = Some(hex_colour(background));
+        changed.colors.sidebar = Some(hex_colour(background));
+        changed.colors.popover = Some(hex_colour(popover));
         changed.font_family = sans.clone().or(changed.font_family);
         changed.mono_font_family = mono.clone().or(changed.mono_font_family);
         *config = Rc::new(changed);
     }
-    refresh_system_accent(cx);
-    refresh_system_contrast(cx);
-    refresh_system_clock();
+}
+
+/// Applies a custom window background (or `None` for system) for either Light
+/// or Dark mode. Returns `false` and leaves colours untouched if `Some(rgb)`
+/// fails the 4.5:1 text-readability guard for that look.
+pub fn set_background_override(dark: bool, colour: Option<u32>, cx: &mut App) -> bool {
+    if colour.is_some_and(|c| !threadbear_core::accent::background_readable(c, dark)) {
+        return false;
+    }
+    let slot = if dark {
+        &DARK_BACKGROUND
+    } else {
+        &LIGHT_BACKGROUND
+    };
+    let next = colour.map_or(NO_COLOUR, |c| c & 0x00ff_ffff);
+    if slot.swap(next, Ordering::Relaxed) == next {
+        return true;
+    }
+    write_window_colours(cx);
+    let mode = gpui_kit::component::Theme::global(cx).mode;
+    gpui_kit::component::Theme::change(mode, None, cx);
+    bump_look();
+    true
+}
+
+/// System light and dark window backgrounds as 0xrrggbb (for Settings previews).
+pub fn system_window_backgrounds() -> (u32, u32) {
+    let (light, dark) = window_backgrounds();
+    (rgba_u32(light), rgba_u32(dark))
 }
 
 /// Use AppKit's effective accessibility appearance where available, and
@@ -552,6 +688,8 @@ pub(crate) fn refresh_system_contrast(cx: &mut App) {
             dark,
             normal_kit: normal_kit.clone(),
         });
+        // Increase Contrast raises the white-text-on-accent threshold to 4.5:1.
+        refresh_system_accent(cx);
         if first && !enabled {
             return;
         }
@@ -749,13 +887,14 @@ pub(crate) fn app_mono_font(cx: &App) -> Option<SharedString> {
 struct SystemAccent {
     light: Rgba,
     dark: Rgba,
+    contrast: bool,
 }
 impl Global for SystemAccent {}
 
 /// The kit's own accent colours, as they were before any accent was put on
 /// them: what a system accent goes back to where there's no system one to
 /// read (Windows, Linux).
-struct KitAccent([[Option<SharedString>; 4]; 2]);
+struct KitAccent([[Option<SharedString>; 5]; 2]);
 impl Global for KitAccent {}
 
 /// System Settings can change the accent while this app is behind it. Read
@@ -782,6 +921,7 @@ pub(crate) fn refresh_system_accent(cx: &mut App) {
                 c.ring.clone(),
                 c.primary_hover.clone(),
                 c.primary_active.clone(),
+                c.primary_foreground.clone(),
             ]
         });
         cx.set_global(KitAccent(saved));
@@ -793,7 +933,7 @@ pub(crate) fn refresh_system_accent(cx: &mut App) {
             let saved = cx.global::<KitAccent>().0.clone();
             let theme = Theme::global_mut(cx);
             let mode = theme.mode;
-            for (config, [primary, ring, hover, active]) in
+            for (config, [primary, ring, hover, active, foreground]) in
                 [&mut theme.light_theme, &mut theme.dark_theme]
                     .into_iter()
                     .zip(saved)
@@ -803,13 +943,18 @@ pub(crate) fn refresh_system_accent(cx: &mut App) {
                 changed.colors.ring = ring;
                 changed.colors.primary_hover = hover;
                 changed.colors.primary_active = active;
+                changed.colors.primary_foreground = foreground;
                 *config = Rc::new(changed);
             }
             Theme::change(mode, None, cx);
         }
         return;
     };
-    let accent = SystemAccent { light, dark };
+    let accent = SystemAccent {
+        light,
+        dark,
+        contrast: increase_contrast(cx),
+    };
     if cx.try_global::<SystemAccent>() == Some(&accent) {
         return;
     }
@@ -820,16 +965,16 @@ pub(crate) fn refresh_system_accent(cx: &mut App) {
         (&mut theme.light_theme, light),
         (&mut theme.dark_theme, dark),
     ] {
-        let hex: SharedString = format!(
-            "#{:02x}{:02x}{:02x}",
-            (color.r * 255.).round() as u8,
-            (color.g * 255.).round() as u8,
-            (color.b * 255.).round() as u8
-        )
-        .into();
+        let hex: SharedString = hex_colour(color);
         let mut changed = (**config).clone();
         changed.colors.primary = Some(hex.clone());
         changed.colors.ring = Some(hex);
+        changed.colors.primary_foreground = Some(
+            threadbear_core::accent::format_hex(
+                threadbear_core::accent::text_on_accent(rgba_u32(color), accent.contrast).rgb(),
+            )
+            .into(),
+        );
         let shade = |toward: f32| -> SharedString {
             let mix = |c: f32| ((c * 0.9 + toward * 0.1) * 255.).round() as u8;
             format!(
@@ -896,6 +1041,12 @@ fn window_backgrounds() -> (Rgba, Rgba) {
     }
     #[cfg(not(target_os = "macos"))]
     fallback
+}
+
+/// 0xrrggbb of an opaque colour.
+pub(crate) fn rgba_u32(c: Rgba) -> u32 {
+    let byte = |v: f32| (v * 255.).round().clamp(0., 255.) as u32;
+    byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b)
 }
 
 fn srgb_rgba(r: f32, g: f32, b: f32) -> Rgba {
@@ -1057,6 +1208,45 @@ pub fn over_background(color: Hsla, cx: &App) -> Hsla {
     })
 }
 
+/// A label on a solid `fill` (a filled button): whichever of white and the
+/// label black gives the higher WCAG contrast on it, so dark mode's bright
+/// orange gets black and a dark fill white.
+pub fn text_on_fill(fill: Hsla) -> Hsla {
+    let (dark, light) = (black(0.85), white(1.));
+    let bg = Rgba::from(fill);
+    let on_fill = |fg: Hsla| {
+        let f = Rgba::from(fg);
+        Rgba {
+            r: bg.r * (1. - f.a) + f.r * f.a,
+            g: bg.g * (1. - f.a) + f.g * f.a,
+            b: bg.b * (1. - f.a) + f.b * f.a,
+            a: 1.,
+        }
+    };
+    if contrast_ratio(on_fill(dark), bg) > contrast_ratio(on_fill(light), bg) {
+        dark
+    } else {
+        light
+    }
+}
+
+/// WCAG 2 relative luminance of an opaque colour.
+fn relative_luminance(c: Rgba) -> f32 {
+    let lin = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 /// NSColor.labelColor: body text.
 pub fn label_text(cx: &App) -> Hsla {
     contrast_colour(cx, 0, pick(cx, white(0.85), black(0.85)))
@@ -1111,6 +1301,26 @@ pub fn control_accent(cx: &App) -> Hsla {
     pick(cx, srgb(0.04, 0.52, 1.0, 1.0), srgb(0.0, 0.48, 1.0, 1.0))
 }
 
+/// Readable ink on an accent fill: white when white clears 3:1 (4.5:1 with
+/// Increase Contrast), otherwise near-black so Honey, Fur and light custom
+/// accents stay legible.
+pub fn on_accent_text(cx: &App) -> Hsla {
+    let fill = rgba_u32(Rgba::from(control_accent(cx)));
+    Hsla::from(rgb(threadbear_core::accent::text_on_accent(
+        fill,
+        increase_contrast(cx),
+    )
+    .rgb()))
+}
+
+/// True when the active accent falls below 3:1 against the active window
+/// background (ticks and outlines become hard to spot).
+pub fn accent_hard_to_see(cx: &App) -> bool {
+    let accent = rgba_u32(Rgba::from(control_accent(cx)));
+    let background = rgba_u32(Rgba::from(cx.theme().background));
+    threadbear_core::accent::hard_to_see(accent, background)
+}
+
 /// NSColor.linkColor, as macOS 27 gives it in sRGB: a lighter blue than the
 /// accent in the dark, a deeper one in the light (measured from the Swift app's
 /// own colour, 12 Nov; this was the accent's blue before and read deeper than
@@ -1146,6 +1356,37 @@ pub fn removed_line_bg(cx: &App) -> Hsla {
     pick(cx, srgb(0.95, 0.3, 0.3, 0.12), srgb(0.85, 0.2, 0.2, 0.09))
 }
 
+/// Softer full-line washes for syntax-highlighted diffs, so coloured tokens
+/// (especially green strings) keep crisp contrast, paired with stronger inline
+/// changed-word highlights and a left gutter accent bar.
+pub fn diff_added_bg(cx: &App) -> Hsla {
+    pick(
+        cx,
+        srgb(0.25, 0.78, 0.4, 0.085),
+        srgb(0.1, 0.62, 0.25, 0.08),
+    )
+}
+
+pub fn diff_removed_bg(cx: &App) -> Hsla {
+    pick(cx, srgb(0.95, 0.3, 0.3, 0.085), srgb(0.85, 0.2, 0.2, 0.075))
+}
+
+pub fn diff_added_word_bg(cx: &App) -> Hsla {
+    pick(cx, srgb(0.25, 0.78, 0.4, 0.28), srgb(0.1, 0.62, 0.25, 0.22))
+}
+
+pub fn diff_removed_word_bg(cx: &App) -> Hsla {
+    pick(cx, srgb(0.95, 0.3, 0.3, 0.28), srgb(0.85, 0.2, 0.2, 0.22))
+}
+
+pub fn diff_added_gutter(cx: &App) -> Hsla {
+    pick(cx, srgb(0.42, 0.84, 0.5, 0.65), srgb(0.1, 0.55, 0.22, 0.6))
+}
+
+pub fn diff_removed_gutter(cx: &App) -> Hsla {
+    pick(cx, srgb(1., 0.45, 0.45, 0.65), srgb(0.8, 0.15, 0.15, 0.6))
+}
+
 pub fn added_text(cx: &App) -> Hsla {
     pick(cx, srgb(0.42, 0.84, 0.5, 1.), srgb(0.1, 0.55, 0.22, 1.))
 }
@@ -1162,6 +1403,30 @@ pub fn failed_text(cx: &App) -> Hsla {
 /// `Theme.needsYou` and NSColor.systemOrange.
 pub fn needs_you_text(cx: &App) -> Hsla {
     pick(cx, srgb(1., 0.62, 0.04, 1.), srgb(0.7, 0.33, 0., 1.))
+}
+
+/// The blue Tasks badge's, NSColor.systemBlue: fixed, never the accent
+/// (which can be any colour, red or orange included).
+pub fn badge_blue(cx: &App) -> Hsla {
+    pick(cx, rgb_hsla(0x0a84ff), rgb_hsla(0x007aff))
+}
+
+/// A Tasks badge's fill: red and amber as a task row's overdue and due today, and
+/// a fixed blue, not the accent.
+pub fn badge_fill(color: BadgeColor, cx: &App) -> Hsla {
+    match color {
+        BadgeColor::Red => failed_text(cx),
+        BadgeColor::Amber => needs_you_text(cx),
+        BadgeColor::Blue => badge_blue(cx),
+    }
+}
+
+/// The count's colour on that fill.
+pub fn badge_ink(color: BadgeColor) -> Hsla {
+    match color {
+        BadgeColor::Amber => gpui_kit::black(),
+        BadgeColor::Red | BadgeColor::Blue => gpui_kit::white(),
+    }
 }
 
 /// `Theme.errorBackground`: behind a failed turn's message.
@@ -1199,6 +1464,40 @@ pub fn sidebar_selection(cx: &App, active: bool) -> Hsla {
 /// `failed`'s red: they're read, not told apart at a glance.
 pub fn status_failed(cx: &App) -> Hsla {
     pick(cx, rgb_hsla(0xe0457b), rgb_hsla(0xc42a63))
+}
+
+/// A system note's colour, by what it's about (rows/note.rs): its icon, and
+/// the box it opens into. Warnings are amber whatever they're about. Picked
+/// with Mike from mockups on 18 Dec 2026 (purple hibernating, yellow woke,
+/// blue worktree, green login, pink model and speed, grey archive).
+pub fn note_tint(kind: threadbear_core::reducer::NoteKind, warning: bool, cx: &App) -> Hsla {
+    use threadbear_core::reducer::NoteKind as K;
+    if warning {
+        return pick(cx, rgb_hsla(0xffb340), rgb_hsla(0xb06d00));
+    }
+    match kind {
+        K::Hibernate | K::Schedule => pick(cx, rgb_hsla(0xa594ff), rgb_hsla(0x6b5bd6)),
+        K::Wake => pick(cx, rgb_hsla(0xffd04d), rgb_hsla(0xa57c00)),
+        K::Inbox | K::Message => pick(cx, rgb_hsla(0x64b5ff), rgb_hsla(0x1f6fd1)),
+        K::Login => pick(cx, rgb_hsla(0x30d158), rgb_hsla(0x248a3d)),
+        K::Folder | K::Worktree => pick(cx, rgb_hsla(0x4cc9f0), rgb_hsla(0x0b7fa3)),
+        K::Patch => pick(cx, rgb_hsla(0x63e6be), rgb_hsla(0x0f8a6b)),
+        K::Review => pick(cx, rgb_hsla(0x8fb3ff), rgb_hsla(0x3d5fc4)),
+        K::Model => pick(cx, rgb_hsla(0xff6fb5), rgb_hsla(0xc2307a)),
+        K::Outside | K::Lifted => pick(cx, rgb_hsla(0xffa36c), rgb_hsla(0xb35a1f)),
+        K::Network => pick(cx, rgb_hsla(0xffb340), rgb_hsla(0xb06d00)),
+        K::Later
+        | K::Archive
+        | K::Session
+        | K::Compact
+        | K::Resume
+        | K::Clear
+        | K::NewSession
+        | K::Stopped
+        | K::Instructions
+        | K::Saved
+        | K::Other => pick(cx, rgb_hsla(0xa1a1a6), rgb_hsla(0x6e6e73)),
+    }
 }
 
 /// A list row's `warning`: Okabe-Ito's yellow, a darker gold on light.
@@ -1509,6 +1808,64 @@ mod font_tests {
         for font in Font::ALL {
             assert_eq!(Font::from_name(font.name()), font);
         }
+        assert_eq!(Font::from_name("opendyslexic"), Font::OpenDyslexic);
+        assert_eq!(Font::OpenDyslexic.title(), "OpenDyslexic 3");
+    }
+}
+
+#[cfg(test)]
+mod custom_colour_tests {
+    use super::{
+        custom_background, effective_window_colours, hex_colour, lift, remember_custom_accent,
+        remember_custom_background, srgb_rgba, Accent,
+    };
+
+    #[test]
+    fn custom_accent_round_trips_and_leaves_presets_alone() {
+        assert_eq!(Accent::from_name("custom"), Accent::Custom);
+        assert_eq!(Accent::Custom.name(), "custom");
+        assert_eq!(Accent::from_name("unknown-future"), Accent::System);
+        assert!(!Accent::PRESETS.contains(&Accent::Custom));
+        assert_eq!(Accent::PRESETS.len() + 1, Accent::ALL.len());
+        remember_custom_accent(None);
+        assert_eq!(Accent::Custom.rgb(), None);
+        remember_custom_accent(Some(0xe8006a));
+        assert_eq!(Accent::Custom.rgb(), Some(0xe8006a));
+        assert_eq!(Accent::Plum.rgb(), Some(0x8a5cc2));
+        remember_custom_accent(None);
+    }
+
+    #[test]
+    fn custom_backgrounds_override_independently_and_lift_dark_popovers() {
+        let sys = (
+            srgb_rgba(1., 1., 1.),
+            srgb_rgba(30. / 255., 30. / 255., 30. / 255.),
+        );
+        let ((l, lp), (d, dp)) = effective_window_colours(Some(0xfaf6ee), Some(0x000000), sys);
+        assert_eq!(hex_colour(l).as_ref(), "#faf6ee");
+        assert_eq!(hex_colour(lp).as_ref(), "#faf6ee");
+        assert_eq!(hex_colour(d).as_ref(), "#000000");
+        assert_eq!(hex_colour(dp).as_ref(), "#111111");
+
+        let ((l, _), (d, dp)) = effective_window_colours(None, Some(0x0b1020), sys);
+        assert_eq!(hex_colour(l).as_ref(), "#ffffff");
+        assert_eq!(hex_colour(d).as_ref(), "#0b1020");
+        assert_eq!(dp, lift(d, 0.06));
+    }
+
+    #[test]
+    fn remembered_custom_backgrounds_drop_unreadable_colours() {
+        remember_custom_background(true, Some(0xffffff));
+        assert_eq!(custom_background(true), None);
+        remember_custom_background(true, Some(0x0b1020));
+        assert_eq!(custom_background(true), Some(0x0b1020));
+        remember_custom_background(true, None);
+
+        remember_custom_background(false, Some(0x000000));
+        assert_eq!(custom_background(false), None);
+        remember_custom_background(false, Some(0xfaf6ee));
+        assert_eq!(custom_background(false), Some(0xfaf6ee));
+        remember_custom_background(false, None);
     }
 }
 
@@ -1619,5 +1976,45 @@ mod native_contrast_tests {
                 .expect("supported AppKit appearance and semantic colours");
             assert!(colours.iter().all(|c| c.a > 0.));
         }
+    }
+}
+
+#[cfg(test)]
+mod text_on_fill_tests {
+    use super::{black, contrast_ratio, srgb, text_on_fill};
+    use gpui_kit::{rgb, Hsla, Rgba};
+
+    fn hex(v: u32) -> Hsla {
+        rgb(v).into()
+    }
+
+    /// The label on a filled button reads at 4.5:1 or better on the fills
+    /// Threadbear uses: the default blues and both modes' needs-you orange.
+    #[test]
+    fn labels_on_fills_reach_small_text_contrast() {
+        let fills = [
+            hex(0x0a84ff),
+            hex(0x007aff),
+            srgb(1., 0.62, 0.04, 1.),
+            srgb(0.7, 0.33, 0., 1.),
+        ];
+        for fill in fills {
+            let fg = Rgba::from(text_on_fill(fill));
+            let bg = Rgba::from(fill);
+            let shown = Rgba {
+                r: bg.r * (1. - fg.a) + fg.r * fg.a,
+                g: bg.g * (1. - fg.a) + fg.g * fg.a,
+                b: bg.b * (1. - fg.a) + fg.b * fg.a,
+                a: 1.,
+            };
+            let ratio = contrast_ratio(shown, bg);
+            assert!(ratio >= 4.5, "{fill:?} label contrast {ratio}");
+        }
+    }
+
+    /// Dark mode's bright orange gets the dark label, not the fill's own colour.
+    #[test]
+    fn bright_orange_gets_a_dark_label() {
+        assert_eq!(text_on_fill(srgb(1., 0.62, 0.04, 1.)), black(0.85));
     }
 }

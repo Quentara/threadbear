@@ -54,7 +54,30 @@ fn utf16_len(text: &str) -> usize {
 
 // ---------------------------------------------------------------- the draft
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QuestionAction {
+    None,
+    Later,
+}
+
 impl ReviewDraft {
+    pub fn unanswered_question<'a>(&self, options: &'a [ReviewOption]) -> Option<&'a str> {
+        if self.none {
+            return None;
+        }
+        options
+            .iter()
+            .filter_map(|o| o.question.as_ref())
+            .find(|q| {
+                !self.none_for.contains(q)
+                    && !self.later.contains(q)
+                    && !options
+                        .iter()
+                        .any(|o| o.question.as_ref() == Some(q) && self.picked_ids.contains(&o.id))
+            })
+            .map(String::as_str)
+    }
+
     pub fn has_notes(&self) -> bool {
         self.notes.values().any(|note| !note.trim().is_empty())
     }
@@ -93,7 +116,13 @@ impl ReviewDraft {
         {
             return false;
         }
+        if self.unanswered_question(options).is_some()
+            || (!self.later.is_empty() && self.picked_ids.is_empty() && self.none_for.is_empty())
+        {
+            return false;
+        }
         !self.picked_ids.is_empty()
+            || !self.none_for.is_empty()
             || self.none
             || self.has_reply()
             || !self.images.is_empty()
@@ -147,6 +176,12 @@ impl ReviewDraft {
             out.insert("pickedId".into(), json!(first));
         }
         out.insert("pickedIds".into(), json!(self.picked_ids));
+        if !self.none_for.is_empty() {
+            out.insert("noneFor".into(), json!(self.none_for));
+        }
+        if !self.later.is_empty() {
+            out.insert("later".into(), json!(self.later));
+        }
         if let Some(reply) = &self.reply {
             out.insert("reply".into(), json!(reply));
         }
@@ -180,6 +215,8 @@ impl ReviewDraft {
         let reply = self.reply.as_deref().unwrap_or("").trim();
         ReviewDraft {
             picked_ids: self.picked_ids.clone(),
+            none_for: self.none_for.clone(),
+            later: self.later.clone(),
             notes: self
                 .notes
                 .iter()
@@ -233,6 +270,7 @@ impl ReviewOption {
         if self.shots.is_empty() {
             vec![ReviewShot {
                 title: None,
+                note: None,
                 image: self.image.clone(),
                 media: None,
                 marks: Vec::new(),
@@ -244,6 +282,30 @@ impl ReviewOption {
 
     pub fn shot_count(&self) -> usize {
         self.shots.len().max(1)
+    }
+
+    /// Its note with each shot's own after it, named by the shot, for where
+    /// an option's words are all in one place (the comparison board). A
+    /// review beside the thread puts each under its shot instead.
+    pub fn words(&self) -> Option<String> {
+        let mut parts: Vec<String> = self
+            .note
+            .iter()
+            .filter(|n| !n.trim().is_empty())
+            .cloned()
+            .collect();
+        let count = self.shots.len();
+        for (i, shot) in self.shots.iter().enumerate() {
+            let Some(note) = shot.note.as_deref().filter(|n| !n.trim().is_empty()) else {
+                continue;
+            };
+            let name = shot
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("{} of {count}", i + 1));
+            parts.push(format!("**{name}:** {note}"));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     /// One of its shots, or its first when there's no such one.
@@ -336,6 +398,53 @@ pub fn status_text(review: &DesignReview) -> &'static str {
 /// The header's button for reviews still waiting (`PendingReviewsButton`).
 pub fn pending_button_title(count: u64) -> String {
     format!("Review design options ({count})")
+}
+
+/// Singular and plural noun for a review's options, based on what kind of media
+/// every shot holds: `"sound"`/`"sounds"`, `"video"`/`"videos"`, `"page"`/`"pages"`,
+/// `"image"`/`"images"`, or `"option"`/`"options"` when mixed or empty.
+pub fn options_noun(review: &DesignReview) -> (&'static str, &'static str) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Image,
+        Video,
+        Audio,
+        Page,
+    }
+    let mut seen: Option<Kind> = None;
+    for opt in &review.options {
+        for shot in opt.all_shots() {
+            let kind = if shot.audio().is_some() {
+                Kind::Audio
+            } else if shot.video().is_some() {
+                Kind::Video
+            } else if shot.page().is_some() {
+                Kind::Page
+            } else {
+                Kind::Image
+            };
+            match seen {
+                None => seen = Some(kind),
+                Some(prev) if prev == kind => {}
+                Some(_) => return ("option", "options"),
+            }
+        }
+    }
+    match seen {
+        Some(Kind::Audio) => ("sound", "sounds"),
+        Some(Kind::Video) => ("video", "videos"),
+        Some(Kind::Page) => ("page", "pages"),
+        Some(Kind::Image) => ("image", "images"),
+        None => ("option", "options"),
+    }
+}
+
+/// Count + media-aware noun for a review's options: `"8 sounds"`, `"1 video"`,
+/// `"4 images"`, `"3 options"`.
+pub fn options_count(review: &DesignReview) -> String {
+    let n = review.options.len();
+    let (singular, plural) = options_noun(review);
+    format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
 /// The review a `review:` link names (an id or the start of one), from what
@@ -831,21 +940,72 @@ impl ReviewSession {
         {
             return false;
         }
-        let mut picked: Vec<String> = self.draft.picked_ids.clone();
-        if let Some(at) = picked.iter().position(|p| p == id) {
-            picked.remove(at);
-        } else {
-            picked.push(id.to_owned());
-        }
         let mut next = self.draft.clone();
+        let was_picked = next.picked_ids.iter().any(|p| p == id);
+        if let Some(q) = self
+            .review
+            .options
+            .iter()
+            .find(|o| o.id == id)
+            .and_then(|o| o.question.as_deref())
+        {
+            self.clear_question(&mut next, q);
+        }
         next.picked_ids = self
             .review
             .options
             .iter()
+            .filter(|o| {
+                if o.id == id {
+                    !was_picked
+                } else {
+                    next.picked_ids.contains(&o.id)
+                }
+            })
             .map(|o| o.id.clone())
-            .filter(|o| picked.contains(o))
             .collect();
         next.none = false;
+        self.edit(next)
+    }
+
+    fn clear_question(&self, next: &mut ReviewDraft, question: &str) {
+        next.none = false;
+        next.picked_ids.retain(|id| {
+            !self
+                .review
+                .options
+                .iter()
+                .any(|o| o.question.as_deref() == Some(question) && o.id == *id)
+        });
+        next.none_for.retain(|q| q != question);
+        next.later.retain(|q| q != question);
+    }
+
+    pub fn toggle_question(&mut self, question: &str, action: QuestionAction) -> bool {
+        if !self.editable()
+            || !self
+                .review
+                .options
+                .iter()
+                .any(|o| o.question.as_deref() == Some(question))
+        {
+            return false;
+        }
+        let mut next = self.draft.clone();
+        self.clear_question(&mut next, question);
+        let (was, list) = match action {
+            QuestionAction::None => (&self.draft.none_for, &mut next.none_for),
+            QuestionAction::Later => (&self.draft.later, &mut next.later),
+        };
+        if !was.iter().any(|q| q == question) {
+            list.push(question.to_owned());
+            list.sort_by_key(|q| {
+                self.review
+                    .options
+                    .iter()
+                    .position(|o| o.question.as_ref() == Some(q))
+            });
+        }
         self.edit(next)
     }
 
@@ -858,6 +1018,8 @@ impl ReviewSession {
         next.none = !next.none;
         if next.none {
             next.picked_ids.clear();
+            next.none_for.clear();
+            next.later.clear();
         }
         self.edit(next)
     }
@@ -1013,7 +1175,21 @@ impl ReviewSession {
         self.conflict = false;
         self.error = None;
         self.dirty = true;
+        self.cache_draft(false);
         true
+    }
+
+    /// Replace the local draft with the latest copy from the runner.
+    pub fn use_latest(&mut self) {
+        self.draft = self
+            .review
+            .response
+            .clone()
+            .unwrap_or_else(|| self.review.draft.clone());
+        self.dirty = false;
+        self.conflict = false;
+        self.error = None;
+        self.clear_cache();
     }
 
     // The latest copy.
@@ -1026,6 +1202,13 @@ impl ReviewSession {
         }
         let advanced = latest.revision > self.review.revision;
         self.review = latest;
+        // Fewer options than the one on the stage (the runner drops one whose
+        // picture is gone): back to all of them rather than a blank stage.
+        if self.focused >= self.review.options.len() {
+            self.focused = 0;
+            self.shot = 0;
+            self.show_all();
+        }
         if !self.dirty {
             // The runner keeps the draft trimmed, so our own save comes back
             // without the space Voice Type leaves after the words. Taking that
@@ -1219,7 +1402,16 @@ impl ReviewSession {
             }
             return;
         }
-        let shots = self.review.options[self.focused].shot_count();
+        // A newer copy can have fewer options than the one it was on.
+        let Some(shots) = self
+            .review
+            .options
+            .get(self.focused)
+            .map(ReviewOption::shot_count)
+        else {
+            self.show_all();
+            return;
+        };
         if direction > 0 {
             if self.shot + 1 < shots {
                 self.enlarge(self.focused, self.shot + 1);
@@ -2137,6 +2329,8 @@ mod tests {
 
     fn option(id: &str) -> ReviewOption {
         ReviewOption {
+            question: None,
+            suggested: false,
             id: id.into(),
             title: format!("Option {id}"),
             note: Some(format!("Why {id}")),
@@ -2150,10 +2344,40 @@ mod tests {
     fn shot(title: Option<&str>, name: &str) -> ReviewShot {
         ReviewShot {
             title: title.map(str::to_owned),
+            note: None,
             image: image(name),
             media: None,
             marks: Vec::new(),
         }
+    }
+
+    // A shot's own note (Mike, 4 Dec 2026: notes that point at nothing, as
+    // for a sound): the pane shows it under the shot, and where an option's
+    // words are in one place it follows the option's, named by its shot.
+    #[test]
+    fn an_options_words_carry_each_shots_note() {
+        let mut a = option("A");
+        a.note = None;
+        assert_eq!(a.words(), None);
+        a.note = Some("Keeps the menu.".into());
+        assert_eq!(a.words().as_deref(), Some("Keeps the menu."));
+        a.shots = vec![
+            shot(None, "A1"),
+            shot(Some("Its sound"), "A2"),
+            shot(None, "A3"),
+        ];
+        a.shots[1].note = Some("A double knock.".into());
+        a.shots[2].note = Some("  ".into());
+        assert_eq!(
+            a.words().as_deref(),
+            Some("Keeps the menu.\n\n**Its sound:** A double knock.")
+        );
+        a.note = None;
+        a.shots[2].note = Some("Quieter.".into());
+        assert_eq!(
+            a.words().as_deref(),
+            Some("**Its sound:** A double knock.\n\n**3 of 3:** Quieter.")
+        );
     }
 
     fn design(options: Vec<ReviewOption>) -> DesignReview {
@@ -2209,6 +2433,33 @@ mod tests {
         ReviewSession::new("thread", review, DraftCache::shared())
     }
 
+    #[test]
+    fn tabbed_answers_replace_only_the_current_question_and_round_trip() {
+        let mut review = rail();
+        for (index, o) in review.options.iter_mut().enumerate() {
+            o.question = Some(if index < 2 { "Shot" } else { "Light" }.into());
+        }
+        let mut s = session(review);
+        assert!(s.pick("A"));
+        assert!(!s.can_submit());
+        assert!(s.pick("B"));
+        assert_eq!(s.draft().picked_ids, ["B"]);
+        assert!(s.toggle_question("Light", QuestionAction::Later));
+        assert!(s.can_submit());
+        assert_eq!(
+            ReviewDraft::decode(&s.draft().to_json()).as_ref(),
+            Some(s.draft())
+        );
+        assert!(s.pick("C"));
+        assert!(s.draft().later.is_empty());
+        assert_eq!(s.draft().picked_ids, ["B", "C"]);
+        assert!(s.toggle_question("Shot", QuestionAction::None));
+        assert_eq!(s.draft().picked_ids, ["C"]);
+        assert!(s.can_submit());
+        assert!(s.toggle_question("Shot", QuestionAction::None));
+        assert!(!s.can_submit());
+    }
+
     fn at(s: &ReviewSession) -> (String, usize) {
         (
             s.focused_option().map(|o| o.id.clone()).unwrap_or_default(),
@@ -2220,6 +2471,32 @@ mod tests {
         review.revision += 1;
         review.draft = draft.normalized();
         review
+    }
+
+    /// A newer copy with fewer options (the runner drops one whose picture
+    /// is gone) leaves the stage on an option that isn't there: the arrows
+    /// indexed past the end.
+    #[test]
+    fn the_arrows_survive_a_copy_with_fewer_options() {
+        let mut s = session(rail());
+        s.enlarge(3, 1);
+        let mut fewer = rail();
+        fewer.options.truncate(1);
+        fewer.revision = 2;
+        s.receive(fewer);
+        assert_eq!(s.visible_indices(), vec![0], "all of them: the one");
+        s.browse(1);
+        s.enlarge(0, 0);
+        s.receive({
+            let mut none = rail();
+            none.options.truncate(1);
+            none.revision = 3;
+            none
+        });
+        s.browse(-1);
+        s.browse(0);
+        s.jump(1);
+        assert_eq!(s.focused_option().map(|o| o.id.as_str()), Some("A"));
     }
 
     // The draft.
@@ -2337,18 +2614,21 @@ mod tests {
     fn a_shot_can_be_a_video_or_a_page_with_its_still() {
         let video = ReviewShot {
             title: None,
+            note: None,
             image: image("a"),
             media: Some(ImageRef::new("/a.mp4", "video/mp4")),
             marks: Vec::new(),
         };
         let page = ReviewShot {
             title: None,
+            note: None,
             image: image("p"),
             media: Some(ImageRef::new("/p/index.html", "text/html")),
             marks: Vec::new(),
         };
         let sound = ReviewShot {
             title: None,
+            note: None,
             image: image("s"),
             media: Some(ImageRef::new("/bed.m4a", "audio/mp4")),
             marks: Vec::new(),
@@ -3683,5 +3963,71 @@ mod tests {
             (short.title, short.note),
             ("é".repeat(200), Some("ü".repeat(4000)))
         );
+    }
+
+    #[test]
+    fn options_count_matches_media_kind() {
+        let make = |medias: &[Option<(&str, &str)>]| {
+            let options: Vec<_> = medias
+                .iter()
+                .enumerate()
+                .map(|(i, media)| {
+                    let mut shot = serde_json::json!({
+                        "image": { "path": "/tmp/still.png" },
+                    });
+                    if let Some((mime, path)) = media {
+                        shot["media"] = serde_json::json!({ "path": path, "mediaType": mime });
+                    }
+                    serde_json::json!({
+                        "id": format!("O{i}"),
+                        "title": format!("Option {i}"),
+                        "image": { "path": "/tmp/still.png" },
+                        "shots": [shot],
+                    })
+                })
+                .collect();
+            let raw = serde_json::json!({
+                "id": "r",
+                "title": "Test",
+                "status": "pending",
+                "revision": 1,
+                "options": options,
+            });
+            DesignReview::decode(&raw).expect("decoded review")
+        };
+        assert_eq!(
+            options_count(&make(&[
+                Some(("audio/mpeg", "/tmp/a.mp3")),
+                Some(("audio/wav", "/tmp/b.wav")),
+            ])),
+            "2 sounds"
+        );
+        assert_eq!(
+            options_count(&make(&[Some(("audio/mpeg", "/tmp/a.mp3"))])),
+            "1 sound"
+        );
+        assert_eq!(
+            options_count(&make(&[
+                Some(("video/mp4", "/tmp/a.mp4")),
+                Some(("video/quicktime", "/tmp/b.mov")),
+            ])),
+            "2 videos"
+        );
+        assert_eq!(
+            options_count(&make(&[
+                Some(("text/html", "/tmp/a.html")),
+                Some(("text/html", "/tmp/b.html")),
+            ])),
+            "2 pages"
+        );
+        assert_eq!(options_count(&make(&[None, None, None, None])), "4 images");
+        assert_eq!(
+            options_count(&make(&[
+                Some(("text/html", "/tmp/a.html")),
+                Some(("video/mp4", "/tmp/b.mp4")),
+            ])),
+            "2 options"
+        );
+        assert_eq!(options_count(&make(&[])), "0 options");
     }
 }

@@ -24,6 +24,7 @@ import { fromMike, isAutomaticInput } from './messages.ts';
 import type { RunnerPart } from './part.ts';
 import type { QueuedSend } from '../store.ts';
 import type { TurnResult } from '../adapters/types.ts';
+import { movingFreezes } from '../moves.ts';
 
 // The thread's context (its last model call's, rec.contextTokens) from
 // which a cold wake compacts. Measured on 402 cold wakes of Opus threads
@@ -58,7 +59,7 @@ function envNumber(name: string): number | undefined {
 // longer knows what was decided ("I thought we..."), and compaction is how
 // that happens inside one thread. Sent with /compact only, so it costs no
 // standing context.
-export const COLD_COMPACT_INSTRUCTIONS =
+const COLD_COMPACT_INSTRUCTIONS =
   'This thread was idle long enough for its cache to expire, so it is being compacted before the next message. ' +
   'Keep, in the user\'s own words where you can: what was decided and why; what the user asked for that is not done yet; ' +
   'anything still running or being waited on (background jobs, other threads by title and id, schedules and check-ins); ' +
@@ -71,7 +72,7 @@ export type Precompact = {
   tokens: number;
   idleMs: number;
   costBefore?: number; // sessionCostTotal when it was sent
-  noted?: boolean; // the CLI's own "Compacted" line was reworded
+  compacted?: boolean; // the CLI marked a compaction boundary
   // Mike's messages queued while it compacted, which would have steered, each
   // with the automatic inputs already queued when it came (turn ids).
   meanwhile?: { id: string; before: string[] }[];
@@ -114,7 +115,7 @@ export function coldWake(
   return { tokens, idleMs };
 }
 
-export function idleWords(ms: number): string {
+function idleWords(ms: number): string {
   const h = ms / 3_600_000;
   const n = h < 1.5 ? Math.round(ms / 60_000) : h < 36 ? Math.round(h) : Math.round(h / 24);
   const unit = h < 1.5 ? 'minute' : h < 36 ? 'hour' : 'day';
@@ -141,11 +142,7 @@ export const coldCompactPart = {
     const turn = rt.turn;
     if (!turn || !rt.session || turn.precompact || turn.command) return false;
     if (rec.provider !== 'claude') return false;
-    const coordinator = this.coordinators?.forThread(rec.id);
-    if (coordinator?.tasks.some((t) => t.run && ['queued', 'running'].includes(t.run.status))) return false;
-    const cold = coordinator && !msg.text.startsWith('/') && (rec.contextTokens ?? 0) >= 150_000
-      ? { tokens: rec.contextTokens!, idleMs: Math.max(0, this.clock.now() - (this.lastModelMs(st) ?? this.clock.now())) }
-      : coldWake(rec, msg, () => this.lastModelMs(st), this.clock.now());
+    const cold = coldWake(rec, msg, () => this.lastModelMs(st), this.clock.now());
     if (!cold) return false;
     // A real uuid: the SDK drops one that isn't, and with it the frames
     // that say which result is the compaction's (Grok's review).
@@ -180,9 +177,10 @@ export const coldCompactPart = {
     if (fromMike(msg.text, msg)) {
       if (seq === undefined || rec.interruptedMessages?.includes(seq)) return;
       rec.interruptedMessages = [...(rec.interruptedMessages ?? []), seq];
+      this.noteInterruptedCeiling(st, seq, msg.ceiling);
       this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, turn.turnId);
     } else if (!isAutomaticInput(msg)) {
-      rec.queue.unshift({ turnId: crypto.randomUUID(), retryAfterInterrupt: true, text: msg.text, images: msg.images, ...(seq !== undefined ? { seq } : {}), ...(msg.origin ? { origin: msg.origin } : {}), ...(msg.ceiling !== undefined ? { ceiling: msg.ceiling } : {}) });
+      rec.queue.unshift({ turnId: crypto.randomUUID(), retryAfterInterrupt: true, text: msg.text, images: msg.images, ...(seq !== undefined ? { seq } : {}), ...(msg.origin ? { origin: msg.origin } : {}), ...(msg.notOwner ? { notOwner: true as const } : {}), ...(msg.ceiling !== undefined ? { ceiling: msg.ceiling } : {}), ...(msg.outside ? { outside: msg.outside } : {}) });
       this.emit(st, { type: 'system.note', text: 'Queued an unread message again after the CLI interrupted its delivery.' }, turn.turnId);
     }
     this.markDirty(st);
@@ -203,7 +201,10 @@ export const coldCompactPart = {
     turn.precompact = undefined;
     turn.noSteer = false;
     const cost = r.totalCostUsd !== undefined && pre.costBefore !== undefined && r.totalCostUsd >= pre.costBefore ? r.totalCostUsd - pre.costBefore : undefined;
-    this.log.info('cold compaction done', { threadId: rec.id, outcome: r.outcome, tokens: pre.tokens, ...(cost !== undefined ? { costUsd: Math.round(cost * 1e4) / 1e4 } : {}), ...(r.error ? { error: r.error } : {}) });
+    // Claude can accept the command but decline to compact. Only its
+    // compaction boundary confirms that the conversation changed.
+    const outcome = r.outcome === 'completed' && !pre.compacted ? 'skipped' : r.outcome;
+    this.log.info('cold compaction done', { threadId: rec.id, outcome, tokens: pre.tokens, ...(cost !== undefined ? { costUsd: Math.round(cost * 1e4) / 1e4 } : {}), ...(r.error ? { error: r.error } : {}) });
     if (turn.interruptRequested) {
       turn.precompact = pre;
       this.keepHeldMessage(st);
@@ -211,13 +212,19 @@ export const coldCompactPart = {
       this.completeTurn(st, { ...r, outcome: 'interrupted' });
       return;
     }
-    if (r.outcome === 'completed') {
-      if (!pre.noted) this.emit(st, { type: 'system.note', text: this.coldNote(pre) }, turn.turnId);
-    } else {
+    if (r.outcome !== 'completed') {
       this.emit(st, { type: 'system.note', text: `Couldn't compact the conversation first, so this turn reads all of it${r.error ? `: ${r.error}` : '.'}` }, turn.turnId);
     }
     // Raised above its ceiling while it compacted (runner/ceiling.ts).
     if (this.heldAtDispatch(st, pre.msg)) return;
+    // Login removed while /compact ran (Login pools F4): drop the session
+    // instead of dispatching the held prompt on a revoked token.
+    if (this.accountRemoved(rec.accountId)) {
+      this.releaseSession(st);
+      turn.precompact = pre;
+      this.failTurn(st, this.createMissingLoginError(rec));
+      return;
+    }
     try {
       pre.send();
     } catch (e) {
@@ -255,7 +262,7 @@ export const coldCompactPart = {
     const { rec, rt } = st;
     const noted = new Map((pre.meanwhile ?? []).map((m) => [m.id, m.before]));
     // A move to another runner under way: they go with the thread.
-    if (!noted.size || rt.moving) return;
+    if (!noted.size || movingFreezes(rt.moving)) return;
     for (let i = 0; i < rec.queue.length; ) {
       const q = rec.queue[i]!;
       if (isAutomaticInput(q)) {
@@ -286,6 +293,7 @@ export const coldCompactPart = {
           if (rt.turn) rt.turn.messages = rt.turn.messages.filter((id) => id !== q.turnId);
           if (!rec.interruptedMessages?.includes(seq)) {
             rec.interruptedMessages = [...(rec.interruptedMessages ?? []), seq];
+            this.noteInterruptedCeiling(st, seq, q.ceiling);
             this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, rt.turn?.turnId);
           }
         }

@@ -16,7 +16,7 @@ import { FakeClock } from '../../src/clock.ts';
 import { keyStatePath } from '../../src/release-keys.ts';
 import { fetchableUrl, gitAsync, gitBytes, signersPath } from '../../src/upstream.ts';
 import { LATER, commit, git, key, keyLine, pinnedKeys, pubOf, release, upstreamFor, world } from '../helpers/upstream-harness.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { skipOnWindows } from '../helpers/platform.ts';
 
 const NO_SH = skipOnWindows('the sentinels and the stand-in ssh are shell scripts');
@@ -78,7 +78,8 @@ test("179: the automatic check runs nothing the checkout's own git config names"
   git(w.theirs, 'config', 'remote.upstream.vcs', 'tbsentinel');
   const viaHelper = await withPath(bin, () => upstreamFor(w.theirs, w.home).check());
   assert.deepEqual(ranIn(ran), [], 'no remote helper ran');
-  assert.equal(viaHelper.release?.commit, real, viaHelper.reason ?? '');
+  assert.equal(viaHelper.state, 'failed');
+  assert.match(viaHelper.reason ?? '', /global git config/);
   git(w.theirs, 'config', '--unset', 'remote.upstream.vcs');
   git(w.theirs, 'config', 'protocol.ext.allow', 'always');
   git(w.theirs, 'config', `url.ext::sh -c ${sentinel(w.root, 'ext', ran)} #.insteadOf`, path.join(w.root, 'mike.git'));
@@ -327,7 +328,7 @@ test("179: a checkout whose config redirects a remote isn't used for network git
     git(w.theirs, 'config', key, value);
     const s = await upstreamFor(w.theirs, w.home, new FakeClock(LATER), { localRemotes: false }).check();
     assert.equal(s.state, 'failed', key);
-    assert.match(s.reason ?? '', /changes where or how git reaches a remote/, key);
+    assert.match(s.reason ?? '', /changes where or how git reaches a remote|global git config/, key);
   }
 });
 

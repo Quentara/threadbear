@@ -10,18 +10,9 @@ thread can be in several projects, and it keeps `goals`, `state` and
 the librarian and the agents do. Kept in `projects.json` in the data dir;
 which projects a thread is in is kept with the thread.
 
-**Parts.** A project can be a part of another (`parentId`), for one
-body of work with separate strands (Threadbear, its GPUI port and its
-Android app), so each part keeps its own goals, state and notes rather
-than every thread being told all of them. One level only: a part can't
-have parts, and a project with parts can't become one. A thread in a part
-is told the parent's title and goals in its brief, then the part's own
-(see "The brief"); a thread in the parent is told the parts' names. The
-librarian doesn't set parents: Mike does, or an agent with `update_project`'s
-`parent`. Merging a project moves its parts to the kept one (or makes them
-projects of their own if that one is a part); deleting one makes its parts
-projects of their own. Parts go to Convex as projects of their own: the
-phone and the website list them flat, without `parentId`, for now.
+Projects don't nest. A `parentId` that an older runner saved, or an older
+app sends to `projects.create` or `projects.update`, is dropped: projects
+nested inside another until 28 Nov 2026 load as projects of their own.
 
 **Patches.** A thread loads patches from, in this order: `~/.threadbear/`,
 each folder of each of its projects (the built-in ones and the patch
@@ -40,14 +31,62 @@ gave every chip twice.
 A fresh session (a new thread, a move or account change that starts a new
 native session) gets the brief as instructions: each project's title,
 folders, goals and state, at most about 2,000 characters in all, and that
-`read_project` has the notes. A part's block starts with its parent's
-title and goals (not the parent's state or notes); a parent's ends with a
-line naming its parts. Claude gets it appended to the system
+`read_project` has the notes. Claude gets it appended to the system
 prompt, Codex as developer instructions. A live or resumed session (Claude
 Code ignores new instructions on a resume) hears about a project it hasn't
 been told about at the start of its next message, in a line beginning
 `[Threadbear project]`; a session from before projects existed gets the
 whole brief that way. An agent that joined a project itself isn't told.
+
+**Brief ceilings.** A brief keeps a ceiling, as words held for later do
+(`runner/src/projects.ts`, "Brief ceilings"; Daybreak finding 219, 1 Dec
+2026): the least access of the agents that changed its title, folders,
+goals, state or notes. An `update_project` or `create_project` from a thread on Ask or
+Auto lowers it to that thread's mode, or, when Mike allowed the change on a
+card, to the access the card was shown for. The librarian's state,
+folders, title and new projects come from the thread it looked at, so they
+lower it to that thread's saved mode as the look began, or the least it was
+ever raised from (`lowestMode`, any raise through `threads.update`), and of any other thread whose
+words are in its prompt (threads waiting on it or on a topic, the threads
+of open questions it's shown that aren't Mike's), never
+refused; its prompt leaves project links out, and
+the projects in that look's prompt are as a thread with that mode is told
+them; its shortening of notes keeps the ceiling the brief had as it began. Taking folders off, and nothing
+else, never lowers it. A project with none is Full: every
+one from before, and every one only Mike and Full threads change. A thread
+with more access than the ceiling (raised since, or put in the project
+since) isn't told the brief as it stands: a fresh session's brief, a
+`[Threadbear project]` line give it the brief as
+it last stood at that thread's level, ending with a line saying a thread
+with less access has changed it since and `read_project` has the newer one. end_turn's project note
+says the title and state as the thread is told them (whose answer, to a thread above the ceiling, starts by saying parts were written by a thread with less access);
+with none kept at that level (a project an Auto thread made), only the
+project's id and that `read_project` has it. A change a writer at a kept
+level makes (a Full thread's, one Mike allowed on a card, or Mike's own
+save with `projects.update` from the app or `tb`, which counts as Full) goes
+into that level's copy too, as far as it's the writer's own: a new title,
+goals or state, whole new notes (any notes Mike saves), a
+paragraph on the end or `editNotes` edits where they fit the copy, and the
+folders it adds or takes off (Mike's whole list). A field it sets to what
+the brief already says counts too, so Mike allowing on a card the words a
+lower thread wrote makes them the copy's. So the card's review (the lines a
+change alters) is worked out from the brief that thread is told now, not
+the one as it stands. A level whose copy then says what the brief says needs none, and the
+ceiling rises past it: once Mike has rewritten what a lower thread wrote,
+every thread is told the brief whole again. The memory vault's copy of a
+project's goals, state and notes is the one Full threads are told. An
+agent's change is checked again as it's saved, on the runner that owns the
+project: a thread in the project (other than the writer) with more access
+than the change was allowed for, raised since `update_project` looked or
+since its card, refuses it with `-32060` and nothing changes. The ceiling
+and the kept briefs are in `projects.json` only, never sent to the apps or
+the backend; an older draining runner (no `creationGuard`) that asks
+`drain.projects` `find` gets the project as Full threads are told it, with
+no ceiling, since it would tell it to its threads as it is.
+
+Sessions also carry vault memory, and a project joined mid-session sends
+its vault memory with the next message; settings.md, "Memory vault", says
+what goes and when.
 
 **The librarian** is the runner's own background job that keeps projects
 up to date, on the small model (`models.*`, feature `projects`, inside the
@@ -68,14 +107,52 @@ daily budget, never for private folders). It looks at a thread when:
   what they said still counts towards the next one;
 - someone asks (`librarian.run`, `asked`);
 - another thread is hibernating until it has done something (end_turn's
-  `waitFor` with `until`): after any completed turn, its CLI's own too,
-  10 seconds later (`waited-on`, never skipped as quiet). The look lists
-  those threads and their `until`, and its answer's `met` gives each a verdict
-  (`{ "<id>": { "met": true|false, "why": "what shows it" } }`); only
-  `met: true` with a `why` marks the wait done (`waitMet`), with this
-  thread's latest reply; the waiter wakes once all its waits are done. A
-  private folder's thread gets no looks, so a wait on one only ends at
-  its time.
+  `waitFor` with `until`): after each of its turns, its CLI's own too, 10
+  seconds later (`waited-on`, never skipped as quiet), a stopped or failed
+  one as well as a completed one (a look that read it while the turn ran
+  has marked it looked at past what it said next); and, if it has said
+  something since that wait began, as the wait begins, as either thread
+  comes across from a draining runner (whose librarian has stopped), as
+  the waiting thread comes back out of the archive (looks pass over an
+  archived one; its waits are checked again too), as Mike goes back to an
+  earlier message in it (an edit, whether or not its turn completes), and
+  as the librarian starts (what the runner told it before then went
+  nowhere, and the sweep below passes over a thread it has looked at:
+  `askAboutWaits`). Only what it says after the wait was asked for counts:
+  the wait's `seq` is where this thread was when the runner saw the
+  `end_turn` call whose arguments stand (a refused repeat doesn't move it;
+  read from its record when it's on another runner of this Mac; when the
+  wait begins, for a call the runner didn't see), and what counts is
+  Mike's messages and its agent's words, not another thread's message to
+  it, which asks for the work rather than shows it (`saidAfter`, which
+  leaves those out before it counts). So something it said before that
+  call never meets the wait, and the tool says so: an agent checks first.
+  The look lists the waiting threads and their `until`, each with the last
+  six of this thread's messages since its wait began, and is told to judge
+  from those alone: what came before is what the waiter knew when it chose
+  to wait. One with no message since isn't listed. Its answer's `met`
+  gives each listed one a verdict
+  (`{ "<id>": { "met": true|false, "why": "what shows it" } }`). A
+  `met: true` with a `why` goes to a second opinion on the strong model,
+  as a topic wake does (`confirmMet`, `WAIT_MET_SYSTEM`), shown the
+  `until`, this thread's title and those messages alone, as the look sees
+  older ones for its other answers: one it refuses isn't met, one it
+  confirms goes with its `why` rather than the look's, and one with no
+  answer keeps the look's verdict. Then `waitMet` marks the wait done,
+  unless nothing has been said since it began, it was set again since the
+  look began, or Mike is going back to an earlier message in this thread
+  or has since cut out any of the messages the look read under it. The
+  waiter wakes once all its waits are done, told the thread "has done what
+  you waited for", with `until`, the `why` and its latest reply since the
+  wait began; that it's still working if its turn hasn't ended, rather
+  than that it finished; and that this is the librarian's reading, to
+  check before relying on it, and to wait again with the same `waitFor` if
+  it hasn't. A wait saved before `seq` was kept counts all the thread's
+  messages. On 3 Dec 2026 a look judged a wait met from the thread's reply
+  of 20 minutes before, while it was mid-turn on the work, gave a commit
+  it made up as the reason, and the waiter woke to be told the thread had
+  finished. A private folder's thread gets no looks, so a wait on one only
+  ends at its time.
 
 Those come from the runner's events, and a turn that ends in an older
 runner draining after a handover is only heard there. So on start and
@@ -183,9 +260,17 @@ looks again a few seconds after a project is made or its folders change,
 and every hour at all of them, copying again when the file has changed or
 a better one has turned up. A project with no picture gets an SF Symbol:
 one small-model call (feature `projects`, in the budget, not while paused,
-never for a private folder) choosing from a fixed list. One Mike or an
-agent chose (`projects.setIcon`, `update_project`'s `icon`) is never
-changed by the librarian.
+never for a private folder) choosing from a fixed list. One Mike chose
+(`projects.setIcon`) is never swapped for another by the librarian, but
+a chosen picture is copied again on the hourly look when its file
+changes (still his), and keeps its last copy if the file goes. One an
+agent chose (`update_project`'s `icon`) is the same until the repo gets
+a new icon of its own: the first look after the choice notes the best
+picture the folders have then (`repoBest`, kept in the runner), and a
+different one later, or that one changed, sends the project back to
+automatic and the librarian puts it in. So a picture made for a project
+with none gives way to the app icon it gets later, while a choice made
+over a picture the repo already had stays (Mike, 18 Dec 2026).
 
 **No fix threads.** From 30 Oct to 2 Nov 2026 a look could start a thread
 to fix a problem Mike mentioned with his tools. It was removed before going
@@ -209,6 +294,9 @@ never takes one away. Merging two projects keeps both lots.
 **Agents** have tools for projects (see Tools for agents):
 `list_projects`, `read_project`, `create_project`, `update_project`,
 `join_project` and `leave_project` (each for their own thread by default).
+`create_project` and `update_project` had a `coordinator` argument until
+project coordinators were removed (16 Dec 2026). A session resumed from
+before still sends it: it's taken, ignored, and the answer says so.
 An agent's join is pinned. `update_project` changes notes three ways:
 `editNotes` (a list of `{ old, new }`, like Claude Code's Edit: each `old`
 must be in the notes exactly once, after the edits before it, and an empty
@@ -219,68 +307,314 @@ same call) and `notes` (all of them, for a restructure; not with
 the notes in one step (`editNotes` on it, a `drain.projects` op too), and
 after a card it refuses the call if the notes aren't the ones judged.
 
-### Project tasks
+### Tasks
 
-A project can name a Notion page (`notion`) with its task board on it: a
-database with a Status column, like a Notion board. The runner reads it
-through the Connectors gateway (see Connectors), with the main Claude
-login's `connectors` entry in `~/.claude.json` (its URL and its
-`headersHelper`, which prints the Authorization header;
-`runner.json`'s `connectors.headersHelper` can name another). So it's the
-same Notion login the agents use, and the runner keeps no Notion key.
+See [Tasks workspace](task-workspace.md) for the optional global view and activity.
 
-It finds the database on the page (the one called Tasks, else the first;
-a database or a `collection://` address is used as it is) and one of its
-views with no filter, then reads the rows through that view every 5
-minutes, and when the project page asks (`projects.refreshTasks`):
-`notion__notion-query-data-sources` in view mode, 100 a page, 300 at
-most. Not rows or SQL mode: Notion caps those per workspace, and two dozen
-boards used the allowance up in minutes (30 Oct); view queries don't
-count. A database with only filtered views is read in rows mode. Boards are read three at a time: the gateway allows 32 calls in flight, agents' included, and 73 boards read together went past it. The
-columns (`notion__notion-fetch` of the data source) are read again every
-30 minutes, or when a card is in a column they don't have. The last board
-is kept in `project-tasks.json` in the data dir, so a restart shows it at
-once.
+With the `projectTasks` experiment on, every project has its own tasks, a
+Linear-style list that threads, the librarian, sweepers and Mike all keep.
+They're kept in Convex (`projectTasks`, API 122), so the phone and the web
+read the same ones; the runner follows the table and keeps a copy in
+`tasks.json` in the data dir, which is the store itself with sync off or a
+backend before 122. The app only talks to its runner.
+
+From API 160 the runner follows only what changed: `sync:projectTasksSince
+{ key, runnerId, since? }` answers `{ tasks, newest?, more? }`, every task
+without `since`, else those written at or after it, oldest first. Every
+write stamps the row with Convex's time (`changedMs`, never sent out). The
+runner asks again from just past `newest`. A write's time is when it
+started, so one that started first can land second: 60 seconds after
+hearing writes it reads once more, in a query of its own, from before them
+(60 seconds before `newest` after every task), and only that answer moves
+where the next one starts. So a change is two reads of its row, not the
+whole list. `more` (more changed than one
+answer holds) sends it back to every task; twice in a row, or on the answer
+of every task (more tasks than one answer holds), and it stays on every
+task until it restarts. It reads every task when it starts, which is
+how anything gone from Convex goes from its copy: only the runner deletes
+its tasks (the main key acting for it could too, which nothing does, and
+this runner wouldn't hear it until it restarts). Ids it deleted are ignored
+from then on, as an answer on its way can still hold one. A Convex row
+heard while its own change was on its way is taken once that lands unless
+it's older, even at the rev of a refused write's answer (a scrub keeps the
+rev): the live query ends on the latest copy. Until some row has a time it stays on every task. Against an older
+backend it follows `sync:projectTasks`, the whole list, and moves over on
+its next 30-second check once the backend reaches 160.
+
+An explicit task reference in a desktop message is ordinary Markdown text,
+`[#41 Short title](task:t_1234567890)`. The ID after `task:` is the task
+tool's full ID. Numbers alone can repeat across projects. Readers without
+task chips keep the words. A reference never changes the task. The note
+before an agent's turn names the tasks its message references, by ID, for
+the agent to read with `list_tasks`; Draft a thread puts only the chip in
+the draft, not the task's words.
 
 ```ts
-// On Project
-notion?: string        // the page (or database) Mike or an agent set
-tasks?: ProjectTasks   // with notion only
-
-type ProjectTasks = {
-  url: string          // the database to open in Notion
-  columns: { name: string; kind: "todo" | "doing" | "done"; color?: string }[]
-                       // the Status options in Notion's order; kind is the
-                       // option's group (To do, In progress, Complete)
-  items: {
-    id: string; title: string; url: string
-    status: string     // a column's name
-    who: string[]      // a Who / Assignee / Owner multi-select or people
-    due?: string; dueEnd?: string // the first date property, ISO
-    thread?: string    // a text property called Thread: a thread id or prefix
-  }[]
-  fetchedAt?: string
-  loading?: boolean    // not read yet
-  error?: string       // the last read failed; the rest is the last good board
-  more?: boolean       // over 300 rows
+type ProjectTask = {
+  id: string             // "t_" and 10 letters and digits
+  number: number         // 1, 2, 3 in each project, shown as #41
+  projectId: string
+  type: "task" | "question"
+  title: string          // short and plain, at most 80 characters
+  state: "todo" | "doing" | "waiting" | "done" | "dropped"
+                         // a question is open in todo and solved in done
+  owner?: { kind: "you" } | { kind: "agent" } | { kind: "person"; name: string }
+                         // none: an agent's task, or Mike's question. "you"
+                         // only for what Mike must do himself (sign in, pay,
+                         // decide); work he asks an agent for is "agent".
+                         // A question or "you" task shows in Needs you, or
+                         // In progress while a linked thread runs.
+  parentId?: string      // nests under another task of the same project
+  details?: string       // markdown, at most 2,000 characters
+  answer?: string        // a question: what settled it
+  options?: { label: string; does?: string }[]   // a question's choices
+  due?: string           // ISO date or time
+  list?: string          // lightweight group inside the project ("Backlog", "Milestone 2", "Ideas"), at most 40 chars (API 131)
+  priority?: "urgent" | "high" | "medium" | "low"  // API 131
+  kind?: "feature" | "bug" | "chore"               // task flavor when type is "task" (API 131)
+  links?: { title?: string; url: string }[]        // up to 8 http(s) links (API 131)
+  threadIds: string[]    // the first is where it came from, the rest work on it
+  order: number          // sorts it among its siblings, lowest first
+  by: "you" | "agent" | "librarian"
+  rev: number            // goes up by one each write
+  createdAt: string; updatedAt: string; closedAt?: string
 }
 ```
 
-A thread's Highlights lists up to 4 open cards under each of its
-projects: the one whose Thread is this thread first, then those in an
-In progress column, then To do; more opens the project page.
+A runner keeps at most 4,000 tasks (closed ones count) and, under a runner
+key, 4 MB of them, 24 KB a task: past that Convex answers a new one `full`
+and it isn't kept (docs/protocol/keys.md, "Caps"); the runner refuses a new
+one past 4,000 itself, so the agent hears why.
 
-Threadbear only shows the board; cards are moved in Notion, by people
-or by agents with the Notion tools. `read_project` lists the open cards,
-and a thread's brief has one line saying the board is there and how many
-are open. With no gateway, `error` says so.
+Nesting goes as deep as it likes, never in a loop, and only inside one
+project. Taking a task out drops its children too (state `dropped`); done
+and dropped tasks stay listed for 30 days after `closedAt`.
+
+**Questions fill in by themselves.** When a thread in a project moves on
+without waiting on the user in Needs you, the librarian's look (above) lists
+lingering open questions about where the project goes next
+(`questions: [{ title, details? }]`), added as `type: "question"` with
+`by: "librarian"` and the thread in `threadIds`, unless an open one says the
+same (threads already waiting on Mike in Needs you surface directly in
+Highlights and aren't duplicated as project questions). Its answer also names
+any of the project's open questions settled or shipped in that thread
+(`solved: [{ id, answer }]`): they move to done with the answer. Agents can add
+and close them too, with `update_tasks`. Mike can resolve any of them with an
+optional note, drop them, or start a linked discussion thread directly from
+Highlights or the project page.
+
+**Stale ones get closed.** Once a day (the first pass 15 minutes after the
+runner starts) the librarian takes each project's open tasks and questions
+nobody has changed in 7 days, or 12 hours past their `due` (a date alone
+ends at the next local midnight), at most 25 a project. It asks the small
+model with the project's brief, notes and its 12
+latest threads which are settled (`done`) or overtaken (`dropped`), each with
+a few words why. Only unchanged tasks are closed, the why added
+to `details` as "Closed by the librarian on <date>: ..." (and as a question's
+`answer` when done), and a Librarian entry with reason `tasks` names them.
+When the details are full the note goes in a free resolution field instead.
+Tasks with open descendants stay open. For other tasks left open,
+`librarian.json` keeps a task digest and review time so a runner update
+doesn't repeat a review within 7 days unless the task changes.
+
+| Method | Params | Reply |
+| --- | --- | --- |
+| `tasks.list` | `{ projectId? }` | `{ tasks: ProjectTask[], on: boolean }` |
+| `tasks.create` | `{ projectId, title, type?, state?, owner?, parentId?, details?, options?, due?, list?, priority?, kind?, links?, threadId?, autoTitle?, autoFields? }` | `{ task }` |
+| `tasks.update` | `{ taskId, rev?, title?, type?, state?, owner?, parentId?, details?, answer?, options?, due?, list?, priority?, kind?, links?, addThread?, beforeId? }` | `{ task }` |
+| `tasks.delete` | `{ taskId }` | `{ deleted: string[] }` |
+
+`autoFields` (the New task box) lists the fields Mike left on automatic,
+from `title`, `list`, `priority`, `projects`, `tags`, `due` and `kind`;
+`autoTitle: true` is the older way to say `title` alone. `title` in it
+says `title` is a rough one and `details` is everything typed. After
+answering, the runner asks Opus once (`task-autofill.ts`, feature
+`task-titles`, `strong`) for those fields from the details (or the title,
+for a short line), with today's date, the live projects and the tags in
+use, each with up to three titles of the tasks that have it most
+recently (none from a private folder's project), so a tag that says when
+or where rather than what ("weekend") goes on tasks like those it's on.
+It sets the ones the words give a reason for with `by:
+"librarian"`: a list only Up next or Ideas, a due date not in the past,
+projects it knows, at most three short tags. A field changed meanwhile
+stays. No pool, no room, an unreadable answer or a private folder leaves
+the task as saved. A title that isn't being rewritten is read with the
+details. An older runner ignores `autoFields`.
+
+With runner.json's `tasks.alwaysDue` (off unless `true`; Mike's runners
+set it), an unfiled task with `due` asked for and none set always gets a
+date: the model is told to give the day the words name, else the soonest
+sensible one (today or tomorrow for a quick message, call or reply, the
+coming weekend for chores, errands and jobs at home), null only for an
+idea. When it gives none, or the model fails or answers unreadably, the
+runner sets the coming weekend in local time (`weekendDue`: Monday to
+Friday the Saturday, Saturday the Sunday, Sunday the next Saturday). Not
+for a task on Ideas or being put there, one the model files in a project,
+one closed meanwhile, or one whose due date was set meanwhile.
+
+The phone's New task box asks the same through Convex (`phone:createTask`'s
+`autoFields`, API 153, below): the row carries them as `autoFill`
+(`sync:projectTasks` gives it), and the runner that hears one, saved in the
+last 7 days (the Mac may have slept since) and not filled before, fills it
+by the same path as `tasks.create`: `autoFilling` until the model answers,
+then `autoFilled`. It keeps `autoFill` off its own copy, so its next write
+drops it from the row; when the model changes nothing, it writes the row
+back as it is once the model has answered, so the row stops asking.
+`tasks.json` keeps the ids it has filled (`autoFillHeard`, for 7 days), so a
+restart, a later snapshot or an older runner writing the row back as it
+heard it doesn't fill one twice. A fill still running when the runner stops
+is listed too (`autoFillRunning`, each id with the fields still to fill), and
+starts again when its row is first heard after the next start, on Convex's
+copy, for those fields less any the model filled before it stopped, any set
+elsewhere meanwhile (no longer in the row's `autoFill`, or changed) and any
+a change made here, still on its way, sets. A model answering while the
+runner hands over leaves it listed. A row heard while a change made here
+is still on its way isn't filled for the fields that change sets. An older runner leaves `autoFill` alone,
+and `sync:putProjectTasks` takes it back from one.
+
+Until the model answers (or gives up after 90 s), each task the runner
+sends also carries `autoFilling`, the fields it's still filling in
+(`title` only for long text), from the create reply and the first
+`tasks.updated` on; a field someone changes meanwhile drops out of it. Kept
+in memory on this runner only. The Mac app draws those fields as pulsing
+grey bars, the row with a turning arc for its status and a grey italic
+title while a better one is coming.
+
+Each task the runner sends carries `autoFilled`, the fields the model
+filled (and `projects` at once when one was sent to be checked), kept in
+`tasks.json` on this runner only. A field leaves it when anyone else
+changes it; the app shows "auto" beside those.
+
+`tasks.delete` removes a task for good, with its subtasks, comments and
+history, and answers every id it removed. Only the user's app calls it (the
+agents' tools only drop). The runner keeps the ids in `tasks.json` until
+Convex has deleted them too (`sync:deleteProjectTasks`, API 146), and ignores
+those rows meanwhile; against an older backend it refuses, so the task is
+dropped instead. An older runner answers "no such method".
+
+`null` clears `owner`, `parentId`, `details`, `answer`, `options`, `due`, `list`, `priority`, `kind` or `links`.
+Against a backend before API 131, the runner keeps `list`, `priority`, `kind` and `links` locally in `tasks.json` and strips them on Convex writes while preserving them across Convex snapshots. A
+`rev` that isn't the task's refuses the write (someone else changed it), and
+the app loads it again. `tasks.updated` carries `{ projectId, tasks }`, the
+project's whole list, after every change. With the experiment off `tasks.list`
+answers `on: false` and an empty list, and writes refuse.
+
+The iPhone and the website read and tick them in Convex directly (API 124),
+so a tick lands while the Mac sleeps. `phone:projectTasks { token,
+runnerId, projectId }` gives the project's open tasks and those closed in
+the last 30 days, in order. `phone:setTaskState { token, runnerId, taskId,
+rev, state: "todo" | "done" }` ticks one off or opens it again, from the
+`rev` the app showed: it answers `{ rev }`, or `null` when the task changed
+meanwhile (the app shows the newer one). The runner follows the table and
+takes the change. `phone:createTask { token, runnerId, projectId, title,
+type?, parentId?, details?, threadId? }` (API 126) adds one as Mike's (`by: "you"`), at the end of
+its list or its parent's, numbered after the project's highest; a runner
+adding one at the same moment can give the same number. Since API 147 it
+also takes `details` (up to 2,000 characters, blank is none) and `threadId`,
+the thread it was saved from: that thread must be on `runnerId`, or it's
+refused (`notFound`). Since API 153 it takes the New task box's fields too,
+only on a capture (`projectIds` or `tags` given, or `unfiled`; otherwise
+`badArgs`): `autoFields` (any of `title`, `list`, `priority`, `projects`,
+`tags`, `due`, `kind`, repeats dropped, anything else `badArgs`), kept on
+the row as `autoFill` for the runner's model (above), and the ones picked by
+hand, `list` (blank is Backlog, up to 40 characters), `priority` (`urgent`,
+`high`, `medium`, `low`), `due` (a real day as `YYYY-MM-DD`) and `kind`
+(`feature`, `bug`, `chore`). For long text the phone sends all of it as
+`details`, a title cut to 80 characters and `title` in `autoFields`; a short
+line gets no new title, as on the Mac. A phone sends them only to a backend
+of 153 or later. It goes on the created activity as its `threadId` (the
+task's history links back to it), not in `threadIds`, as the desktop's Save
+as task leaves it (task-workspace.md, "Follow-up suggestions"): a linked
+thread's work would show the task as doing. The Done card's Save as task on
+the iPhone and the website sends both, and only to a backend of 147 or
+later; the runner takes `details` with the rest of the row. A sign-in may add 30
+every ten minutes and 200 a day, and the deployment takes 60 and 400 in all
+(`TASK_ADD_LIMITS` in `convex/phone.ts`); past one it throws `rateLimited`,
+"Too many tasks added for now. Try again in N minutes" (or hours). A runner
+over its task cap still takes Mike's, but not once its kept counts are at
+twice the cap in rows or bytes (`full`); a runner without counts yet gets
+them made by a job after its first add (`phone:countTasksOf`). A refused add
+writes nothing, and anything refused is refused before the project's tasks
+are read. On the iPhone the list is a sheet: tap the project in a
+thread's title, or a project under Projects in the Inbox's top bar.
+
+The phone's Tasks screen changes the rest of a task the same way (API 155):
+`phone:updateTask { token, runnerId, taskId, rev, patch }`, where `patch`
+holds any of `state` (all five), `list`, `priority`, `due` (a real day as
+`YYYY-MM-DD`), `details` (each of these `null` to clear), `projectIds` and
+`tags` (`[]` for none) and `title`. A field left out stays as it is. It
+writes the row as `tasks.update` would have: the title cleaned the same way,
+a blank list or details is none, repeated projects and tags dropped, closing
+sets `closedAt` and reopening takes it off, and dropping a task drops the
+open tasks anywhere under it (each its own history entry). Each changed task
+gets one history entry, `by: "you"`, in the runner's words for the same
+change ("To do → Waiting · priority none → high", `runner/src/task-changes.ts`).
+A field the patch names leaves the row's `autoFill`, so the runner's model
+doesn't fill it over Mike's choice; the runner, hearing the row, stops showing
+a field changed there as automatic, and a new state settles a closing note
+(task-workspace.md, "Closing on the done card"). It answers `{ rev }`, the same
+`rev` when nothing would change (nothing written), or `null` when the task
+changed meanwhile, as `setTaskState`. A missing task is `notFound`, a missing
+project `notFound`, anything else wrong `badArgs`; `projectIds` and `tags`
+need Tasks on that runner. With Tasks on a change also counts against
+`setTaskState`'s allowance (200 every ten minutes a sign-in, `SEND_LIMITS`),
+"Too many task changes for now". A phone calls it only on a backend of 155
+or later; `setTaskState` stays for older phones.
+
+### Adding tasks from a shortcut
+
+`POST /tasks/add` on the deployment's `.convex.site` adds a task from one of
+Mike's own shortcuts (an iPhone Shortcut, a script) while every Mac sleeps,
+with a key that can add tasks and nothing else (`convex/taskCapture.ts`). A
+phone token would work, but it reads every thread and runs out within a
+year. Send `Authorization: Bearer <key>` and JSON `{ title, details? }`; it
+answers `{ number, title, text }` (`text` is "Added #N: title", for the
+shortcut to show) or `{ error }` with 401 for a bad key, 400 for a bad
+title or details (text only, checked as `phone:createTask` checks them),
+413 past 8 KB, 429 past the limits, and a bare 500 for anything else. Other
+fields are ignored. A title past 80 characters (a dictated one) becomes
+its first words and an ellipsis, with the whole of it at the top of the
+details, as the New task box does. The task is unfiled, in Backlog, as Mike's (`by:
+"you"`), and the runner takes it as it takes a phone's: the row's `autoFill`
+is `list`, `priority`, `tags`, `due` and `kind` (never `projects`, so it
+stays unfiled), with `title` first only when the title was cut, so the
+model fills those in (above). The key counts
+against limits of its own the size of a sign-in's (keyed by the start of
+its hash, so a new key starts afresh), and the deployment's
+`TASK_ADD_LIMITS` beside the phones'.
+
+It's off unless the deployment has both `TASK_CAPTURE_RUNNER` (the
+runner's id) and `TASK_CAPTURE_KEY_SHA256` (the key's SHA-256 in hex). Only
+the hash is kept there; setting a new one turns the old key off at once.
+Tasks has to be on for that runner, or every add is refused.
+
+Agents get two tools: `list_tasks` (a project's tasks, open ones nested,
+done ones with `all`) and `update_tasks` (`add` and `edit` lists in one
+call). `read_project` lists the open ones, and a thread's brief says how
+many there are.
+
+Project tasks replaced Notion task boards (2 Dec 2026). A `notion` on a
+project saved by an older runner is dropped when it loads, and a `notion`
+from an older app or session (`projects.update`, `update_project`) is
+ignored. An older runner may still send `notion` and `tasks` on a
+Project: apps ignore them.
 
 ## Schedules
+
+Restricted updates, deletes and manual runs bind the execution inputs the
+caller saw. API 120 compares those inputs in the backend transaction too.
+A remote manual run carries its caller's access ceiling and is checked
+again against its receiving thread or new-thread mode before delivery.
+Older runners cannot claim bound requests; an older backend refuses these
+restricted mutations until updated.
 
 A schedule sends a message at a set time, once (`at`) or over and over
 (`cron`), like Convex's scheduled functions and crons. It either sends to
 a thread that already exists or starts a new thread each time. They're
-kept in `schedules.json` in the data dir.
+kept in `schedules.json` in the data dir. Its
+top-level `history` holds recent outcomes by schedule id and creation time.
+Only `schedules.history` reads them for the desktop. They never go into the
+schedule records, sync writes or `schedules.updated`.
 
 The desktop composer's quick send times (beside Send, and its right-click)
 are ordinary one-off schedules with `at` filled in, made through the same
@@ -489,10 +823,13 @@ schedule keeps `poolId` (and `provider`), so the run still picks its login.
   it moves its own `schedules.json` up, under its `runnerId`, and from
   then on the file is only the copy. With sync off, or an older backend,
   schedules stay the runner's own file as before.
-  From backend API 45 a runner reads the table once with
+  From backend API 48 a runner reads the table once with
   `sync:schedulesSince` and then only the rows written since, plus the ids
-  gone (`scheduleGone`, kept a day), asking again from 5 seconds before the
-  newest row it heard. A claim doesn't count as a write for this. An older
+  gone (`scheduleGone`, kept a day): after the whole table from 10 seconds
+  before it, then from just past the newest row heard, and 10 seconds after
+  hearing rows once more from before them, for a write that started first
+  and landed second. So a change is two reads of its row. A claim doesn't
+  count as a write for this. An older
   runner goes on using `sync:schedules`.
 - **Checks**. A schedule's `check` is a
   shell command run first, in its folder, each time it's due
@@ -545,7 +882,7 @@ schedule keeps `poolId` (and `provider`), so the run still picks its login.
 
 ## Recipes
 
-Behind the `recipes` experiment. A recipe is a technique someone found worth
+A recipe is a technique someone found worth
 keeping (a morning brief, a nightly look back, an email watcher), written so
 an agent can set it up for anyone: one `RECIPE.md`, with an optional header
 picture beside it. The format is in `runner/src/recipes/FORMAT.md`. The ones
@@ -561,7 +898,11 @@ whether it's on, the thread that set it up, and the schedules that are its.
 A schedule made by its setup thread (`createdBy`) becomes its own when the
 runner next looks, so the setup agent needs no tool of its own. A recipe with
 `experiment: <id>` is on while that experiment is: its switch is the
-experiment's switch (`settings.update`'s `experiments`).
+experiment's switch (`settings.update`'s `experiments`). A recipe with
+`feature: <id>` switches a built-in runner feature (such as `mailWatch`): it
+is `on` while that feature is configured and enabled, `settingUp` after
+`recipes.add` until configured, `off` when paused, and `add` before it's added
+or after `recipes.remove`.
 
 `RecipeSummary`:
 
@@ -570,6 +911,7 @@ experiment's switch (`settings.update`'s `experiments`).
   description,               // one line, for its card
   by?,                       // who wrote it
   source: "builtin" | "yours",
+  feature?,                  // the built-in runner feature it switches (e.g. mailWatch)
   experiment?,               // the experiment it switches
   when?,                     // how often, in words: "Every day at 6:30"
   color?,                    // "#rrggbb", the header's colour when it has no picture
@@ -583,7 +925,8 @@ experiment's switch (`settings.update`'s `experiments`).
 ```
 
 `state` is `add` until it's added; `settingUp` from `recipes.add` until it
-has a schedule (or, for an experiment's, until that's on); then `on` or `off`.
+has a schedule (or, for a feature's, until configured; for an experiment's,
+until that's on); then `on` or `off`.
 `stats` count the threads its schedules started in the last 30 days: those
 that ended needing the user, and those they've read (`lastSeenSeq` at
 `lastSeq`).
@@ -628,7 +971,7 @@ back on. Each message reads the recipes afresh, so a habit whose file or
 experiment has gone stops with the next one.
 
 A recipe that is only a habit (no "Setting it up", no "Each run", no
-experiment) is `instant`: there's nothing for an agent to set up, so
+feature, no experiment) is `instant`: there's nothing for an agent to set up, so
 `recipes.add` turns it on and answers `{ recipe }` with no thread, and
 `recipes.setOn` with `on: true` adds it too. It's never `settingUp`. One
 with a habit and a setup is added by its thread as usual, and its habit is
@@ -637,325 +980,15 @@ given from then while it's on.
 | Method | Params | Result |
 |---|---|---|
 | `recipes.list` | `{}` | `{ recipes: RecipeSummary[] }`, on first, then the rest by name |
-| `recipes.get` | `{ id }` | `{ recipe: RecipeSummary & { about, example?, examples: RecipeExample[], file, runs: RecipeRun[] } }`. `about` is Markdown (the file's section). `examples` are its made-up runs, each drawn as its thread would show it: `RecipeExample` is `{ title?, you?, reply, card?: { headline, options: string[] } }`, the thread's title, what the user said first (for a habit), the agent's reply in Markdown and its end card; `example` is the first one's `reply`, for a client from before `examples`; `file` is the `RECIPE.md` path. `RecipeRun` is `{ threadId, title, at, headline?, needsYou, seen, archived }`, the threads its schedules started in the last 30 days (and for a recipe whose feature starts its own threads, those: its file's `runsFrom` names the label they're started under), newest first, 60 at most |
+| `recipes.get` | `{ id }` | `{ recipe: RecipeSummary & { about, adds: RecipeSetupItem[], folder?, example?, examples: RecipeExample[], file, runs: RecipeRun[] } }`. `about` is Markdown (the file's section). `adds` lists what turning the recipe on creates, reads or inserts (`## What it sets up`, each `{ kind, title, detail? }`); `folder` is its local working folder path (omitted for habit-only recipes). `examples` are its made-up runs, each drawn as its thread would show it: `RecipeExample` is `{ title?, you?, reply, card?: { headline, options: string[] } }`, the thread's title, what the user said first (for a habit), the agent's reply in Markdown and its end card; `example` is the first one's `reply`, for a client from before `examples`; `file` is the `RECIPE.md` path. `RecipeRun` is `{ threadId, title, at, headline?, needsYou, seen, archived }`, the threads its schedules started in the last 30 days (and for a recipe whose feature starts its own threads, those: its file's `runsFrom` names the label they're started under), newest first, 60 at most |
 | `recipes.add` | `{ id, habit?, name? }` | For an `instant` recipe `{ recipe }`, on from now. Otherwise `{ threadId, thread }` (`thread` its `ThreadSummary`, so a client opens it at once): starts a thread in `<recipes folder>/<id>` (made if need be), on the default pool and mode, whose message points its agent at the recipe's file and has it set the recipe up with the user. The recipe is `settingUp` from now |
-| `recipes.setOn` | `{ id, on, habit?, name? }` | `{ recipe }`. Off pauses each of its schedules, stops its habit being given (and turns its experiment off); on resumes them, takes its habit as its file has it now (and turns it on). A recipe still setting up just records the choice |
-| `recipes.remove` | `{ id }` | `{ removed: true }`: deletes its schedules, stops its habit, turns its experiment off and forgets it, so it's `add` again. Its files stay |
-| `recipes.link` | `{ id, scheduleIds: string[] }` | `{ recipe }`: makes schedules the user already runs this recipe's own, as they are, so it isn't set up a second time beside them: it's added (or keeps the ones it has), `on` unless they're all paused, and their threads count as its runs. `-32602` for a schedule that isn't there or is another recipe's, an empty list, or a recipe that's a habit or an experiment's. `tb rpc` and a setup thread on Full access use it; the app doesn't yet |
+| `recipes.setOn` | `{ id, on, habit?, name? }` | `{ recipe }`. Off pauses each of its schedules, stops its habit being given (and turns its feature or experiment off); on resumes them, takes its habit as its file has it now (and turns it on). A recipe still setting up records the choice, and the schedules its setup then makes start that way (paused if it's off) |
+| `recipes.remove` | `{ id }` | `{ removed: true }`: deletes its schedules, stops its habit, removes its feature's `runner.json` config (or turns its experiment off) and forgets it, so it's `add` again. Its files stay |
+| `recipes.link` | `{ id, scheduleIds: string[] }` | `{ recipe }`: makes schedules the user already runs this recipe's own, as they are, so it isn't set up a second time beside them: it's added (or keeps the ones it has), `on` unless they're all paused, and their threads count as its runs. `-32602` for a schedule that isn't there or is another recipe's, an empty list, or a recipe that's a habit, a feature's or an experiment's. `tb rpc` and a setup thread on Full access use it; the app doesn't yet |
 | `recipes.create` | `{ text?, fromThreadId?, editId? }` | `{ threadId, thread }`: starts a thread in the recipes folder whose agent writes a new recipe with the user (from `text`, or from what went well in `fromThreadId`), and a header picture if it can make one. A new recipe shows as `add` until it's added. With `editId` the agent changes that recipe instead, writing a built-in's changed copy into the recipes folder as the user's own |
 
 `recipes.updated` (notification, no params) says the list has changed: a
 recipe's file, its state, its schedules or the threads they started. The
 runner looks every 30 seconds and at once after its own changes; a client
-fetches `recipes.list` again (and `recipes.get` for a recipe it shows). With
-the experiment off every method fails with `-32601`.
-## Project coordinators
-
-The `coordinators` experiment adds one optional coordinator to a project. It is an
-ordinary thread using the normal pool/model settings, and you can switch its model
-or provider at will. No coordinator budget, spending limit or cost estimate is
-added.
-
-The project home has Conversation, Activity, To-dos and Threads tabs. Its right
-Highlights pane pins durable Open loops above the living project brief (shared
-`state`, `goals`, active work and `links`), and tucks the shared `notes` into a
-collapsible Agent memory drawer at the bottom so technical agent notes stay out
-of the way unless opened. These fields remain the same canonical records
-`projects.get` and `projects.update` read and write. The conversation is the
-audit trail. Routine work uses runner-managed hidden helper sessions (started
-and resumed through the `coordinator` tool, never separate inbox threads),
-surfaced in Activity and readable via `threads.subagent`. Questions and
-permission requests from helpers go to the coordinator. Only it asks the user.
-
-`projects.update` optionally takes `ifUnchanged: { goals?, state?, notes? }`.
-The owning runner compares every supplied baseline before writing anything. A
-conflict leaves the project unchanged and the editor keeps the user's draft.
-
-Requests (local runner; other clients tolerate the unknown methods/notification):
-
-| Method | Params | Reply |
-| --- | --- | --- |
-| `coordinators.list` | `{}` | `{ coordinators: Coordinator[] }` |
-| `coordinators.get` | `{ projectId }` | `{ coordinator }` |
-| `coordinators.start` | `{ projectId, accountId?, poolId?, model?, effort?, charter?, tasks?, message? }` | `{ coordinator, thread, started? }` |
-| `coordinators.pause` | `{ projectId, paused }` | `{ coordinator }` |
-| `coordinators.addTask` | `{ projectId, title, doneWhen }` | `{ coordinator }` |
-| `coordinators.update` | `{ projectId, charter?, interests?, wakeAt? }` | `{ coordinator }` |
-| `coordinators.answer` | `{ projectId, questionId, answer }` | `{ coordinator }` |
-| `coordinators.closeLoop` | `{ projectId, loopId }` | `{ coordinator }` |
-| `coordinators.reopenLoop` | `{ projectId, loopId }` | `{ coordinator }` |
-| `coordinators.replyLoop` | `{ projectId, loopId, text, close? }` | `{ coordinator }` |
-
-`coordinators.updated` carries `{ coordinators: Coordinator[] }`, and the app
-loads `coordinators.list` again after reconnect. With the experiment off, lists
-are empty and writes refuse; existing coordinator identities still retain their
-tool restrictions. They cannot become unrestricted threads by turning it off.
-
-`Coordinator` is `{ projectId, threadId, state: "active" | "paused", charter,
-interests: string[], tasks, questions, loops, updatedAt, wakeAt? }`. Tasks have
-`{ id, title, doneWhen, state, run? }`; task state is `todo`, `working`,
-`blocked`, `review` or `done`. Run is `{ id, agentId?, nativeTaskId?,
-nativeRunId?, status, summary?, updatedAt }`.
-Run states are `queued`, `running`, `interrupted`, `completed`, `failed`, `stopped`.
-One transition function owns the allowed moves. Starting or resuming a helper
-reserves the run and starts a hidden runner-owned helper session (inheriting the
-coordinator's pool/model or overriding them). Its turn outcome updates the run
-and wakes the coordinator. A turn that ends with background work still going
-that the CLI wakes for (a shell, a monitor, a subagent: Claude, not Codex)
-doesn't end the run: the turn that work wakes carries it on, tools and all, and
-its end is what the coordinator hears; if none comes once the work is done and
-the wake grace has passed, or the CLI goes, the held turn's result is. Tasks are the user's list of all open work, not only helper
-jobs: the coordinator is told to add one for each open step or decision (the user's
-own included, done with `completeTask`), and its desk says so when none are open. The UI does not manually mark running work done.
-Questions have `{ id, agentId, questions, state, answer? }`.
-
-**Open loops.** `loops` holds durable user questions and coordinator decisions
-so overlapping topics in chat cannot push earlier questions or asks out of view.
-Each loop is `{ id, kind: "user_question" | "waiting_on_user", state: "open" |
-"answered" | "closed", title, summary?, options?, sourceSeq?, createdAt,
-updatedAt, closedAt? }`. Older coordinators without `loops` default to `[]`.
-- `user_question` loops are opened or updated by the coordinator via `openLoop`
-  and `updateLoop`: `open` while checking, `answered` with a short `summary`
-  once answered. They stay visible until explicitly closed (`coordinators.closeLoop`
-  or `closeLoop` after explicit user sign-off). `coordinators.reopenLoop` undoes
-  a close.
-- A `waiting_on_user` loop is the legacy backing record for an ask without a
-  matching task. An ask can also bind to an existing decision task. Both appear
-  as one decision on the Tasks board. A legacy `openLoop` or `updateLoop`
-  still reads and writes its loop. Replying on the composer card with
-  `answers` updates the matching decision. An unrelated message leaves it open.
-- The desktop's Open loops pane doesn't draw `waiting_on_user` loops. It
-  mirrors the coordinator thread's live `asks` instead, one read-only row each
-  that takes you to the Needs you card, where they're answered. The loops stay
-  in the registry for the coordinator's own context.
-- `coordinators.replyLoop` sends the user's reply to the coordinator thread
-  referencing the loop's title (refused while paused). For `waiting_on_user`
-  (default `close: true`) it records the answer and closes the loop. A Not now
-  reply postpones it until tomorrow at 9 a.m. local time. For `user_question`
-  (`close: false`, follow-up) it moves the loop back to `open`.
-
-The runner stores the registry outside the model's context, including briefs,
-helper session identities and checkpoints. Each execution has its own run
-generation; late results from earlier executions cannot finish resumed work.
-Helper completion puts the task in review and wakes the coordinator. The
-coordinator checks its result against `doneWhen` before `completeTask` marks it
-done; `archiveTask` retains the full finished record in `coordinator-history.jsonl`
-and frees its active-list space. A to-do no longer needed (the user took it to a
-thread of their own, or it's moot) goes with `dropTask` and a `summary` of why
-(required): into the same history with `droppedAt` and `reason`, never marked
-done, and refused while a helper is working on it or once it's done. A session
-whose tool list predates `dropTask` drops it with `archiveTask` and a `summary`.
-`read_thread` reaches a coordinator's own hidden helpers by short id too;
-`send_message` refuses any helper (its coordinator uses `resumeHelper`). These actions use the scoped coordinator tool,
-with `taskId`, rather than a manual running-task checkbox.
-
-**Restarts.** A runner update (a handover or a plain restart), a crash or a
-reboot cuts off a helper mid-turn: its CLI is one of the coordinator's sessions, which never stay
-on a draining runner, as `coordinators.json` has one writer. The run is saved
-`interrupted` and marked in the registry (not in `Run`) to be carried on, and
-the next runner does that by itself once it's listening (beside its own
-carry-on of threads stopped mid-turn, which leaves helpers alone): the same helper session gets
-the runner's message, as a new run generation like `resumeHelper`, saying the
-runner restarted partway through its turn and to check what's already done
-rather than repeat a send, merge, release or deploy. The coordinator isn't woken
-and nothing is added to its conversation (the helper's Activity row says it's
-working again); it hears as usual when the helper's turn ends. Before 26 Nov
-2026 every update woke the coordinator, which then told the user it had started
-the helper again. When the runner can't carry a helper on, it wakes the
-coordinator to reconcile it instead, once: the helper has no session to resume,
-another helper is working, the run was cut off more than 12 hours ago, the
-runner went down without stopping cleanly (a crash or a power cut, not an
-update or a SIGTERM) during a turn it had carried on after the last such crash, it has carried this run on 10 times, or the send is refused. A
-paused coordinator's helpers aren't carried on, and Pause or Resume drops the
-marks, so Resume's wake leaves them to the coordinator; with coordinators off
-nothing happens until they're turned back on. A helper whose session can't be
-resumed (its transcript gone) fails its turn to the coordinator rather than
-starting a fresh session without its brief. That wake is the restart report, saved in the same write
-that drops the run's mark and delivered like a helper's report (kept until a
-coordinator turn that has it finishes), so a refused send or a crash doesn't
-lose it. A known helper may be
-resumed explicitly with `resumeHelper`. Otherwise a new helper starts from its
-saved checkpoint. Compaction (on CLIs that support `/compact`)
-waits for helpers to finish, retains the charter and rereads canonical project
-records after compaction.
-
-### Tasks and work items
-
-The coordinator tool adds `addWorkItem`, `updateWorkItem`, `removeWorkItem`,
-`addWorkTask`, `updateWorkTask`, `moveWorkTask`, and `postponeTask`. Use
-`taskId` or `workItemId` to select a row. Task edits accept `title`,
-`doneWhen`, `kind`, `owner`, `state`, `now`, `due`, `workItemId`,
-`parentTaskId`, `decisionOptions` (objects with `label` and optional `does`),
-and `recommendation` (the recommended option's label). Omitted edit fields
-keep their values. Pass null to clear `now`, `due`, decision options or the
-recommendation, or to move a task out of a group or parent. Setting
-`state: "postponed"` takes a trigger in `due`. Moving a task under a
-parent inherits its group, including when an edit sends back the inherited
-`workItemId` shown on the board. Removing a work item moves its tasks out of
-the group. Update a work item with `beforeWorkItemId` to reorder it. Null
-moves it to the end.
-
-The Tasks tab and Highlights use these local runner RPCs. Each returns
-`{ coordinator }` with the updated board, plus `workItemId` on creation.
-The same methods are available over the runner's normal RPC transports.
-
-| Method | Params |
-| --- | --- |
-| `coordinators.addWorkItem` | `{ projectId, title }` |
-| `coordinators.updateWorkItem` | `{ projectId, workItemId, title?, collapsed?, beforeWorkItemId? }` |
-| `coordinators.removeWorkItem` | `{ projectId, workItemId }` |
-| `coordinators.answerDecision` | `{ projectId, taskId, answer, asksSeq? }` |
-| `coordinators.postponeTask` | `{ projectId, taskId, due, asksSeq? }` |
-| `coordinators.markTaskDone` | `{ projectId, taskId }` |
-| `coordinators.closeTask` | `{ projectId, taskId }` |
-| `coordinators.reopenTask` | `{ projectId, taskId }` |
-| `coordinators.addToCoordinator` | `{ projectId, text }` |
-
-Input `due` is `{ type: "tomorrow" }`, `{ type: "date", date: "YYYY-MM-DD" }`,
-`{ type: "after_task", taskId }`, or `{ type: "at", at }`. A decision in
-a Needs you card carries `taskId` in its ask. Both surfaces answer or
-postpone that ID. The runner retires the matching ask immediately through an
-`asks.ticked` event with `resolved` indexes. Unresolved asks on the same card
-keep their original indexes. The board exposes `needsYou: true` for published,
-active decisions and `canReopen: true` for confirmations that support Undo. Card
-clients may send `asksSeq` to reject a stale card. The runner records the
-answer and marks the decision done, then wakes the coordinator to act on the
-answer. Use a separate action task for remaining work. Postponing clears the
-current ask. When the trigger is due, the runner wakes the coordinator to
-reconsider and ask again with the same ID. Legacy replies keep the
-`answers: [{ action, answer }]` shape. An ordinary reply can answer a decision
-when it matches a choice on one active ask. Convex continues to mirror the
-legacy card fields. Only a reply to the current card can resolve a task through
-the legacy card route. Include every open decision that is ready to ask when
-ending the turn. The explicit Not now option postpones until 9 a.m. tomorrow.
-A linked comparison stays available through a re-ask on the same task.
-An unrelated message leaves that comparison open.
-
-`markTaskDone` marks a user-owned action done. `closeTask` confirms an
-agent-owned action that is ready to close, including a substantive question
-the coordinator has answered. `reopenTask` undoes that confirmation and
-returns the task to ready to close. Both actions wake the coordinator.
-`addToCoordinator` takes a free-text
-request and hands it to the coordinator to organize into work.
-
-Coordinator responses and `coordinators.updated` can include `taskBoard`.
-Existing clients and coordinator tools can keep reading `tasks`, `loops`,
-`questions` and `wakeAt` with their original shapes and actions. The board is
-local to the coordinator's runner. The Convex mirror still carries the thread's
-optional `coordinatorProjectId`, with no backend version change.
-
-- `taskBoard.workItems` contains `{ id, title, collapsed, progress: { done,
-  total } }`. Progress counts current top-level tasks assigned to the group.
-- `taskBoard.tasks` contains `{ id, title, kind, owner, state, doneWhen?,
-  now?, source?, due?, workItemId?, parentTaskId?, decision?, createdAt?,
-  updatedAt?, closedAt? }`. `owner` is `{ kind: "user" | "agent" }` or
-  `{ kind: "person", name }`. `source` can carry `threadId`, `runId` and
-  `seq`. A child inherits its parent's `workItemId` in this view. Only the
-  parent stores that field. Legacy open loops appear as top-level tasks during
-  the transition. A task can still have no group.
-- States are `todo`, `working`, `waiting`, `postponed`, `ready_to_close` and
-  `done`. Legacy blocked work maps to waiting and a finished helper awaiting
-  review maps to ready to close. User questions become agent actions. An
-  answered question is ready to close until the user signs off. Decisions
-  waiting on the user become user-owned decisions, with any saved options as
-  `{ label, does? }`. A decision can also carry a recommendation and the
-  recorded answer.
-- An absolute due trigger is `{ type: "at", at, preset? }` with an ISO
-  timestamp. Following the runner's Tomorrow preset, date picks use 9 a.m.
-  in the runner's local time. The runner rejects an absolute postpone time
-  that has already been reached. The runner stores the resolved instant. An
-  `{ type: "after_task", taskId }` trigger is satisfied when that task is done.
-  Only postponed tasks trigger a wake. The runner clears the postponement
-  and queues a durable wake together, including while the coordinator is
-  paused. A postponed task returns to its underlying state when released.
-  The coordinator's turn context shows the postponement and its trigger.
-  Selecting, starting, resuming, completing or dropping a postponed to-do
-  waits for its wake.
-- Old records keep their identities, run and loop data, and coordinator wake
-  times. The registry adds task details to the old records in place.
-  Existing JSONL history stays append-only. The runner reads old archived,
-  dropped, and removed-coordinator entries as task history without rewriting
-  them. Closed loops that roll out of the old list stay on the task board.
-
-### Handing a project to its coordinator
-
-An ordinary thread starts a project's coordinator, or hands the one it has more
-work, with the `coordinator` option of its `create_project` and `update_project`
-tools (offered only where the experiment is on): `{ pool?, model?, effort?,
-charter?, tasks?: { title, doneWhen }[], message? }`. A new coordinator starts
-with that charter (else the default) and to-dos, and its first message names the
-thread that handed it over and quotes `message`. An existing one gets the charter
-in place of its own and the to-dos added, then a wake saying the same; its pool
-and model stay as they are. The message goes in as quoted data from that
-thread, never as the user's words. A paused coordinator or an archived project
-is refused, and all of it is checked before anything is written or a card is
-put up (text lengths, 100 tasks at most). `coordinators.start` with any of
-`charter`, `tasks` or `message` does the same over RPC and says `started`.
-
-A coordinator thread runs at the runner's default access and its helpers do the
-work, and its charter and to-dos are read on every later turn whatever access
-it has by then, so from a thread below Full access the tool always asks on a
-card first. The card names the most access among the coordinator and the
-helpers it could resume, shows the whole brief the coordinator will be told,
-goes to the user even in Auto (never the card reviewer), and is refused if the
-brief, the coordinator or its access changed while it was up. The handoff's
-words carry that access as their ceiling, so they're held if the coordinator is
-raised before they run. `tasks: null` is refused, not read as none.
-
-Over a thread's key, `coordinators.start`, `coordinators.addTask` and
-`coordinators.update` are open to a thread on Full access and refused below it
-(pointing at `update_project`). The runner names the calling thread as the
-sender (`fromThread`), whatever the call says, and tells the coordinator when
-another thread changed its charter or interests. `addTask` from a thread needs
-a coordinator already there; `update` checks every field before setting any,
-and from a thread refuses a paused coordinator. A handoff or change the
-coordinator couldn't be told of (its message refused) leaves its desk as it was.
-
-Only the user pauses a coordinator or answers its helpers' questions
-(`coordinators.pause` and `coordinators.answer` refuse every thread key). The
-coordinator's `coordinator` tool may read its own registry, add tasks,
-select/complete/archive tasks, start or resume hidden helpers, manage open loops
-(`openLoop`, `updateLoop`, `closeLoop`), update its charter and interests, set a
-wake time and record answers to helper questions. It may also use `add_button`
-to offer a side job outside the project as a new thread; only the user's press
-starts it, so it can't use one to get round its own boundary. A coordinator may also call
-Agent Archive's read tools (exact names in `coordinator-policy.ts`) to look
-back before asking the user something already settled: on Claude by tool name;
-on Antigravity (which gets
-the archive as a stdio server in `session/new`, unless its own or the folder's
-config names an `agent-archive` server itself) only when every frame of the
-call agrees it is that tool. Grok threads get the archive too, but its calls
-ask like any other server's, as a Grok agent profile can put its own server
-under that name, so a Grok coordinator has no archive. A Codex coordinator's
-app-server starts with plugins and apps off, every other configured MCP server
-is switched off for its thread, and it refuses to start if
-`mcpServerStatus/list` shows any other server still offering tools, as Codex
-runs MCP tools without asking. A coordinator and its helpers cannot start or hand work to any
-coordinator (update_project refuses the option there, and their thread keys
-refuse every `coordinators.*` write), and neither coordinator nor helper shells
-may use thread-owned RPC to create threads or mutate other work.
-Coordinator read-only and helper non-escalation boundaries are enforced in each
-adapter before Full access (Claude `PreToolUse`, Codex read-only sandbox and
-approval refusal, ACP `session/request_permission` and Cursor `ask` mode), plus
-hidden helper suppression of user approval and question cards.
-
-Pause blocks new dispatch and all coordinator/helper tool calls, cancels pending
-wake timers and interrupts its CLI. Resume reconciles interrupted work. It does
-not pause independent threads that the coordinator messages. Completion/failure
-events from project threads and matching interest keywords are deduplicated and
-batched for ten minutes; progress does not wake it. An explicit timer or a helper
-question wakes it without that batch delay. Sources remain quoted event data.
-
-Queued coordinator updates survive runner recovery. An update already started
-has a durable receipt; a still-queued update remains queued rather than becoming
-an unsent-message note. Runner handover ends coordinator sessions and records
-unfinished work before the replacement takes over the registry. A project with
-an active coordinator cannot be deleted or merged: pause it first. Removal then
-archives its conversation and execution records before removing the identity.
-
-This version watches completed project threads and literal interest keywords.
-It does not yet classify incoming email, Slack or Sentry through the librarian.
-The project document follows the existing canonical project updates in place;
-a browsable document-version history and per-edit source links are not included.
-
-
+fetches `recipes.list` again (and `recipes.get` for a recipe it shows). A
+runner from before recipes were standard answers `-32601`.

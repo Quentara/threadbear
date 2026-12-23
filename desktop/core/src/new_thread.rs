@@ -172,6 +172,33 @@ pub fn reset_words<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> String {
     }
 }
 
+/// Rough reset time without a clock when a day is enough: "now", "3:40 pm"
+/// today, "tomorrow", "Thu", "12 Nov".
+pub fn reset_day<Tz: TimeZone>(date: &DateTime<Tz>, now: &DateTime<Tz>) -> String {
+    if date <= now {
+        return "now".to_owned();
+    }
+    if date.date_naive() == now.date_naive() {
+        return clock(date);
+    }
+    let days = (date.date_naive() - now.date_naive()).num_days();
+    if days < 7 {
+        return day_name(date, now);
+    }
+    format!("{} {}", date.day(), MONTHS[date.month0() as usize])
+}
+
+/// `reset_day` for millisecond timestamps: "now", "3:40 pm", "tomorrow", "Thu", "12 Nov".
+pub fn reset_day_words<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> String {
+    match (
+        zone.timestamp_millis_opt(at).single(),
+        zone.timestamp_millis_opt(now).single(),
+    ) {
+        (Some(at), Some(now)) => reset_day(&at, &now),
+        _ => String::new(),
+    }
+}
+
 /// `AccountUsageText.tooltip`: "mike@example.com: 5-hour 89% left, weekly
 /// 78% left, resets Thu 1 pm."
 pub fn room_tooltip<Tz: TimeZone>(account: &Account, now: &DateTime<Tz>) -> String {
@@ -417,7 +444,9 @@ fn normalised(path: &str, home: &str) -> String {
 
 /// `Pools.newThreadPool`: the one Mike picked for this draft, else its
 /// folder's, else the one he last picked, else the runner's default, else the
-/// first. A pool that's gone is skipped. None only with no pools at all.
+/// first. A pool that's gone is skipped, and so is one kept for certain
+/// folders past the folder step: picked once elsewhere, it mustn't follow
+/// him into every other folder (6 Dec 2026). None only with no pools at all.
 pub fn new_thread_pool(
     pools: &[Pool],
     picked: Option<&str>,
@@ -433,13 +462,21 @@ pub fn new_thread_pool(
     if let Some(folder) = pool_for_folder(pools, cwd, home) {
         return Some(folder);
     }
-    if let Some(last) = last.filter(|p| has(p)) {
+    let open = |id: &&str| pools.iter().any(|p| p.id == *id && p.folders.is_empty());
+    if let Some(last) = last.filter(open) {
         return Some(last.to_owned());
     }
-    if let Some(default) = runner_default.filter(|p| has(p)) {
+    if let Some(default) = runner_default.filter(open) {
         return Some(default.to_owned());
     }
-    pools.first().map(|p| p.id.clone())
+    // With every pool kept for folders, the runner's word, as it has it.
+    pools
+        .iter()
+        .find(|p| p.folders.is_empty())
+        .map(|p| p.id.as_str())
+        .or(runner_default.filter(|p| has(p)))
+        .or(pools.first().map(|p| p.id.as_str()))
+        .map(str::to_owned)
 }
 
 /// `Pools.logins`: the pool's logins the runner has, in the pool's order,
@@ -745,7 +782,7 @@ fn weekly_reset(account: &Account, now_ms: i64) -> f64 {
     }
 }
 
-/// `Pools.pickLogin`: the login a turn of `provider` would run on: `current`
+/// `Pools.pickLogin`: main logins before backups; within each tier, `current`
 /// while it has room, else, of those with room, the one whose weekly window
 /// resets soonest (the most room breaking a tie), as the runner's `pickInPool`;
 /// else one whose usage isn't known, else the first.
@@ -757,6 +794,15 @@ pub fn pick_login(
     now_ms: i64,
 ) -> Option<String> {
     let own = pool_logins(pool, accounts, Some(provider));
+    let (backup, main): (Vec<_>, Vec<_>) = own
+        .into_iter()
+        .partition(|a| crate::pools::is_backup(Some(pool), a));
+    pick_ready_login(&main, current, now_ms)
+        .or_else(|| pick_ready_login(&backup, current, now_ms))
+        .or_else(|| main.first().or(backup.first()).map(|a| a.id.clone()))
+}
+
+fn pick_ready_login(own: &[&Account], current: Option<&str>, now_ms: i64) -> Option<String> {
     if let Some(current) = current {
         if own.iter().any(|a| a.id == current && has_room(a)) {
             return Some(current.to_owned());
@@ -779,10 +825,7 @@ pub fn pick_login(
     if let Some((id, _, _)) = best {
         return Some(id);
     }
-    own.iter()
-        .find(|a| has_room(a))
-        .or(own.first())
-        .map(|a| a.id.clone())
+    own.iter().find(|a| has_room(a)).map(|a| a.id.clone())
 }
 
 /// `UsageGroups.byProvider`: Claude's logins, then Codex's, then the rest,
@@ -819,6 +862,8 @@ pub fn by_provider(accounts: &[Account]) -> Vec<&Account> {
 pub struct NewThreadPicks {
     pub cwd: Option<String>,
     pub account: Option<String>,
+    /// Display only. A pinned login can appear in more than one pool.
+    pub pin_source: Option<String>,
     pub pool: Option<String>,
     pub provider: Option<String>,
     pub permission: Option<String>,
@@ -863,9 +908,16 @@ impl Remembered {
             .insert(provider.to_owned(), account.to_owned());
     }
 
-    /// AppModel.rememberPool.
-    pub fn used_pool(&mut self, pool: &str, provider: Option<&str>) {
-        self.last_pool = Some(pool.to_owned());
+    /// AppModel.rememberPool. A pool kept for certain folders keeps its
+    /// provider but isn't the last pool: it's for that draft only.
+    pub fn used_pool(&mut self, pool: &str, folder_kept: bool, provider: Option<&str>) {
+        if folder_kept {
+            if self.last_pool.as_deref() == Some(pool) {
+                self.last_pool = None;
+            }
+        } else {
+            self.last_pool = Some(pool.to_owned());
+        }
         if let Some(provider) = provider {
             self.last_pool_providers
                 .insert(pool.to_owned(), provider.to_owned());
@@ -888,10 +940,18 @@ impl Remembered {
     }
 
     pub fn set_effort(&mut self, provider: &str, effort: Option<&str>) {
+        if effort == Some(crate::composer::PERSISTENT_EFFORT) {
+            // Persistent is an option on a single send, never a draft preference.
+            return;
+        }
         match effort.filter(|e| !e.is_empty()) {
             Some(e) => self.last_efforts.insert(provider.to_owned(), e.to_owned()),
             None => self.last_efforts.remove(provider),
         };
+    }
+
+    pub fn effort_for(&self, provider: &str) -> Option<String> {
+        self.last_efforts.get(provider).cloned()
     }
 }
 
@@ -899,15 +959,52 @@ impl Remembered {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomCard {
     pub id: String,
+    /// Provider id ("claude", "codex", "grok", "opencode", "antigravity", ...).
+    pub provider: String,
     pub label: String,
     pub note: Option<String>,
     /// The roomLine, or "Nothing known yet".
     pub line: String,
     pub tooltip: String,
     pub selected: bool,
-    /// How much of the bar is filled, 0 to 1; none with nothing known.
+    /// How much of the tighter bar is filled, 0 to 1; none with nothing known.
     pub fraction: Option<f64>,
+    /// 5-hour remaining fraction (0 to 1), when the login reports a 5-hour window.
+    pub five_hour: Option<f64>,
+    /// Weekly remaining fraction (0 to 1), when the login reports a weekly window;
+    /// 0 when blocked/signed-out/plan-ended, None when room is unknown.
+    pub weekly: Option<f64>,
     pub look: RoomLook,
+}
+
+/// A pool's logins grouped together under the new-thread composer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoolRoomGroup {
+    pub id: String,
+    pub title: String,
+    pub active: bool,
+    pub cards: Vec<RoomCard>,
+}
+
+impl PoolRoomGroup {
+    /// Leave one line of cards, reserving space for +N only when needed.
+    /// A login pinned from the menu replaces the last visible card.
+    pub fn take_overflow(&mut self, width: f32) -> Vec<RoomCard> {
+        const STEP: f32 = 86.; // 80 for a card and 6 for the gap
+        if self.cards.len() as f32 * STEP <= width + 6. {
+            return Vec::new();
+        }
+        let count = ((width - 40.).max(0.) / STEP) as usize;
+        if count == 0 {
+            return std::mem::take(&mut self.cards);
+        }
+        if let Some(index) = self.cards.iter().position(|c| c.selected) {
+            if index >= count {
+                self.cards[count - 1..=index].rotate_right(1);
+            }
+        }
+        self.cards.split_off(count)
+    }
 }
 
 /// The bar's colour (AccountRoomCard.fill): grey with room, orange under a
@@ -973,21 +1070,33 @@ impl Draft<'_> {
     /// `AppModel.newThreadProvider(in:)`.
     pub fn provider_in(&self, pool: &Pool) -> String {
         let providers = pool_providers(pool, &self.logins.accounts);
-        for candidate in [
-            self.picks.provider.as_deref(),
-            self.mem
-                .last_pool_providers
-                .get(&pool.id)
-                .map(String::as_str),
-        ]
-        .into_iter()
-        .flatten()
+        if let Some(provider) = self
+            .picks
+            .provider
+            .as_ref()
+            .filter(|p| providers.contains(p))
         {
-            if providers.iter().any(|p| p == candidate) {
-                return candidate.to_owned();
-            }
+            return provider.clone();
         }
-        providers
+        let main: Vec<_> = providers
+            .iter()
+            .filter(|provider| {
+                pool_logins(pool, &self.logins.accounts, Some(provider))
+                    .iter()
+                    .any(|a| !crate::pools::is_backup(Some(pool), a))
+            })
+            .cloned()
+            .collect();
+        let eligible = if main.is_empty() { &providers } else { &main };
+        if let Some(provider) = self
+            .mem
+            .last_pool_providers
+            .get(&pool.id)
+            .filter(|p| eligible.contains(p))
+        {
+            return provider.clone();
+        }
+        eligible
             .first()
             .cloned()
             .unwrap_or_else(|| "claude".to_owned())
@@ -1097,6 +1206,68 @@ impl Draft<'_> {
         }
     }
 
+    fn build_room_card<Tz: TimeZone>(
+        &self,
+        account: &Account,
+        selected_id: &str,
+        in_pool: bool,
+        now: &DateTime<Tz>,
+    ) -> RoomCard {
+        let usage = usage_of(account);
+        let tight = usage.as_ref().and_then(tightest);
+        let blocked =
+            account.signed_out || account.plan_ended || usage.as_ref().is_some_and(|u| u.blocked);
+        let look = match tight {
+            _ if blocked => RoomLook::Blocked,
+            Some(t) if t.remaining_percent < 1. => RoomLook::Blocked,
+            Some(t) if t.remaining_percent < CHIP_WARNING => RoomLook::Low,
+            _ => RoomLook::Ample,
+        };
+        let five_hour = usage
+            .as_ref()
+            .and_then(|u| u.windows.iter().find(|w| w.kind == "five_hour"))
+            .map(|w| {
+                if account.signed_out || account.plan_ended {
+                    0.
+                } else {
+                    (w.remaining_percent / 100.).clamp(0., 1.)
+                }
+            });
+        let weekly = if account.signed_out || account.plan_ended {
+            Some(0.)
+        } else if let Some(u) = usage.as_ref() {
+            if u.blocked {
+                Some(0.)
+            } else {
+                u.windows
+                    .iter()
+                    .find(|window| window.kind == "weekly")
+                    .map(|window| (window.remaining_percent / 100.).clamp(0., 1.))
+            }
+        } else {
+            None
+        };
+        RoomCard {
+            id: account.id.clone(),
+            provider: account.provider_id().to_owned(),
+            label: account_label(&account.id, &self.logins.accounts),
+            note: account.note.clone().filter(|n| !n.is_empty()),
+            line: if account.plan_ended {
+                "Plan ended".to_owned()
+            } else if account.signed_out {
+                "Signed out".to_owned()
+            } else {
+                room_line(usage.as_ref()).unwrap_or_else(|| "Nothing known yet".to_owned())
+            },
+            tooltip: room_tooltip(account, now),
+            selected: !in_pool && account.id == selected_id,
+            fraction: tight.map(|t| (t.remaining_percent / 100.).clamp(0., 1.)),
+            five_hour,
+            weekly,
+            look,
+        }
+    }
+
     /// The login cards under the note (NewThreadNote's grid): the pool's
     /// logins, or every one when the draft isn't in a pool; empty unless
     /// there's more than one and any has usage to compare.
@@ -1112,38 +1283,61 @@ impl Draft<'_> {
         }
         cards
             .iter()
-            .map(|account| {
-                let usage = usage_of(account);
-                let tight = usage.as_ref().and_then(tightest);
-                let look = match tight {
-                    _ if account.signed_out || account.plan_ended => RoomLook::Blocked,
-                    Some(t)
-                        if usage.as_ref().is_some_and(|u| u.blocked)
-                            || t.remaining_percent < 1. =>
-                    {
-                        RoomLook::Blocked
-                    }
-                    Some(t) if t.remaining_percent < CHIP_WARNING => RoomLook::Low,
-                    _ => RoomLook::Ample,
-                };
-                RoomCard {
-                    id: account.id.clone(),
-                    label: account_label(&account.id, &self.logins.accounts),
-                    note: account.note.clone().filter(|n| !n.is_empty()),
-                    line: if account.plan_ended {
-                        "Plan ended".to_owned()
-                    } else if account.signed_out {
-                        "Signed out".to_owned()
-                    } else {
-                        room_line(usage.as_ref()).unwrap_or_else(|| "Nothing known yet".to_owned())
-                    },
-                    tooltip: room_tooltip(account, now),
-                    selected: pool.is_none() && account.id == selected,
-                    fraction: tight.map(|t| (t.remaining_percent / 100.).clamp(0., 1.)),
-                    look,
-                }
-            })
+            .map(|account| self.build_room_card(account, &selected, pool.is_some(), now))
             .collect()
+    }
+
+    /// Every pool's logins grouped for the compact strip under the composer:
+    /// the active pool first, then the rest, or one unlabelled group when
+    /// pools aren't configured. Empty unless there's more than one login and
+    /// at least one reports usage.
+    pub fn pool_room_groups<Tz: TimeZone>(&self, now: &DateTime<Tz>) -> Vec<PoolRoomGroup> {
+        let all = by_provider(&self.logins.accounts);
+        if all.len() <= 1 || !all.iter().any(|a| a.usage.is_some()) {
+            return Vec::new();
+        }
+        let active_pool = self.pool();
+        let selected = self.account_id();
+        if self.logins.pools.is_empty() {
+            let cards = all
+                .into_iter()
+                .map(|a| self.build_room_card(a, &selected, false, now))
+                .collect();
+            return vec![PoolRoomGroup {
+                id: String::new(),
+                title: String::new(),
+                active: true,
+                cards,
+            }];
+        }
+        let mut ordered: Vec<&Pool> = Vec::with_capacity(self.logins.pools.len());
+        if let Some(active) = active_pool {
+            ordered.push(active);
+        }
+        for p in &self.logins.pools {
+            if active_pool.is_none_or(|a| a.id != p.id) {
+                ordered.push(p);
+            }
+        }
+        let mut groups = Vec::new();
+        for p in ordered {
+            let is_active = active_pool.is_some_and(|a| a.id == p.id);
+            let cards: Vec<RoomCard> = all
+                .iter()
+                .copied()
+                .filter(|a| p.account_ids.contains(&a.id))
+                .map(|a| self.build_room_card(a, &selected, active_pool.is_some(), now))
+                .collect();
+            if !cards.is_empty() {
+                groups.push(PoolRoomGroup {
+                    id: p.id.clone(),
+                    title: p.title.clone(),
+                    active: is_active,
+                    cards,
+                });
+            }
+        }
+        groups
     }
 
     /// `threads.create`'s params for this draft (AppModel.newThreadRequest):
@@ -1185,7 +1379,7 @@ impl Draft<'_> {
             if let Some(model) = model {
                 out["model"] = serde_json::json!(model);
             }
-            if let Some(effort) = self.mem.last_efforts.get(&provider) {
+            if let Some(effort) = self.mem.effort_for(&provider) {
                 out["effort"] = serde_json::json!(effort);
             }
             return out;
@@ -1200,7 +1394,7 @@ impl Draft<'_> {
         if let Some(model) = self.mem.last_models.get(&provider) {
             out["model"] = serde_json::json!(model);
         }
-        if let Some(effort) = self.mem.last_efforts.get(&provider) {
+        if let Some(effort) = self.mem.effort_for(&provider) {
             out["effort"] = serde_json::json!(effort);
         }
         out
@@ -1488,6 +1682,25 @@ mod tests {
     }
 
     #[test]
+    fn room_cards_keep_five_hour_usage_out_of_the_weekly_bar() {
+        let mut logins = with_pools();
+        logins.accounts[0].usage = Some(json!({
+            "blocked": false,
+            "windows": [{ "kind": "five_hour", "title": "5-hour", "remainingPercent": 25 }]
+        }));
+        let now = FixedOffset::east_opt(0)
+            .unwrap()
+            .timestamp_millis_opt(0)
+            .unwrap();
+        let cards =
+            draft(&logins, &NewThreadPicks::default(), &Remembered::default()).room_cards(&now);
+        let card = cards.iter().find(|c| c.id == "claude-main").unwrap();
+        assert_eq!(card.five_hour, Some(0.25));
+        assert_eq!(card.fraction, Some(0.25));
+        assert_eq!(card.weekly, None);
+    }
+
+    #[test]
     fn room_cards_are_the_pools_logins_with_usage() {
         let l = with_pools();
         let (picks, mem) = (NewThreadPicks::default(), Remembered::default());
@@ -1510,10 +1723,42 @@ mod tests {
         );
         assert_eq!(cards[1].look, RoomLook::Low);
         assert_eq!(cards[0].fraction, Some(0.52));
+        assert_eq!(cards[0].provider, "claude");
+        assert_eq!(cards[0].five_hour, Some(0.52));
+        assert_eq!(cards[0].weekly, Some(0.67));
         assert_eq!(
             cards[0].tooltip,
             "alex@home.example: 5-hour 52% left, Weekly 67% left, resets 6 pm."
         );
+        let groups = draft(&l, &picks, &mem).pool_room_groups(&now);
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].active);
+        assert_eq!(groups[0].cards.len(), 2);
+        assert!(!groups[1].active);
+    }
+
+    #[test]
+    fn narrow_pool_rows_keep_the_pin_visible_and_account_for_every_login() {
+        let l = no_pools();
+        let picks = NewThreadPicks {
+            account: Some("codex-main".into()),
+            ..Default::default()
+        };
+        let now = FixedOffset::east_opt(0)
+            .unwrap()
+            .timestamp_millis_opt(0)
+            .unwrap();
+        let mut group = draft(&l, &picks, &Remembered::default())
+            .pool_room_groups(&now)
+            .remove(0);
+        assert!(group.take_overflow(636.).is_empty());
+        let hidden = group.take_overflow(220.);
+        assert_eq!(group.cards.len(), 2);
+        assert!(group.cards.iter().any(|c| c.selected));
+        assert_eq!(hidden.len(), 2);
+        assert!(hidden.iter().all(|c| !c.selected));
+        assert_eq!(group.take_overflow(52.).len(), 2);
+        assert!(group.cards.is_empty());
     }
 
     #[test]
@@ -1635,6 +1880,42 @@ mod tests {
     }
 
     #[test]
+    fn backups_do_not_become_automatic_new_thread_defaults() {
+        let mut l = with_pools();
+        let mut pool = l.pool("claude").unwrap().clone();
+        pool.backup.insert("claude-main".into(), true);
+        assert_eq!(
+            pick_login(&pool, &l.accounts, "claude", Some("claude-main"), 0).as_deref(),
+            Some("claude-3")
+        );
+        l.accounts
+            .iter_mut()
+            .find(|a| a.id == "claude-3")
+            .unwrap()
+            .usage = Some(usage(0., 0.));
+        assert_eq!(
+            pick_login(&pool, &l.accounts, "claude", None, 0).as_deref(),
+            Some("claude-main")
+        );
+        pool.account_ids = vec!["claude-main".into(), "codex-main".into()];
+        let picks = NewThreadPicks::default();
+        let mut mem = Remembered::default();
+        mem.last_pool_providers
+            .insert(pool.id.clone(), "claude".into());
+        assert_eq!(draft(&l, &picks, &mem).provider_in(&pool), "codex");
+        let picks = NewThreadPicks {
+            provider: Some("claude".into()),
+            ..Default::default()
+        };
+        assert_eq!(draft(&l, &picks, &mem).provider_in(&pool), "claude");
+        pool.backup.insert("codex-main".into(), true);
+        assert_eq!(
+            draft(&l, &NewThreadPicks::default(), &mem).provider_in(&pool),
+            "claude"
+        );
+    }
+
+    #[test]
     fn pick_login_keeps_the_current_one_while_it_has_room() {
         let l = with_pools();
         let pool = l.pool("claude").unwrap();
@@ -1662,6 +1943,45 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_kept_pool_isnt_carried_to_other_folders() {
+        let l = with_pools();
+        let home = "/Users/alex";
+        let elsewhere = "/Users/alex/code/misc";
+        assert_eq!(
+            new_thread_pool(&l.pools, None, elsewhere, home, Some("work"), Some("work")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            new_thread_pool(&l.pools, Some("work"), elsewhere, home, None, None).as_deref(),
+            Some("work"),
+            "picking it for a draft still works"
+        );
+        assert_eq!(
+            new_thread_pool(
+                &l.pools,
+                None,
+                "/Users/alex/dev/work/x",
+                home,
+                Some("claude"),
+                None
+            )
+            .as_deref(),
+            Some("work")
+        );
+        let mut mem = Remembered::default();
+        mem.used_pool("claude", false, Some("claude"));
+        mem.used_pool("work", true, Some("codex"));
+        assert_eq!(mem.last_pool.as_deref(), Some("claude"));
+        assert_eq!(
+            mem.last_pool_providers.get("work").map(String::as_str),
+            Some("codex")
+        );
+        let picks = NewThreadPicks::default();
+        mem.last_pool = Some("work".into());
+        assert_eq!(draft(&l, &picks, &mem).pool_id().as_deref(), Some("claude"));
+    }
+
+    #[test]
     fn new_thread_pool_order() {
         let l = with_pools();
         assert_eq!(
@@ -1672,15 +1992,48 @@ mod tests {
             new_thread_pool(&l.pools, Some("gone"), "/x", "/h", Some("claude"), None).as_deref(),
             Some("claude")
         );
+        let mut pools = l.pools.clone();
+        pools.push(Pool {
+            id: "codex".into(),
+            ..Default::default()
+        });
         assert_eq!(
-            new_thread_pool(&l.pools, None, "/x", "/h", Some("gone"), Some("work")).as_deref(),
-            Some("work")
+            new_thread_pool(&pools, None, "/x", "/h", Some("gone"), Some("codex")).as_deref(),
+            Some("codex")
         );
         assert_eq!(
             new_thread_pool(&l.pools, None, "/x", "/h", None, None).as_deref(),
             Some("claude")
         );
+        let work_first: Vec<Pool> = l.pools.iter().rev().cloned().collect();
+        assert_eq!(
+            new_thread_pool(&work_first, None, "/x", "/h", None, None).as_deref(),
+            Some("claude"),
+            "the first pool not kept for certain folders"
+        );
+        let all_kept = vec![work_first[0].clone()];
+        assert_eq!(
+            new_thread_pool(&all_kept, None, "/x", "/h", None, Some("work")).as_deref(),
+            Some("work"),
+            "with every pool kept for folders, the runner's word"
+        );
         assert_eq!(new_thread_pool(&[], None, "/x", "/h", None, None), None);
+    }
+
+    #[test]
+    fn persistent_mode_never_changes_the_new_thread_effort() {
+        let l = with_pools();
+        let mut mem = Remembered::default();
+        mem.set_effort("codex", Some("xhigh"));
+        mem.set_effort("codex", Some("persistent"));
+        let picks = NewThreadPicks {
+            account: Some("codex-main".into()),
+            ..Default::default()
+        };
+        let params = draft(&l, &picks, &mem).create_params("hello", vec![], false);
+        assert_eq!(params["effort"], "xhigh");
+        assert!(params.get("persistentOnce").is_none());
+        assert_eq!(mem.effort_for("codex").as_deref(), Some("xhigh"));
     }
 
     #[test]
@@ -1821,6 +2174,23 @@ mod tests {
         );
         assert_eq!(
             reset_time(&tz.with_ymd_and_hms(2026, 11, 20, 13, 0, 0).unwrap(), &now),
+            "20 Nov"
+        );
+        assert_eq!(reset_day(&now, &now), "now");
+        assert_eq!(
+            reset_day(&tz.with_ymd_and_hms(2026, 11, 9, 13, 40, 0).unwrap(), &now),
+            "1:40 pm"
+        );
+        assert_eq!(
+            reset_day(&tz.with_ymd_and_hms(2026, 11, 10, 13, 0, 0).unwrap(), &now),
+            "tomorrow"
+        );
+        assert_eq!(
+            reset_day(&tz.with_ymd_and_hms(2026, 11, 12, 13, 0, 0).unwrap(), &now),
+            "Thu"
+        );
+        assert_eq!(
+            reset_day(&tz.with_ymd_and_hms(2026, 11, 20, 13, 0, 0).unwrap(), &now),
             "20 Nov"
         );
     }

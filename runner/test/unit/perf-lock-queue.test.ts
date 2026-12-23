@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { helper, pause, until, host } from '../helpers/perf-lock-harness.ts';
+import { root, within, helper, pause, until, host, born, readPid, assertStopped } from '../helpers/perf-lock-harness.ts';
 import { test, type TestContext } from 'node:test';
 
 test('queued remote copies and targets stay marked in use before the host locks are acquired', async (t) => {
@@ -50,8 +50,8 @@ test('a successful shell command cannot leave background work holding the host a
   const pidfile = path.join(h.home, 'background.pid');
   const run = h.run(['sh', '-c', 'sleep 60 & echo $! > "$1"', 'sh', pidfile]);
   assert.equal(await run.done, 0, run.output);
-  const pid = Number(fs.readFileSync(pidfile, 'utf8'));
-  assert.throws(() => process.kill(pid, 0));
+  const pid = readPid(pidfile);
+  assertStopped(pid, undefined, 'background work survived unlock');
 });
 
 test('a Desk client finishing early cannot release locks while its GUI workload lives', async (t) => {
@@ -59,15 +59,16 @@ test('a Desk client finishing early cannot release locks while its GUI workload 
   const bin = path.join(h.home, '.local/bin');
   const appPid = path.join(h.home, 'app.pid');
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(bin, 'desk'), '#!/bin/bash\nbash -c "$1" >"$HOME/desk.log" 2>&1 </dev/null &\nfor i in {1..100}; do [ ! -f "$HOME/app.pid" ] || exit 0; sleep .02; done\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'desk'), '#!/bin/bash\nbash -c "$1" >"$HOME/desk.log" 2>&1 </dev/null &\nchild=$!\nwhile [ ! -s "$HOME/app.pid" ] && kill -0 "$child" 2>/dev/null; do sleep .05; done\n[ -s "$HOME/app.pid" ]\n', { mode: 0o755 });
   const first = h.run(['sh', '-c', 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done', 'sh', appPid], {}, path.join(h.home, 'desk.pid'));
-  await until(() => fs.existsSync(appPid), 'GUI workload did not start');
-  const pid = Number(fs.readFileSync(appPid, 'utf8'));
+  await until(() => readPid(appPid) > 1, 'GUI workload did not start');
+  const pid = readPid(appPid);
+  const firstBorn = born(String(pid));
   const next = h.run(['true']);
   await until(() => next.output.includes('Waiting'), 'early Desk client exit released the turn');
   assert.equal(await first.done, 0, first.output);
   assert.equal(await next.done, 0, next.output);
-  assert.throws(() => process.kill(pid, 0));
+  assertStopped(pid, firstBorn, 'GUI workload survived unlock');
 });
 
 // 18 Nov: perl --child sat under Desk Runner for 41 minutes, never reaching
@@ -89,13 +90,17 @@ test('a Desk run held up before its command still stops when the ssh goes', asyn
   fs.writeFileSync(path.join(stall, 'perl'), `#!/bin/bash\nif [ "\${2:-}" = --child ]; then echo $$ >"$HOME/stalled.pid"; exec sleep 600; fi\nexec /usr/bin/perl "$@"\n`, { mode: 0o755 });
   const pidfile = path.join(h.home, 'desk.pid');
   const run = h.run(['sh', '-c', 'echo never', 'sh'], {}, pidfile);
-  await until(() => fs.existsSync(stalled), 'the desk line did not start');
-  const pid = Number(fs.readFileSync(stalled, 'utf8'));
-  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch {} });
+  await until(() => readPid(stalled) > 1, 'the desk line did not start');
+  const pid = readPid(stalled);
+  const firstBorn = born(String(pid));
+  t.after(() => { if (pid > 1 && (!firstBorn || born(String(pid)) === firstBorn)) { try { process.kill(pid, 'SIGKILL'); } catch {} } });
   assert.equal(fs.readFileSync(pidfile, 'utf8').trim(), String(pid));
   run.stdin!.end();
   await run.done;
-  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 'the held-up desk run outlived its ssh');
+  await until(() => {
+    const state = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' }).stdout.trim();
+    return !state || state.startsWith('Z') || (Boolean(firstBorn) && born(String(pid)) !== firstBorn);
+  }, 'the held-up desk run outlived its ssh');
   assert.doesNotMatch(run.output, /never/);
 });
 
@@ -257,6 +262,50 @@ test('an update build joins a shared host without queueing, and defers when it w
   assert.equal(await a.done, 0);
   assert.equal(await b.done, 0);
 });
+
+// A film queues from Desk Runner with stdin closed. Its stage never starts
+// in this test: there is no go file, and the stand-in is /usr/bin/true.
+for (const cancel of [false, true]) {
+  test(`a queued film keeps later builds out until it ${cancel ? 'is cancelled' : 'has filmed'}`, async (t) => {
+    const { h, build, end } = builds(t, 2);
+    const a = build('a');
+    await until(() => a.output.includes('a started'), 'a did not start');
+    const film = spawn('perl', [path.join(root, 'desktop/scripts/film/hold.pl'), h.home, '/usr/bin/true', '1600x1000'], { env: h.env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const done = new Promise((resolve) => film.on('exit', resolve));
+    const note = path.join(h.home, '.cache/threadbear-perf.lock.waiting', String(film.pid));
+    const locked = () => fs.existsSync(path.join(h.home, 'locked'));
+    try {
+      await until(() => (fs.existsSync(note) && fs.statSync(note).size > 0) || film.exitCode !== null, 'film did not queue');
+      assert.equal(film.exitCode, null);
+      assert.match(fs.readFileSync(note, 'utf8'), /\ngate\n/);
+      if (!cancel) {
+        // The updater still goes first while a film waits on the first build.
+        const updater = h.run(['true'], { THREADBEAR_PERF_LOCK_FIRST: '1' }, undefined, false, path.join(h.home, 'build.pl'));
+        assert.equal(await within(updater.done, 'film blocked the updater'), 0, updater.output);
+        const gate = path.join(h.home, '.cache/threadbear-check/gate');
+        await until(() => spawnSync('perl', ['-MFcntl=:flock', '-e', 'open(my $f, ">>", $ARGV[0]) or die $!; exit(flock($f, LOCK_EX|LOCK_NB) ? 0 : 1)', gate]).status === 1, 'film did not return to the gate');
+      }
+      const b = build('b');
+      await until(() => /Waiting for|b started/.test(b.output), 'b did not reach the queue');
+      assert.doesNotMatch(b.output, /b started/, 'b jumped ahead of the film');
+      if (!cancel) {
+        end('a');
+        await until(locked, 'film did not take its turn');
+        assert.doesNotMatch(b.output, /b started/);
+        assert.ok(!fs.existsSync(note));
+      }
+      fs.writeFileSync(path.join(h.home, 'stage.stop'), '');
+      assert.equal(await within(done, 'film did not stop'), cancel ? 130 : 0);
+      assert.ok(!fs.existsSync(note));
+      assert.ok(!locked());
+      await until(() => b.output.includes('b started'), 'b stayed blocked after the film stopped');
+      end('a'); end('b');
+      for (const r of [a, b]) assert.equal(await r.done, 0, r.output);
+    } finally {
+      if (film.exitCode === null) film.kill();
+    }
+  });
+}
 
 test("a measurement from an older perf-lock.pl, waiting without the gate, still goes before new builds", async (t) => {
   // Its note has no "gate" line: it waits on the perf lock itself.

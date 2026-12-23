@@ -398,9 +398,13 @@ impl SidePane {
             PanelItem::set_switch(items, &toggle_id, on);
         }
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "panels.toggle",
+            json!({ "threadId": thread_id, "panelId": panel_id, "toggleId": toggle_id, "on": on }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "panels.toggle", json!({ "threadId": thread_id, "panelId": panel_id, "toggleId": toggle_id, "on": on })).await;
+            let res = going.await;
             this.update(cx, |t, cx| {
                 t.panels.switching.remove(&pending);
                 match res {
@@ -410,7 +414,12 @@ impl SidePane {
                         t.panels.renders.insert(key, render);
                     }
                     Err(e) => {
-                        if let Some(items) = t.panels.renders.get_mut(&key).and_then(|r| r.items.as_mut()) {
+                        if let Some(items) = t
+                            .panels
+                            .renders
+                            .get_mut(&key)
+                            .and_then(|r| r.items.as_mut())
+                        {
                             PanelItem::set_switch(items, &toggle_id, !on);
                         }
                         t.note_error(e.message, cx);
@@ -857,7 +866,7 @@ impl SidePane {
             } else if patch.source == "claude" {
                 "Let this folder's Claude Code hooks, status line and MCP servers run on your Mac, and its environment settings (which can change where Claude sends your messages) and permission rules apply, from your next message. Open the files below to read them first."
             } else {
-                "Load this patch and let its code run on your Mac from now on. Open the file below to read it first."
+                "Trust this repo's patches: they load and run on your Mac from now on, and so do later versions your edits or a pull bring, like an installed extension. Open the files below to read them first."
             };
             let trust_patch = patch.clone();
             let thread_id = thread.id.clone();
@@ -1060,18 +1069,17 @@ impl SidePane {
         let keys: Vec<String> = files.iter().map(|(f, h)| trust_key(f, h)).collect();
         self.panels.trusting.extend(keys.iter().cloned());
         cx.notify();
-        let client = self.client.clone();
         let list: Vec<Value> = files
             .iter()
             .map(|(f, h)| json!({ "file": f, "hash": h }))
             .collect();
+        let going = crate::call_action(
+            self.client.clone(),
+            "patches.trust",
+            json!({ "threadId": thread_id, "files": list }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(
-                client,
-                "patches.trust",
-                json!({ "threadId": thread_id, "files": list }),
-            )
-            .await;
+            let res = going.await;
             let failed = res.err().map(|e| e.message);
             if failed.is_none() {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
@@ -1110,15 +1118,14 @@ impl SidePane {
             return;
         }
         cx.notify();
-        let (client, action_id, title) =
-            (self.client.clone(), action.id.clone(), action.title.clone());
+        let title = action.title.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "actions.run",
+            json!({ "threadId": thread_id, "actionId": action.id }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(
-                client,
-                "actions.run",
-                json!({ "threadId": thread_id, "actionId": action_id }),
-            )
-            .await;
+            let res = going.await;
             this.update(cx, |t, cx| {
                 t.panels.running.remove(&key);
                 if let Err(e) = res {
@@ -1755,7 +1762,7 @@ fn trust_tip(waiting: &[PatchInfo]) -> String {
     if waiting.iter().any(|p| p.source == "claude") {
         "This folder has Claude Code hooks, environment settings or patch files that haven't been used, because you haven't trusted them yet. Each can run code on your Mac. Open Patches to read and trust them".to_owned()
     } else {
-        "This folder has patch files that haven't run, because you haven't trusted them yet. A patch is code that runs on your Mac. Open Patches to read and trust them".to_owned()
+        "This repo has patch files that haven't run, because you haven't trusted its patches yet. A patch is code that runs on your Mac. Open Patches to read them and trust the repo".to_owned()
     }
 }
 
@@ -1767,7 +1774,7 @@ fn project_badge_face(mark: crate::patch_icons::ProjectMark, p: Palette) -> AnyE
             ..
         }) => {
             let letter = mark.letter.clone();
-            img(crate::fit_picture::icon_source(&path))
+            img(crate::fit_picture::icon_source(&path, Some(14.)))
                 .size(px(14.))
                 .rounded(px(3.))
                 .object_fit(ObjectFit::Contain)

@@ -113,3 +113,33 @@ test('a create that fails after taking the spare stops it', () => {
   assert.throws(() => h.runner.create({ text: 'hi', cwd: path.join(h.work, 'gone'), warmId }));
   assert.equal(spare.killed, true);
 });
+
+// Daybreak finding 224: a thread another thread starts on a warm CLI keeps
+// its creator's ceiling on its first message, as a cold start does.
+test("a warm-started thread another thread asked for holds its first message to that thread's access", async () => {
+  const h = setup();
+  const { thread: maker } = h.runner.create({ text: 'maker', cwd: h.work, permissionMode: 'auto' });
+  const { warmId } = h.runner.warm({ cwd: h.work, permissionMode: 'auto' }, 1);
+  const spare = h.adapter.last;
+  spare.init();
+  const { thread } = h.runner.create({ text: 'from the maker', cwd: h.work, permissionMode: 'auto', warmId, startedBy: { kind: 'thread', label: 'Agent', threadId: maker.id }, creatorMode: 'auto' });
+  assert.equal(thread.id, warmId);
+  assert.equal(h.store.load(thread.id)!.scheduleStartCeiling, 'auto');
+  const turn = h.runner.threads.get(thread.id)!.rt.turn!;
+  assert.equal(turn.ceilings?.get(turn.turnId), 'auto');
+});
+
+test('the starting Claude session has its exact spare ID when it requests shared tools', () => {
+  const h = setup();
+  const start = h.adapter.start.bind(h.adapter);
+  let duringStart: string | undefined;
+  h.adapter.start = (opts, sink) => {
+    duringStart = h.runner.startingSpareId;
+    return start(opts, sink);
+  };
+  const { warmId } = h.runner.warm({ cwd: h.work, permissionMode: 'full' }, 1);
+  assert.ok(warmId);
+  assert.equal(duringStart, warmId);
+  assert.equal(h.runner.startingSpareId, undefined);
+  h.runner.dropSpare();
+});

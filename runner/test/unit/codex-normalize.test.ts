@@ -19,7 +19,7 @@ import {
 import { fileContext, type NormalizerContext } from '../../src/adapters/context.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { checkEvent } from '../helpers/protocol-check.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import { TINY_PNG_B64, leaks, localNames, sanitizeRecords, toNdjson, type Rec } from '../../scripts/sanitize-codex-recording.ts';
 
@@ -147,6 +147,64 @@ test('text: deltas, one assistant.text, our turn answered, usage and context', (
   assert.equal(of(outs, 'session').length, 0);
   // account/updated gives the plan.
   assert.ok(of(outs, 'limits').some((l) => l.plan === 'Pro Lite' && l.windows.length === 0));
+});
+
+// A refused end_turn can leave a draft before the follow-up that supplies
+// its approval card. The apps fold words before the last tool result.
+test('a Codex draft stays after unfinished tools and partial progress at turn end', () => {
+  for (const stop of [false, true]) {
+    const n = new CodexNormalizer(env().ctx);
+    const outs = [
+      ...n.handle('turn/started', { turn: { id: 'u1' } }),
+      ...n.handle('item/agentMessage/delta', { itemId: 'progress', delta: 'Checking' }),
+      ...n.handle('item/started', { item: { type: 'dynamicToolCall', id: 'lookup', namespace: 'directory', tool: 'find' } }),
+      ...n.handle('item/started', { item: { type: 'agentMessage', id: 'draft', phase: 'final_answer' } }),
+      ...n.handle('item/agentMessage/delta', { itemId: 'draft', delta: 'Draft' }),
+      ...n.handle('item/completed', { item: { type: 'agentMessage', id: 'draft', phase: 'final_answer', text: 'Draft for approval' } }),
+      ...n.handle('item/started', { item: { type: 'reasoning', id: 'empty' } }),
+      ...(stop ? n.closeOpen('Stopped') : n.handle('turn/completed', { turn: { id: 'u1', status: 'completed' } })),
+    ];
+    assert.deepEqual(events(outs).map(e => [e.type, e.itemId]), [
+      ['tool.call', 'lookup'], ['assistant.text', 'progress'], ['tool.result', 'lookup'], ['assistant.text', 'draft'],
+    ]);
+    assert.equal(deltas(outs).some(d => d.itemId === 'draft'), false, 'a streamed row would be stuck before the last result');
+    assert.equal(events(outs).at(-1)?.text, 'Draft for approval');
+    assert.deepEqual(events(n.closeOpen('Stopped')), []);
+  }
+});
+
+test('commentary still streams while a Codex tool is open', () => {
+  const n = new CodexNormalizer(env().ctx);
+  n.handle('item/started', { item: { type: 'dynamicToolCall', id: 'lookup', namespace: 'directory', tool: 'find' } });
+  n.handle('item/started', { item: { type: 'agentMessage', id: 'status', phase: 'commentary' } });
+  const outs = n.handle('item/agentMessage/delta', { itemId: 'status', delta: 'Checking' });
+  assert.deepEqual(deltas(outs).map(d => d.text), ['Checking']);
+});
+
+test('a tool finishing during a held answer never streams just its tail', () => {
+  const n = new CodexNormalizer(env().ctx);
+  const tool = { type: 'dynamicToolCall', id: 'lookup', namespace: 'directory', tool: 'find' };
+  const outs = [
+    ...n.handle('item/started', { item: tool }),
+    ...n.handle('item/agentMessage/delta', { itemId: 'draft', delta: 'Draft' }),
+    ...n.handle('item/completed', { item: { ...tool, success: true, contentItems: [] } }),
+    ...n.handle('item/agentMessage/delta', { itemId: 'draft', delta: ' for approval' }),
+    ...n.handle('item/completed', { item: { type: 'agentMessage', id: 'draft', phase: 'final_answer', text: 'Draft for approval' } }),
+  ];
+  assert.deepEqual(deltas(outs), []);
+  assert.equal(events(outs).at(-1)?.text, 'Draft for approval');
+});
+
+test('a real tool completion after a Codex answer keeps its place', () => {
+  const n = new CodexNormalizer(env().ctx);
+  const tool = { type: 'dynamicToolCall', id: 'lookup', namespace: 'directory', tool: 'find' };
+  const outs = [
+    ...n.handle('item/started', { item: tool }),
+    ...n.handle('item/completed', { item: { type: 'agentMessage', id: 'draft', phase: 'final_answer', text: 'Draft' } }),
+    ...n.handle('item/completed', { item: { ...tool, success: true, contentItems: [] } }),
+    ...n.handle('turn/completed', { turn: { id: 'u1', status: 'completed' } }),
+  ];
+  assert.deepEqual(events(outs).map(e => e.type), ['tool.call', 'assistant.text', 'tool.result']);
 });
 
 test('command-and-add: the shell row, the add as a write with its diff, both results', () => {
@@ -540,11 +598,23 @@ test('errors: a retry noted once per turn; a usage-limit failure gets its errorK
   assert.deepEqual(events(outs).map((x) => x.text), ['Retrying: stream disconnected']);
   const [r] = results(outs);
   assert.deepEqual([r.outcome, r.error, r.errorKind], ['failed', 'You have hit your usage limit.', 'usageLimit']);
-  const kinds = ['contextWindowExceeded', 'unauthorized', { httpConnectionFailed: { httpStatusCode: 502 } }, { httpConnectionFailed: { httpStatusCode: null } }, { responseStreamDisconnected: {} }].map((info, i) => {
+  const kinds = [
+    { info: 'contextWindowExceeded', msg: 'x' },
+    { info: 'unauthorized', msg: 'x' },
+    { info: { httpConnectionFailed: { httpStatusCode: 502 } }, msg: 'x' },
+    { info: { httpConnectionFailed: { httpStatusCode: 401 } }, msg: 'x' },
+    { info: { httpConnectionFailed: { httpStatusCode: null } }, msg: 'x' },
+    { info: { responseStreamDisconnected: {} }, msg: 'x' },
+    { info: { responseStreamDisconnected: {} }, msg: 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.' },
+    { info: undefined, msg: 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.' },
+    { info: 'other', msg: 'API error: token_expired (401 Unauthorized)' },
+    { info: undefined, msg: 'Unauthorized' },
+    { info: undefined, msg: 'HTTP error 401' },
+  ].map(({ info, msg }, i) => {
     n.handle('turn/started', { threadId: 'th', turn: { id: `k${i}` } });
-    return results(n.handle('turn/completed', { threadId: 'th', turn: { id: `k${i}`, status: 'failed', error: { message: 'x', codexErrorInfo: info } } }))[0].errorKind;
+    return results(n.handle('turn/completed', { threadId: 'th', turn: { id: `k${i}`, status: 'failed', error: { message: msg, codexErrorInfo: info } } }))[0].errorKind;
   });
-  assert.deepEqual(kinds, ['contextWindow', 'auth', undefined, 'network', 'network']);
+  assert.deepEqual(kinds, ['contextWindow', 'auth', undefined, 'auth', 'network', 'network', 'auth', 'auth', 'auth', 'auth', 'auth']);
 });
 
 test('plan updates: steps and statuses, a new explanation noted', () => {

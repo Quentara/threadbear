@@ -7,14 +7,48 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Play } from './routes.ts';
+import type { LooseEnd } from '../../src/protocol.ts';
 import { makePng } from './png.ts';
-import { tmpDir } from './fakes.ts';
+import { tmpDir } from './tmp.ts';
 
 // shows: words each surface must show for it, which the parity run checks
 // on the website and the Mac app as well as taking their pictures.
 export type Scenario = { name: string; play: (p: Play) => void; shows: string[] };
 
+export const OPEN_PR: LooseEnd = {
+  kind: 'unmerged',
+  text: "PR #59 in components-submissions-directory isn't merged",
+  url: 'https://github.com/alex/components-submissions-directory/pull/59',
+  label: 'components-submissions-directory #59',
+  after: "isn't merged",
+};
+
 export const SCENARIOS: Scenario[] = [
+  {
+    name: 'an event watch shows its sleep note even without the desktop controls',
+    shows: ['Waiting for Alex to reply.'],
+    play: p => {
+      p.watchEmail();
+      p.say('Waiting for Alex to reply.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    // Each folds to one line until tapped: the schedule's name or the
+    // sending thread, then what the check found or the first sentence.
+    name: "a schedule's check and another thread's note fold to a line",
+    shows: ['Email doorbell', 'The live runner now has the doorbell.', 'Email inbox', 'Nothing here blocks you.'],
+    play: (p) => {
+      p.say('Watching the doorbell.');
+      p.endTurn({ needs: 'nothing' });
+      p.fromSchedule('[Scheduled: "Email doorbell", Every 5 minutes]\n\nCheck the doorbell is live. Then tell the inbox thread.\n\nIts check found this:\n\n```\nThe live runner now has the doorbell.\n```', 'doorbell');
+      p.say('The doorbell is live, and the inbox thread knows.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('[Sent by the agent in the thread "Email inbox" (a5be0d95)]\n\nNothing here blocks you. Two things from this side, as input:\n\n1. One field on the turn.\n2. A sandbox for outside events.');
+      p.say('Noted, nothing to change.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
   {
     name: 'a phone message goes before an old pile of reminders',
     shows: ['Park the work now.', 'The work is parked.', 'Latest check-in'],
@@ -56,6 +90,44 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Why a turn failed stays on its runner (relay.ts), so the other apps
+    // show only that it failed, as in 'a turn that failed'.
+    name: 'a message typed into a turn the agent stopped responding in is saved',
+    shows: ['Run the build.', 'Also check the logs.', 'Your stopped message and pictures are saved for your next message.', 'The last turn failed'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Run the build.');
+      p.send('Also check the logs.');
+      p.stalled('OpenCode stopped responding (20 minutes with no update), so the session was stopped. Send a message to continue.');
+    },
+  },
+  {
+    name: 'a turn stopped by a runner update',
+    shows: ['Use the canvas.', 'I saved your choice.'],
+    play: async (p) => {
+      p.endTurn({ needs: 'nothing' });
+      p.send('Use the canvas.');
+      p.say('I saved your choice.');
+      await p.stopForHandover();
+    },
+  },
+  {
+    name: 'a new question asked while a prior decision is still open',
+    shows: ['Which venue should I book?', 'What time works?', 'Town hall', 'Ten'],
+    play: (p) => {
+      const venue = { question: 'Which venue should I book?', options: [{ label: 'Town hall' }, { label: 'Not now' }] };
+      p.say('I can book the town hall.');
+      p.endTurn({ needs: 'you', asks: [venue] });
+      p.send('What about the time?');
+      p.say('Ten is available.');
+      p.endTurn({ needs: 'you', asks: [
+        { question: 'What time works?', options: [{ label: 'Ten' }, { label: 'Not now' }] },
+        venue,
+      ] });
+    },
+  },
+  {
     name: 'a message sent from the phone app',
     shows: ['The photo can wait until tomorrow.'],
     play: (p) => {
@@ -89,11 +161,40 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Its folder was deleted, and it carried on in the default folder by
+    // itself: every surface says so (Yukihiro Shinoda's fork, 29 Nov 2026).
+    name: 'a thread whose folder was deleted',
+    shows: ['Ready.', 'Moved to the default folder'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.folderDeleted();
+    },
+  },
+  {
     name: 'a decision card, with what each answer does and a pick',
     shows: ['Same thread or new?', 'One thread that moves', 'The old one is archived'],
     play: (p) => {
       p.say('Two ways to go.');
       p.endTurn({ needs: 'you', asks: [{ question: 'Same thread or new?', options: [{ label: 'Same', does: 'One thread that moves' }, { label: 'New', does: 'The old one is archived' }], suggested: 1 }] });
+    },
+  },
+  {
+    name: 'a rule the agent proposed, as an Add or Skip ask the runner wrote after its own',
+    shows: ['I proposed it as a rule.', 'Land it now?', 'Add this rule to your global rules: "- Always run the linter before landing."', 'Skip'],
+    play: (p) => {
+      p.proposeRule('- Always run the linter before landing.');
+      p.say('I proposed it as a rule.');
+      p.endTurn({ needs: 'you', asks: [{ question: 'Land it now?', options: [{ label: 'Land' }, { label: 'Wait' }] }] });
+    },
+  },
+  {
+    name: 'a rule the agent proposed in place of an old one, as a Replace or Skip ask with the change in parts',
+    shows: ['I proposed the new Slack rule.', 'Replace this rule in your global rules: "- Run slack-read for Slack." with: "- For Slack, use the connector first."', 'Replace', 'Skip'],
+    play: (p) => {
+      p.proposeRule('- For Slack, use the connector first.', ['- Run slack-read for Slack.']);
+      p.say('I proposed the new Slack rule.');
+      p.endTurn({ needs: 'nothing' });
     },
   },
   {
@@ -126,6 +227,27 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Each row's why, the muted line under it (weekly step back, 21 Dec
+    // 2026), and a bare string from a session on the older schema beside it.
+    name: 'a done card with follow-ups and why each is suggested',
+    shows: ['Fixed the jump.', 'Ship the iPhone build with the fix', 'Fixed on the Mac; the phone still runs last week\'s build'],
+    play: (p) => {
+      p.say('Fixed the jump.');
+      p.endTurn({ needs: 'nothing', next: [{ text: 'Ship the iPhone build with the fix', why: 'Fixed on the Mac; the phone still runs last week\'s build' }, 'Look at the website too'] });
+    },
+  },
+  {
+    // The row's ⋯ menu's "Start it in a new thread" (21 Dec 2026): the card
+    // stays as it was, and a note says a thread was started from it.
+    name: 'a done card whose follow-up was started in a new thread',
+    shows: ['Fixed the jump.', 'Ship the iPhone build with the fix', 'Started a new thread from a follow-up'],
+    play: async (p) => {
+      p.say('Fixed the jump.');
+      p.endTurn({ needs: 'nothing', next: [{ text: 'Ship the iPhone build with the fix', why: "Fixed on the Mac; the phone still runs last week's build" }, 'Look at the website too'] });
+      await p.carryOn(0, 'Ship the iPhone build with the fix');
+    },
+  },
+  {
     name: 'a done card with pick-one follow-ups and a recommendation',
     shows: ['Ready for the next move.', 'Ship the quick fix now', 'Refactor the store first'],
     play: (p) => {
@@ -145,10 +267,24 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // An open PR it pushed (17 Dec 2026): the Mac draws its label as a chip
+    // opening its url, then its after; the phone, the website and another
+    // Mac show its text, as Convex keeps only that.
+    name: 'a done card with an open PR to merge',
+    shows: ['Opened the PR.', 'Still open', 'components-submissions-directory', "isn't merged"],
+    play: (p) => {
+      p.openPr(OPEN_PR);
+      p.say('Opened the PR.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
     // Review by another lab (runner/lab-review.ts): the turn that answered
     // the reviewer's findings carries the ledger to its done card.
     name: "a done card with another lab's review findings and what was done about each",
-    shows: ['Fixed the refresh bug.', 'Drops the session on refresh.', 'Logs the token.'],
+    // All surfaces initially fold the findings behind this heading. The route
+    // scenario test checks that the full ledger survives for expansion.
+    shows: ['Fixed the refresh bug.', 'Reviewed by Codex: all answered'],
     play: (p) => {
       p.reviewed({
         reviewer: 'Codex (codex-1)', independent: true, rounds: 1, threadId: 'review-1', passed: false,
@@ -159,6 +295,15 @@ export const SCENARIOS: Scenario[] = [
       });
       p.say('Fixed the refresh bug.');
       p.endTurn({ needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }, { id: 2, outcome: 'disputed', note: 'It logs a hash.' }] });
+    },
+  },
+  {
+    name: 'a review that finished without a verdict',
+    shows: ['The reviewer gave no verdict.', 'Not reviewed · No verdict received'],
+    play: (p) => {
+      p.reviewed({ reviewer: 'Codex', independent: true, rounds: 1, threadId: 'review-1', passed: false, unstructured: true, findings: [] });
+      p.say('The reviewer gave no verdict.');
+      p.endTurn({ needs: 'nothing' });
     },
   },
   {
@@ -200,6 +345,23 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Careful mode (runner/outside.ts): the notes that an email holds the
+    // thread back and that Alex's message lifted it show everywhere, as they
+    // say why its agent asked before sending.
+    name: 'an email passed to a thread holds it back until Alex writes',
+    shows: ['An email started this', 'I drafted a reply to Peter.', "You've written here"],
+    play: (p) => {
+      p.say('Asked Peter which voting rules he wants.');
+      p.endTurn({ needs: 'nothing' });
+      p.emailPassed('---- Email ----\nFrom: Peter <pb@example.com>\nSubject: Calendar voting\n\nEveryone picks their top three.');
+      p.say('I drafted a reply to Peter.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Send it');
+      p.say('Sent.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
     name: 'a reply with no card',
     shows: ['Just an answer.'],
     play: (p) => {
@@ -219,6 +381,31 @@ export const SCENARIOS: Scenario[] = [
       p.send("Send it\n\nI edited your draft. Use my version below exactly as it is, not yours:\n\n```email\nHi Geoff,\n\nI don't think it came through. Can you send it again please?\n```");
       p.say('Sent your version.');
       p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    // /council (experiment `council`): the runner writes the answer into
+    // the thread as a reply, in a turn of its own with no CLI, and ends
+    // that turn with a card of its own: what the thread's agent does with
+    // the answer is the user's pick.
+    name: "a council's answer arrives as a reply the runner wrote, with a card under it",
+    shows: ["Council's answer", 'Answer A is the base.', 'Write the plan', 'Test the disputed point'],
+    play: (p) => {
+      p.say('Two ways to do it.');
+      p.endTurn({ needs: 'nothing' });
+      p.councilAnswered('### Decision\nAnswer A is the base.\n\n### Dissent\nB would keep the index on the phone.');
+    },
+  },
+  {
+    // While a council runs, every app draws its stage bar from the thread's
+    // row (ThreadSummary.council): the stage it's at, a line per model, and
+    // Finish now and Stop (Mike, 20 Dec 2026).
+    name: "a running council's stage bar shows where it is and what each model is doing",
+    shows: ['Measuring', 'Codex answered', 'Grok running Evidence 1', 'Finish now'],
+    play: (p) => {
+      p.say('Asking the council.');
+      p.endTurn({ needs: 'nothing' });
+      p.councilMeasuring();
     },
   },
   {

@@ -8,16 +8,25 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { pathToFileURL } from 'node:url';
+import { tmpDir } from '../helpers/tmp.ts';
+import { backendRepo } from '../helpers/backend-repo.ts';
 import { skipOnWindows } from '../helpers/platform.ts';
 
-const repo = path.resolve(import.meta.dirname, '../../..');
-const script = path.join(repo, 'runner/scripts/deploy-backend.mjs');
+const script = path.join(import.meta.dirname, '../../scripts/deploy-backend.mjs');
+const repo = backendRepo();
+// The paths each deploy's tree is made of, as the deploy has them.
+const { FUNCTION_PATHS, SITE_PATHS } = (await import(pathToFileURL(path.join(import.meta.dirname, '../../scripts/backend-snapshot.mjs')).href)) as { FUNCTION_PATHS: string[]; SITE_PATHS: string[] };
 
-// The same hashes the script compares (its treeOf).
-function treeOf(paths: string[]): string {
-  const out = spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', ...paths], { encoding: 'utf8' }).stdout;
+// The same hashes the script compares (its treeOf), from its own lists.
+function joinHashes(out: string): string {
   return out.split('\n').filter(Boolean).map((l) => l.split(/\s+/)[2]).join('+');
+}
+function functionsTree(): string {
+  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', ...FUNCTION_PATHS], { encoding: 'utf8' }).stdout);
+}
+function siteTree(): string {
+  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', ...SITE_PATHS], { encoding: 'utf8' }).stdout);
 }
 
 test('a second backend deploy waits for the first, then has nothing left to do', skipOnWindows("deploy-backend.mjs keeps two deploys apart with lockf or flock, which Windows doesn't have; it deploys Mike's own Convex backend"), async () => {
@@ -27,8 +36,8 @@ test('a second backend deploy waits for the first, then has nothing left to do',
   fs.writeFileSync(path.join(home, 'secrets', 'convex-deploy.env'), 'CONVEX_DEPLOY_KEY=prod:no-such-deploy-000|x\n');
   fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ sync: { url: 'https://no-such-deploy-000.example.invalid' } }));
   const done = {
-    functions: { tree: treeOf(['convex', 'convex.json', 'package.json', 'package-lock.json', 'vendor']) },
-    site: { tree: treeOf(['web', 'package.json', 'package-lock.json', 'vendor']) },
+    functions: { tree: functionsTree() },
+    site: { tree: siteTree() },
   };
   // The first deploy: holds the kernel lock the script takes, says so with
   // a ready file, and once told to (the second has said it's waiting)

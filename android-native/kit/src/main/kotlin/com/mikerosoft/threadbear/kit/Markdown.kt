@@ -65,6 +65,7 @@ sealed class MarkdownBlock {
     companion object {
         /** Past this a fence stays code (Pele refuses more itself). */
         const val MAX_RICH_SOURCE = 50_000
+        const val MAX_RICH_BLOCKS = 4
 
         /**
          * Quotes nest this deep at most; a `>` past it is words. Each level
@@ -94,7 +95,15 @@ sealed class MarkdownBlock {
         const val MAX_PICTURES = 10
 
         fun parse(text: String): List<MarkdownBlock> =
-            capPictures(parse(text, 0, Cells(MAX_TABLE_CELLS)), Cells(MAX_PICTURES))
+            capRich(capPictures(parse(text, 0, Cells(MAX_TABLE_CELLS)), Cells(MAX_PICTURES)), Cells(MAX_RICH_BLOCKS))
+
+        internal fun capRich(blocks: List<MarkdownBlock>, left: Cells): List<MarkdownBlock> = blocks.map { block ->
+            when (block) {
+                is Rich -> if (left.left > 0) block.also { left.left-- } else Code(block.source, block.kind.wire)
+                is Quote -> Quote(capRich(block.blocks, left))
+                else -> block
+            }
+        }
 
         /** The first `left` pictures in reading order, quotes included, stay pictures; the rest become words. */
         internal fun capPictures(blocks: List<MarkdownBlock>, left: Cells): List<MarkdownBlock> = blocks.map { block ->
@@ -213,6 +222,15 @@ private class MarkdownParser(
     val listIndents = mutableListOf<Int>()
     /** A wrapped line belongs to the list item above it, until a blank line. */
     var lastWasListItem = false
+    /** The words of the list item at [growingAt] while wrapped lines are added to it. */
+    var growing: StringBuilder? = null
+    var growingAt = -1
+
+    fun putBackItem() {
+        val text = growing ?: return
+        growing = null
+        (blocks.getOrNull(growingAt) as? MarkdownBlock.ListItem)?.let { blocks[growingAt] = it.copy(text = text.toString()) }
+    }
 
     fun run(): List<MarkdownBlock> {
         while (i < lines.size) {
@@ -321,7 +339,15 @@ private class MarkdownParser(
             if (last is MarkdownBlock.ListItem && paragraph.isEmpty() && (lastWasListItem || indent >= 2)) {
                 val joiner = if (lastWasListItem) " " else "\n\n"
                 val (words, images) = wordsAndImages(line)
-                if (words.isNotEmpty()) blocks[blocks.size - 1] = last.copy(text = last.text + joiner + words)
+                if (words.isNotEmpty()) {
+                    // Added to in place and put back once it's done: a new string
+                    // for every wrapped line copied it all each time, quadratic on
+                    // a long item (as MarkdownBlocks.swift, 7 Nov 2026).
+                    val at = blocks.size - 1
+                    val text = growing?.takeIf { growingAt == at } ?: run { putBackItem(); StringBuilder(last.text).also { growing = it; growingAt = at } }
+                    text.append(joiner).append(words)
+                }
+                if (images.isNotEmpty()) putBackItem()
                 blocks += images
                 lastWasListItem = true
                 i++
@@ -332,6 +358,7 @@ private class MarkdownParser(
             i++
         }
         flush()
+        putBackItem()
         return blocks
     }
 

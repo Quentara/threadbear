@@ -115,7 +115,7 @@ type OpenTool = {
 };
 
 // Streamed text with no completed item yet.
-type OpenText = { type: 'assistant.text' | 'reasoning'; text: string; parts: number };
+type OpenText = { type: 'assistant.text' | 'reasoning'; text: string; parts: number; holdDeltas?: boolean };
 
 type Totals = {
   totalTokens: number;
@@ -142,6 +142,10 @@ export class CodexNormalizer {
   private turnId?: string; // the Codex turn running now, ours or its own
   private open = new Map<string, OpenTool>();
   private texts = new Map<string, OpenText>();
+  // A final answer can arrive with older tools or partial text still open.
+  // Their synthetic completions must precede the answer, or the apps fold
+  // the draft into work when Codex supplies its card on a follow-up turn.
+  private pendingAnswers: AdapterOutput[] = [];
   // Commands still running after the turn that started them completed
   // (Codex yielded with them going), and subagents likewise.
   private background = new Map<string, OpenTool>();
@@ -230,6 +234,7 @@ export class CodexNormalizer {
     }
     this.open.clear();
     this.background.clear();
+    this.flushAnswers(out);
     if (hadBackground) out.push({ kind: 'tasks', tasks: [] });
     this.turnId = undefined;
     return out;
@@ -249,6 +254,7 @@ export class CodexNormalizer {
       this.child(method, p, from.childThreadId, out);
       return out;
     }
+    if (method === 'turn/started' || (method === 'item/started' && p.item?.type === 'userMessage')) this.flushAnswers(out);
     switch (method) {
       case 'turn/started':
         this.turnStarted(p, out);
@@ -339,6 +345,11 @@ export class CodexNormalizer {
         }
         break;
     }
+    // A genuine new step or result keeps its original place. Only
+    // synthetic cleanup at turn end moves ahead of the answer.
+    if (this.pendingAnswers.length && out.some(o => o.kind === 'event' && (o.event.type === 'tool.call' || o.event.type === 'tool.result'))) {
+      return this.pendingAnswers.splice(0).concat(out);
+    }
     return out;
   }
 
@@ -359,6 +370,7 @@ export class CodexNormalizer {
   private turnStarted(p: AnyMsg, out: AdapterOutput[]): void {
     const id = typeof p.turn?.id === 'string' ? p.turn.id : undefined;
     if (!id) return;
+    if (this.turnId !== id) this.ctx.beginTurn?.();
     if (!this.ours.has(id)) {
       if (this.pending) {
         this.ours.set(id, this.pending.runnerId);
@@ -395,6 +407,7 @@ export class CodexNormalizer {
     }
     this.open.clear();
     if (tasksChanged) out.push(this.tasks());
+    this.flushAnswers(out);
 
     const id = typeof turn.id === 'string' ? turn.id : this.turnId;
     const own = !id || !this.ours.has(id);
@@ -412,7 +425,7 @@ export class CodexNormalizer {
     if (usage) r.usage = usage;
     if (r.outcome === 'failed') {
       r.error = errorText(turn.error?.message) || this.turnError || 'The turn failed.';
-      const kind = errorKind(turn.error?.codexErrorInfo);
+      const kind = errorKind(turn.error?.codexErrorInfo, r.error);
       if (kind) r.errorKind = kind;
     }
     out.push({ kind: 'result', result: r });
@@ -484,6 +497,12 @@ export class CodexNormalizer {
     const t = this.texts.get(itemId) ?? { type, text: '', parts: 0 };
     t.text += text;
     this.texts.set(itemId, t);
+    // The live app fixes a row's position on its first delta. Keep text
+    // local while an unfinished tool could still need a synthetic result.
+    // Decide once per item, so a tool finishing mid-sentence can't leave
+    // the live app showing only the second half of a message.
+    t.holdDeltas ??= type === 'assistant.text' && this.hasUnfinishedTool();
+    if (t.holdDeltas) return;
     out.push({ kind: 'delta', delta: { type: type === 'assistant.text' ? 'assistant.text.delta' : 'reasoning.delta', itemId, text } });
   }
 
@@ -497,6 +516,18 @@ export class CodexNormalizer {
     this.texts.clear();
   }
 
+  private hasUnfinishedTool(): boolean {
+    for (const item of this.open.values()) {
+      if (item.tooLarge || (item.type !== 'commandExecution' && item.type !== 'subAgentActivity')) return true;
+    }
+    return false;
+  }
+
+  private flushAnswers(out: AdapterOutput[]): void {
+    for (const answer of this.pendingAnswers) out.push(answer);
+    this.pendingAnswers.length = 0;
+  }
+
   private itemStarted(item: AnyMsg, out: AdapterOutput[], prefix: string): void {
     const type = String(item.type ?? '');
     const id = prefix + String(item.id ?? '');
@@ -507,6 +538,8 @@ export class CodexNormalizer {
     };
     switch (type) {
       case 'agentMessage':
+        if (item.phase === 'commentary' && !this.texts.has(id)) this.texts.set(id, { type: 'assistant.text', text: '', parts: 0, holdDeltas: false });
+        break;
       case 'reasoning':
         // Text comes through deltas and the completed item. Reasoning shows
         // nothing until it has words: an item can start seconds before its
@@ -590,7 +623,8 @@ export class CodexNormalizer {
       case 'agentMessage': {
         this.texts.delete(id);
         const text = typeof item.text === 'string' ? stripLeakedToolCall(item.text) : '';
-        if (text) out.push(ev({ type: 'assistant.text', itemId: id, text }));
+        const pending = item.phase === 'final_answer' && (this.hasUnfinishedTool() || this.texts.size || this.pendingAnswers.length);
+        if (text) (pending ? this.pendingAnswers : out).push(ev({ type: 'assistant.text', itemId: id, text }));
         return;
       }
       case 'reasoning': {
@@ -852,7 +886,7 @@ export function limitsFromRateLimits(snapshot: AnyMsg | null | undefined): Extra
 // The read's `rateLimitResetCredits`: how many resets the login has left, and
 // when the soonest of those listed expires. A read that leaves it out (an
 // older Codex) says nothing, so what's known stays.
-export function resetsFrom(summary: AnyMsg | null | undefined): UsageResets | undefined {
+function resetsFrom(summary: AnyMsg | null | undefined): UsageResets | undefined {
   if (!summary || typeof summary !== 'object' || typeof summary.availableCount !== 'number' || !Number.isFinite(summary.availableCount)) return undefined;
   const out: UsageResets = { available: Math.max(0, Math.floor(summary.availableCount)) };
   const ends = (Array.isArray(summary.credits) ? summary.credits : [])
@@ -874,7 +908,7 @@ export function limitsFromAccount(result: AnyMsg | null | undefined): Extract<Ad
 }
 
 // "prolite" -> "Pro Lite".
-export function planTitle(plan: unknown): string | undefined {
+function planTitle(plan: unknown): string | undefined {
   if (typeof plan !== 'string' || !plan) return undefined;
   const known: Record<string, string> = { prolite: 'Pro Lite', pro: 'Pro', plus: 'Plus', free: 'Free', team: 'Team', business: 'Business', enterprise: 'Enterprise', edu: 'Edu', go: 'Go' };
   return known[plan.toLowerCase()] ?? plan.charAt(0).toUpperCase() + plan.slice(1);
@@ -1036,7 +1070,16 @@ function errorText(message: unknown): string {
   return message;
 }
 
-function errorKind(info: unknown): TurnResult['errorKind'] {
+// Codex auth/OAuth errors when codexErrorInfo doesn't say 'unauthorized'
+// (e.g. an expired or already-used refresh token, token_expired, or HTTP 401).
+const CODEX_AUTH_TEXT =
+  /refresh token (?:was )?(?:already used|expired|invalid|revoked)|refresh_token_(?:reused|expired|invalid)|token_expired|access token could not be refreshed|please log out and sign in again|please run `?codex login`?|not (?:logged|signed) in|\b401\s+unauthorized\b|(?:status|http(?:\s+(?:error|status|code))?|code)[\s:=]{1,4}\b401\b|(?:^|:\s*)unauthorized(?:\s*[.!]?\s*$|\s*\()/i;
+
+export function isCodexAuthError(text: string): boolean {
+  return CODEX_AUTH_TEXT.test(text);
+}
+
+export function errorKind(info: unknown, message?: string): TurnResult['errorKind'] {
   const name = typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] : '';
   if (name === 'usageLimitExceeded' || name === 'rateLimitExceeded') return 'usageLimit';
   if (name === 'contextWindowExceeded') return 'contextWindow';
@@ -1046,8 +1089,10 @@ function errorKind(info: unknown): TurnResult['errorKind'] {
   if (name === 'httpConnectionFailed' || name === 'responseStreamConnectionFailed' || name === 'responseStreamDisconnected') {
     const detail = info && typeof info === 'object' ? (info as Record<string, unknown>)[name] : undefined;
     const status = detail && typeof detail === 'object' ? (detail as Record<string, unknown>).httpStatusCode : undefined;
+    if (status === 401 || (message && isCodexAuthError(message))) return 'auth';
     return typeof status === 'number' ? undefined : 'network';
   }
+  if (message && isCodexAuthError(message)) return 'auth';
   return undefined;
 }
 

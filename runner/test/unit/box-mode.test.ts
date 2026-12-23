@@ -19,7 +19,7 @@ import { call } from '../helpers/convex-memory.ts';
 import { boxBackend } from '../helpers/box-backend.ts';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
-import { readYearToken } from '../../src/year-token.ts';
+import { readYearToken, useYearTokenHome, getYearTokenPath } from '../../src/year-token.ts';
 import { ConvexSync, readSyncKey } from '../../src/sync.ts';
 import { paths } from '../../src/config.ts';
 import { load } from '../helpers/convex-memory.ts';
@@ -84,6 +84,7 @@ test('box mode takes the boot token out of what the runner starts, and turns off
 
 test('the exchange names the machine, and its secrets land 0600: box.json, the box key, and the login token where claude-main reads it', async () => {
   const home = tmpDir('tb-box-home-');
+  useYearTokenHome({ home });
   fs.mkdirSync(paths.secrets(home), { recursive: true, mode: 0o700 });
   const claudeDir = path.join(tmpDir('tb-box-claude-'), '.claude');
   const calls: { kind: string; fn: string; args: Record<string, unknown> }[] = [];
@@ -110,12 +111,13 @@ test('the exchange names the machine, and its secrets land 0600: box.json, the b
   assert.equal(mode(boxFile(home)), 0o600);
   assert.equal(mode(path.join(paths.secrets(home), 'convex-key')), 0o600);
   assert.equal(readSyncKey(home), BOX_KEY);
-  const tokenFile = path.join(claudeDir, 'threadbear-token.json');
+  const tokenFile = getYearTokenPath(claudeDir);
   assert.equal(mode(tokenFile), 0o600);
   // As a year-long token: the runner hands it to claude-main's CLI and nowhere else.
   assert.equal(readYearToken(claudeDir)?.token, CLAUDE_TOKEN);
-  // The Claude token is nowhere in the data dir.
-  for (const f of fs.readdirSync(paths.secrets(home))) assert.ok(!fs.readFileSync(path.join(paths.secrets(home), f), 'utf8').includes(CLAUDE_TOKEN));
+  assert.equal(path.dirname(tokenFile), paths.secrets(home));
+  assert.ok(!fs.existsSync(path.join(claudeDir, 'threadbear-token.json')));
+  for (const f of fs.readdirSync(paths.secrets(home))) if (f !== path.basename(tokenFile)) assert.ok(!fs.readFileSync(path.join(paths.secrets(home), f), 'utf8').includes(CLAUDE_TOKEN));
 
   // Started again on the same machine (same boot token): no second exchange, as it works once.
   const again = await bootBox({ boot: { bootToken: BOOT, syncUrl: URL, machineId: 'm-42' }, home, claudeDir, post, log: nullLogger });
@@ -181,7 +183,11 @@ test('with no save, the box clones its repo on the base branch and the thread st
   const home = tmpDir('tb-box-home-');
   const workRoot = tmpDir('tb-box-work-');
   let clones = 0;
-  const clone: Cloner = async (u, to) => (clones++, localClone(u, to));
+  const clone: Cloner = async (u, to, destination) => {
+    assert.equal(destination, 'box');
+    clones++;
+    return localClone(u, to);
+  };
   const s = secretsFor(origin, { repo: { origin, subfolder: 'runner', baseBranch: 'dev' } });
   writeBoxSecrets(home, s);
   const got = await prepareBoxFolder({ secrets: s, fresh: true, home, claudeDir: tmpDir(), workRoot, log: nullLogger, clone });
@@ -387,7 +393,6 @@ test("the backend's save command goes to the box's save and finishes; a runner t
         markSeen: () => undefined,
         create: () => ({ thread: t }),
         share: () => undefined,
-        quickAsk: () => ({ thread: t }),
         ...(isBox ? { save: async (id: string) => (saved.push(id), { bytes: 123 }) } : {}),
       },
       ...(isBox ? { box: { superseded: () => {}, taken: (kind: string) => void (kind !== 'save' && awake++) } } : {}),
@@ -486,7 +491,7 @@ test('the real runner in box mode: its kept key, its machine in the heartbeat, a
   });
   server.close();
   assert.equal(code, 0, out.slice(-3000));
-  assert.match(out, /a newer box has the thread/);
+  assert.match(out, /a newer box has it/);
   // No second exchange: the boot token was used up by the first start.
   assert.equal(seen.filter((c) => c.path === 'boxes:exchange').length, 0);
   const hb = seen.find((c) => c.path === 'sync:heartbeat');
@@ -645,7 +650,7 @@ test("while a save holds the box, its heartbeats and its save's finish say `held
       return null;
     }),
     subscriber: { subscribe: (fn, _a, onUpdate) => ((fn === 'sync:pendingCommands' && (push = onUpdate)), () => {}), close: () => {} },
-    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined, quickAsk: () => ({ thread: t }), save: async () => ({ bytes: 1 }) },
+    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined, save: async () => ({ bytes: 1 }) },
     box: { superseded: () => {}, held: () => held },
   });
   sync.start();
@@ -713,6 +718,42 @@ test("flushAll waits for a flush already going, runs its own to the end, and fai
   await sync.stop();
 });
 
+test('flushAll waiting on a flush when the sync stops fails, rather than spinning for good', async () => {
+  const h = makeHarness();
+  const t = h.runner.create({ text: 'hi', cwd: h.cfg.defaults.cwd, accountId: 'claude-main' }).thread;
+  let release!: () => void;
+  let gate: Promise<void> | undefined;
+  const sync = new ConvexSync({
+    config: { enabled: true, url: URL, name: 'box', runnerId: 'box0thread01' },
+    key: BOX_KEY,
+    runner: h.runner,
+    version: '0.1.0+test',
+    startedAt: '2026-11-19T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: onlyBoxCalls(async (_kind, fn) => {
+      if (fn === 'sync:heartbeat') return { apiVersion: 89 };
+      if (fn === 'sync:upsertThreads' && gate) await gate;
+      return null;
+    }),
+    box: { superseded: () => {} },
+  });
+  sync.start();
+  await sync.flushNow();
+  gate = new Promise((r) => (release = r));
+  h.runner.update({ threadId: t.id, title: 'one' });
+  void sync.flushNow();
+  await tick();
+  const all = sync.flushAll();
+  await tick(10);
+  // The sync stops (the box's key refused, a handover) while it waits.
+  const stopped = sync.stop();
+  gate = undefined;
+  release();
+  await assert.rejects(all, /sync/);
+  await stopped;
+});
+
 test("the provider's baseline is kept in box.json, and what else writes box.json keeps it", () => {
   const home = tmpDir('tb-box-home-');
   writeBoxSecrets(home, secretsFor('https://github.com/x/proj.git'));
@@ -765,6 +806,42 @@ test("a fresh box's first flush goes all the way under a box key (no prune, whic
   await assert.rejects(sync.flushAll(), /sidebar index didn't go up before its save/);
   await sync.stop();
   assert.deepEqual(refusedCalls.splice(0), []);
+});
+
+test("a box with logins and projects listed sends neither, so its thread's messages still go up", async () => {
+  const h = makeHarness();
+  h.runner.boxThread = THREAD;
+  h.runner.create({ text: 'hi', cwd: h.cfg.defaults.cwd, accountId: 'claude-main', id: THREAD });
+  // As main.ts gives a box: the runner's own lists, which only the owner's key may write.
+  const runner = Object.assign(Object.create(h.runner) as typeof h.runner, {
+    listAccounts: () => [{ id: 'claude-main', provider: 'claude', email: 'me@example.com' }],
+    listProjects: () => [{ id: 'p1', title: 'Threadbear' }],
+  });
+  const calls: string[] = [];
+  const sync = new ConvexSync({
+    config: { enabled: true, url: URL, name: 'box', runnerId: 'box0thread01' },
+    key: BOX_KEY,
+    home: h.home,
+    runner: runner as never,
+    version: '0.1.0+test',
+    startedAt: '2026-11-19T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: onlyBoxCalls(async (_kind, fn) => {
+      calls.push(fn);
+      if (fn === 'sync:heartbeat') return { apiVersion: 119 };
+      if (fn === 'sync:messageHeads') return [];
+      return null;
+    }),
+    subscriber: { subscribe: () => () => {}, close: () => {} },
+    box: { superseded: () => {} },
+  });
+  sync.start();
+  await tick(10);
+  await sync.flushAll();
+  assert.deepEqual(refusedCalls.splice(0), [], 'nothing a box key would be refused');
+  assert.ok(calls.includes('sync:appendMessages'), "the thread's messages went up");
+  await sync.stop();
 });
 
 test("a box keeps no schedules: every way to make, change or run one is refused, and nothing arms a timer or writes schedules.json", async () => {
@@ -821,6 +898,8 @@ test("a box's key isn't the owner's: create_thread on another runner files a req
     createThere: async () => (created.push('there'), { id: 'x' }),
     card: async () => ({ status: 'declined' }),
     openCard: async () => undefined,
+    confirmStart: async () => assert.fail('a runner key cannot accept an approval'),
+    releaseStart: async () => {},
     respondThere: async () => {},
     home: () => h.home,
     realDir: () => undefined,
@@ -861,7 +940,7 @@ test("while a box's save goes, any other command's finish waits; ones from befor
       return null;
     }),
     subscriber: { subscribe: (fn, _a, onUpdate) => ((fn === 'sync:pendingCommands' && (push = onUpdate)), () => {}), close: () => {} },
-    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined, quickAsk: () => ({ thread: t }) },
+    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined },
     box: { superseded: () => {}, saving: () => saving },
   });
   sync.start();
@@ -926,7 +1005,7 @@ test("a command's finish goes once at a time: the save's barrier waits for one a
       return null;
     }),
     subscriber: { subscribe: (fn, _a, onUpdate) => ((fn === 'sync:pendingCommands' && (push = onUpdate)), () => {}), close: () => {} },
-    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined, quickAsk: () => ({ thread: t }) },
+    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined },
     box: { superseded: () => {} },
   });
   sync.start();
@@ -1023,6 +1102,7 @@ test("the token watch quarantines its own grant, then writes an owner-approved r
   const boxes = load('boxes');
   const got = await s.boot();
   const home = tmpDir('tb-box-watch-');
+  useYearTokenHome({ home });
   const claudeDir = tmpDir('tb-box-claude-');
   writeBoxSecrets(home, { version: 1, bootHash: 'h', syncUrl: URL, boxKey: got.boxKey, runnerId: got.runnerId, threadId: got.threadId, threadKey: got.threadKey, repo: got.repo, save: null, tokenSetAt: got.tokenSetAt });
   const post = onlyBoxCalls(async (kind, fn, args) => {
@@ -1052,7 +1132,7 @@ test("the token watch quarantines its own grant, then writes an owner-approved r
   await watch.tick();
   assert.equal(replaced, 1);
   assert.equal(readYearToken(claudeDir)?.token, fresh);
-  assert.equal(fs.statSync(path.join(claudeDir, 'threadbear-token.json')).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(getYearTokenPath(claudeDir)).mode & 0o777, 0o600);
   assert.ok((readBoxSecrets(home)?.tokenSetAt ?? 0) > (got.tokenSetAt ?? 0));
   assert.deepEqual(refusedCalls.filter((f) => f.startsWith('boxes:')), [], 'only calls a box key may make');
   waiting = undefined;

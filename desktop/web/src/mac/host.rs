@@ -32,6 +32,12 @@ unsafe extern "C" {
     pub(crate) fn tb_view_input_count(view: *mut c_void) -> u64;
     pub(crate) fn tb_view_note_input(view: *mut c_void);
     pub(crate) fn tb_view_has_keyboard(view: *mut c_void) -> bool;
+    pub(crate) fn tb_view_watch_focus(
+        view: *mut c_void,
+        notify: unsafe extern "C" fn(*mut c_void),
+        context: *mut c_void,
+    );
+    pub(crate) fn tb_view_unwatch_focus(view: *mut c_void);
     // The layer Chromium shows a page's picture in, which should be the view's size (panel.rs).
     pub(crate) fn tb_view_picture_size(
         view: *mut c_void,
@@ -42,6 +48,7 @@ unsafe extern "C" {
     fn tb_view_keyboard_holder(view: *mut c_void) -> i32;
     fn tb_view_take_keyboard(view: *mut c_void) -> bool;
     fn tb_view_send_keys(view: *mut c_void, text: *const c_char);
+    fn tb_view_send_shortcut(view: *mut c_void, code: u16, text: *const c_char, modifiers: u32);
     fn tb_view_send_click(view: *mut c_void, x: f64, y: f64) -> *mut c_char;
     fn free(ptr: *mut c_void);
     fn tb_popup_menu(
@@ -161,6 +168,20 @@ pub unsafe fn send_keys(view: *mut c_void, text: &str) {
     }
 }
 
+/// Sends a shortcut through AppKit. Modifier bits: command=1, control=2,
+/// shift=4, option=8; `code` is its Mac virtual key code.
+///
+/// # Safety
+/// `view` must be null or a live NSView for this call, on the main thread.
+pub unsafe fn send_shortcut(view: *mut c_void, code: u16, text: &str, modifiers: u32) {
+    let Ok(text) = CString::new(text) else { return };
+    if !view.is_null() {
+        // SAFETY: the caller guarantees a live main-thread view, and text
+        // remains a valid NUL-terminated CString through the native call.
+        unsafe { tb_view_send_shortcut(view, code, text.as_ptr(), modifiers) };
+    }
+}
+
 /// A scripted app's click at (`x`, `y`) in the window GPUI's view `view`
 /// fills (GPUI's coordinates), through AppKit as a person's click goes, so a
 /// page's view under it gets it the way it gets a real one.
@@ -217,7 +238,7 @@ pub fn retry() -> bool {
 /// copies wanted the same profile).
 fn log_line(log_file: &std::path::Path, line: &str) {
     use std::io::Write as _;
-    eprintln!("threadbear-web: {line}");
+    let _ = writeln!(std::io::stderr(), "threadbear-web: {line}");
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -248,6 +269,10 @@ pub struct Launch {
     pub helper: PathBuf,
     pub profile: PathBuf,
     pub log_file: PathBuf,
+    /// Chromium's own sandbox on: only when `bundle` is the app's own
+    /// bundle, with the framework and helpers inside it
+    /// (threadbear_core::web_runtime::InApp).
+    pub sandboxed: bool,
 }
 
 /// The app's bundle id, for the helpers', or None outside a bundle (a cargo
@@ -324,20 +349,23 @@ pub fn start(launch: Launch) -> Result<(), String> {
     }
     let (profile, log_file) = (launch.profile.clone(), launch.log_file.clone());
     let settings = Settings {
-        // Chromium's own sandbox is off. On a Mac it lets a helper read only
-        // inside the app bundle macOS started (the browser's real main
-        // bundle; CEF's main_bundle_path below doesn't change that), and the
-        // runtime lives in the data folder, so every sandboxed helper was
-        // refused the framework ("file system sandbox blocked open()") and
-        // Chromium gave up. The sealed pages keep their own rules
-        // (sealed.rs), an agent's html runs no script at all, and the panels
-        // show the sites a patch or Convex names. Turning it on means the
-        // framework inside the app (the bundled choice), which is Mike's
-        // call (docs/gpui-port.md, "Choice 1").
-        no_sandbox: 1,
-        // Chromium's "main bundle" is the runtime's (RUNTIME_BUNDLE in
-        // web_runtime.rs says why), not the app's: its helpers and the
-        // framework are in it, and the sandbox lets them read only that.
+        // Chromium's own sandbox, on when the runtime is inside the app's
+        // bundle. On a Mac it lets a helper read only inside the bundle macOS
+        // started the app from (the browser's real main bundle; CEF's
+        // main_bundle_path doesn't change that), so with the runtime in the
+        // data folder every sandboxed helper was refused the framework ("file
+        // system sandbox blocked open()") and it had to be off. make-bundle.sh
+        // puts an installed runtime into the bundle (put_in_app), and live
+        // pages, agent-written scripts, run only then (live_pages.rs).
+        no_sandbox: i32::from(!launch.sandboxed),
+        // And nothing on the app's own command line can turn it off again
+        // (`open --args --no-sandbox`, Codex's review): with the sandbox on,
+        // Chromium takes only the switches the app adds itself
+        // (on_before_command_line_processing).
+        command_line_args_disabled: i32::from(launch.sandboxed),
+        // Chromium's "main bundle": the app's own when the runtime is in
+        // it, else the runtime's in the data folder (RUNTIME_BUNDLE in
+        // web_runtime.rs says why), where its helpers and framework are.
         main_bundle_path: text(&launch.bundle),
         browser_subprocess_path: text(&launch.helper),
         framework_dir_path: text(&launch.framework),
@@ -375,7 +403,11 @@ pub fn start(launch: Launch) -> Result<(), String> {
             }
             run_message_loop();
             // Nothing quits this loop while the app runs.
-            eprintln!("threadbear-web: Chromium's message loop returned");
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "threadbear-web: Chromium's message loop returned"
+            );
         }))
     });
     // SAFETY: the shim takes no arguments and only schedules a main run-loop

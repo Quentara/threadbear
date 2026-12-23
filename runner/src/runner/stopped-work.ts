@@ -53,7 +53,7 @@ export const stoppedWorkPart = {
         return;
       }
       rec.stoppedWorkWakes = wakes + 1;
-      this.sendTo(st, stoppedWorkMessage(stopped.what, wakes + 1 >= STOPPED_WORK_WAKES), [], { origin: 'runner', queue: true, wakeReason: 'Its background work was stopped' });
+      this.sendTo(st, stoppedWorkMessage(stopped.what, wakes + 1 >= STOPPED_WORK_WAKES), [], { origin: 'runner', queue: true, wakeReason: 'Its background work was stopped', ...this.carryOnCeiling(st) });
       this.log.info('told a thread its background work was stopped', { threadId: rec.id, what: stopped.what });
     } catch (e) {
       this.log.error('could not tell a thread its background work was stopped', { threadId: rec.id, error: String(e) });
@@ -66,7 +66,7 @@ export const stoppedWorkPart = {
   // "sorry I had to reboot, please continue"). main.ts calls this once
   // listening, after the restart's own resume and tellStoppedWork, so a
   // thread one of those already sent a message to isn't told twice. Not
-  // a thread put away, one with a message waiting, one stopped more than
+  // a thread put away, one with a queued or saved message, one stopped more than
   // STOPPED_CARRY_ON_MAX_AGE_MS ago, or a carry-on that was itself cut
   // off (a turn that crashes the runner mustn't loop). If the network
   // isn't back yet, the carry-on waits for it (onNetworkLost).
@@ -86,14 +86,14 @@ export const stoppedWorkPart = {
       }
       delete rec.stoppedMidTurn;
       this.markDirty(st);
-      if (rt.deleted || rec.status !== 'stopped' || rt.turn || rec.queue.length || this.bucket(rec) !== 'inbox') continue;
+      if (rt.deleted || rec.status !== 'stopped' || rt.turn || rec.queue.length || rec.interruptedMessages?.length || this.bucket(rec) !== 'inbox') continue;
       const old = !(this.clock.now() - Date.parse(stopped.at) <= STOPPED_CARRY_ON_MAX_AGE_MS);
       if (old || rec.restartCarryOn === stopped.turnId) {
         left++;
         continue;
       }
       try {
-        rec.restartCarryOn = this.sendTo(st, CARRY_ON_RESTART, [], { origin: 'runner', queue: true, wakeReason: 'The runner came back' });
+        rec.restartCarryOn = this.sendTo(st, CARRY_ON_RESTART, [], { origin: 'runner', queue: true, wakeReason: 'The runner came back', ...this.carryOnCeiling(st) });
         carried++;
         this.log.info('carried on a thread the runner stopped mid-turn', { threadId: rec.id });
       } catch (e) {

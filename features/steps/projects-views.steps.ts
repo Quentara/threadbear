@@ -6,7 +6,7 @@ import type { ThreadbearWorld } from '../support/world.ts';
 // The Projects view, the page of cards and a project's page. The dump's
 // `project` is the open page (its title, folders and threads by id), and
 // `search` with `projects` answers with the cards the search leaves.
-type WithPage = Dump & { project?: { title: string; folders?: string[]; threads?: string[] } | null };
+type WithPage = Dump & { project?: { title: string; folders?: string[]; threads?: string[]; goals?: string; editing?: { project: string; field: string; draft: string } | null } | null };
 
 const page = (d: Dump) => (d as WithPage).project;
 
@@ -21,6 +21,14 @@ Then('the Projects page shows the cards {string}', function (this: ThreadbearWor
 
 Then('the sidebar\'s project {string} lists {string}', async function (this: ThreadbearWorld, title: string, thread: string) {
   await this.until(`"${thread}" under "${title}"`, (d) => d.sidebar.sections.some((s) => s.name === title && s.threads.some((t) => t.title === thread)));
+});
+
+Then('the sidebar\'s project {string} is collapsed', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" collapsed`, (d) => d.sidebar.sections.some((s) => s.name === title && s.collapsed === true));
+});
+
+Then('the sidebar\'s project {string} is expanded', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" expanded`, (d) => d.sidebar.sections.some((s) => s.name === title && s.collapsed === false));
 });
 
 Then('the project page {string} is open', async function (this: ThreadbearWorld, title: string) {
@@ -60,4 +68,49 @@ Then('the right rail has no {string} button', async function (this: ThreadbearWo
     const right = d.rails?.right ?? [];
     return right.length > 0 && !right.some((b) => b.title === title);
   });
+});
+
+// The Projects page and a project's page (`projectCards` in the dump: a line
+// a card).
+type WithProjects = Dump & { projectCards?: string[] | null };
+
+When('I show the Projects page', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mode', mode: 'projects' });
+});
+
+When('I open the project {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'project', title });
+});
+
+When('I scroll the project page down {int} points', async function (this: ThreadbearWorld, points: number) {
+  await this.app.do({ cmd: 'project', scrollBy: points });
+});
+
+Then('the project card {string} says {string}', async function (this: ThreadbearWorld, title: string, words: string) {
+  await this.until(`the "${title}" card saying "${words}"`, (d) =>
+    ((d as WithProjects).projectCards ?? []).some((line) => line.startsWith(`${title}: `) && line.includes(words)));
+});
+
+// A text section's box on a project's page: its draft is kept while another
+// project's page is up, and ⌘Return saves it.
+When('I edit the project goals and add {string}', async function (this: ThreadbearWorld, text: string) {
+  await this.app.do({ cmd: 'click', tip: 'Edit the goals (or double-click it)' });
+  await this.until('the goals box open', (d) => page(d)?.editing?.field === 'Goals');
+  await this.app.do({ cmd: 'type', here: true, text: `\n${text}` });
+});
+
+Then('the project editor still contains {string}', async function (this: ThreadbearWorld, text: string) {
+  await this.until('the kept draft', (d) => page(d)?.editing?.draft.includes(text) === true);
+});
+
+When('I save the project text', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'menu-key', key: 'enter', modifiers: ['cmd'] });
+});
+
+Then('the project goals contain {string}', async function (this: ThreadbearWorld, text: string) {
+  await this.until('the saved goals', (d) => page(d)?.goals?.includes(text) === true);
+});
+
+Then('the project editor is closed', async function (this: ThreadbearWorld) {
+  await this.until('the editor closed after saving', (d) => Boolean(page(d)) && page(d)?.editing == null);
 });

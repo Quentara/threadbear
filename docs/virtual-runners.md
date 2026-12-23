@@ -1,5 +1,7 @@
 # Virtual runners: a machine per thread, on demand
 
+For the newer experiment with one shared machine, see [Personal cloud runner](cloud-runner.md).
+
 Mike, 16 Nov 2026 (thread 1cbaefb7): "you would just pick another option
 from this list of where it runs. And it would be instead of it being an
 actual runner on a machine that's actually live, it would be a service ...
@@ -10,8 +12,7 @@ provider has "a minimum set of functionality that we would require".
 
 This replaces the sandboxed-threads experiment (a container around Claude
 Code on a shared runner, taken out on 16 Nov) and is the "cloud sandboxes"
-half of step 6 (docs/archive/plan.md). Coordinators are a separate experiment and
-out of scope here.
+half of step 6 (docs/archive/plan.md).
 
 Status: the spike passed (Order, 1), and the backend is built in two
 slices (18 Nov, "What's built", below): the tables, the box's state
@@ -62,6 +63,9 @@ end says what moved and why.
   with a line in the transcript saying so and what (if anything) was lost.
 - Archiving the thread deletes its box and, after `deleteAfterDays`, its
   save.
+- Deleting an archived thread from the Mac app deletes its save, any box
+  kept for it, and its rows at once (`boxes:deleteThread`, the main Mac's
+  key only), rather than after `deleteAfterDays` twice over.
 - **Move to** works both ways between a Mac and a virtual runner, with the
   same transcript, branch and uncommitted changes as any other move.
 - Settings › Runners has a section per virtual runner: the provider, the
@@ -104,7 +108,7 @@ end says what moved and why.
    key** is scoped in `convex/runnerAccess.ts` to one `runnerId` *and*
    one `threadId`, with caps sized for one thread, outside that limit:
    no new threads (`create_thread` from a box asks Mike with a card, as
-   from any runner key), no schedules, no Pocket, no login sharing, no
+   from any runner key), no schedules, no login sharing, no
    moves except its own thread's. The service sets the box's logins
    itself.
 5. **Secrets come in by exchange, not in the environment.** The provider
@@ -341,7 +345,7 @@ API, never the real one), `box-fly.test.ts` (the adapter) and
   which the runner's `thread-index.ts` counts as online, so `mustBeOnline`
   lets a message through. The phone's online checks pick a runner for a
   *new* thread, which a box never is: `mainRunner` and `mainOwnerRunner`
-  skip boxes, and `phone:create`, `quickAsk` and `queueCommand`'s
+  skip boxes, and `phone:create` and `queueCommand`'s
   `create` refuse a box's runner. A move to or from a sleeping box wakes it.
 - **The crons**: every 2 minutes, an awake box idle `idleSleepMinutes`
   (no command waiting, its thread not starting, running or waiting on an
@@ -685,7 +689,7 @@ The third slice (19 Nov 2026), the runner's **box mode**
 (`runner/src/box-mode.ts`, `box-save.ts`, `clock-jump.ts`; docs/protocol/boxes.md
 "Box mode"), with tests in `runner/test/unit/box-mode.test.ts` (the real
 runner entry point among them), `box-save.test.ts` and
-`clock-jump.test.ts`:
+`runner-misc.test.ts` (`clock-jump`):
 
 - **Starting.** `THREADBEAR_BOX_BOOT` set means box mode. The boot token
   is read and taken out of the environment first, then traded at
@@ -693,8 +697,8 @@ runner entry point among them), `box-save.test.ts` and
   names in `THREADBEAR_MACHINE_ID_ENV`, from the provider's
   `machineIdEnv`; `FLY_MACHINE_ID` if it names none). The exchange now
   also gives the box its `login`. What it got goes in the data dir's
-  secrets (`box.json`, `convex-key`) and the token in claude-main's
-  `threadbear-token.json`, each 0600; a runner that restarts on the same
+  secrets (`box.json`, `convex-key` and claude-main's protected
+  token file), each 0600; a runner that restarts on the same
   machine uses them rather than the spent token.
 - **The folder**: the repo cloned into `~/work` on its base branch, and the
   `create` makes the thread under its own id in the subfolder, with a
@@ -852,7 +856,7 @@ the loader's exit or a timeout, and the group is killed; the reply comes on
 fd 3, and the patch's stdout and stderr are thrown away.
 
 Where it differs from the plan: the Claude token is on the box's disk, in
-`threadbear-token.json`, rather than only in the runner's memory as
+the runner's `secrets/` folder, rather than only in the runner's memory as
 decision 10 says, so the runner's existing year-long token path carries it
 to the CLI and a restarted runner still has it; the box's disk is the
 box's alone, and goes with it. And the save doesn't yet push the thread's

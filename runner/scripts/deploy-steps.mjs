@@ -122,8 +122,11 @@ export function step(name, cmd, args, opts, io = {}) {
 // step itself going wrong: a connection that timed out, was reset or refused,
 // or a host name that didn't resolve. On 9 Nov 2026 a fork's website upload
 // lost its connection to Convex's storage once (UND_ERR_CONNECT_TIMEOUT) and
-// failed the whole backend deploy (teodorboev's fork).
-const NETWORK_DROP = /fetch failed|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|socket hang up/;
+// failed the whole backend deploy (teodorboev's fork). "Could not reach
+// component": the static-hosting CLI swallows the underlying `convex run`
+// network error behind that message, so a transient drop there says only
+// that. A real misconfiguration still fails all tries.
+const NETWORK_DROP = /fetch failed|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|socket hang up|Could not reach component/;
 export function networkDropped(text) {
   return NETWORK_DROP.test(text);
 }
@@ -157,16 +160,20 @@ export function checkHostsFrom(json) {
 // runner update (six that morning) ran the whole unit suite on it for 10
 // minutes, the one suite that never went to Tinker Desk with the others on
 // 6 Nov. check.sh --runner sends them there (scripts/check-remote.sh), or to
-// a Linux host, and runs them here at low priority only when no host can be
-// reached, as it does for a thread's checks. --runner rather than --quick:
+// a Linux host. With every host out of reach it waits, as a landing's check
+// does, rather than run them here: an update nobody is watching is the worst
+// time for the whole suite to land on the Mac someone's working on (the
+// fork-aware council, 20 Dec 2026). update.ts keeps the release it has and
+// tries again later. --runner rather than --quick:
 // only what the runner's own tests cover, so a website or iPhone test can't
 // hold the runner back from main (update.ts keys a failure by runner/'s tree,
 // so fixing one of those wouldn't even retry it). With no check host (a fork,
 // a sandbox), the steps run here as before. Returns whether it ran them.
 //
-// No host with room, or none free for three hours before the check could
-// start, is the hosts' trouble, not main's: check-remote.sh exits with
-// THREADBEAR_CHECK_BUSY_EXIT for those (an exit code it's told, not words
+// No host with room, none free for three hours before the check could
+// start, or none reachable at all, is the hosts' trouble, not main's:
+// check.sh exits with THREADBEAR_CHECK_BUSY_EXIT or
+// THREADBEAR_CHECK_OFFLINE_EXIT for those (an exit code it's told, not words
 // in the output, which a check's own output could fake or leave out), and
 // that's ChecksUnavailable, which update.ts tries again later rather than
 // keeping as a failure until runner/ changes. Anything else is a failed
@@ -182,7 +189,7 @@ export function remoteChecks(hosts, root, opts, io = {}) {
   // The deploy's own Node, which check.sh would otherwise take as the pinned
   // nvm path (an install with --node elsewhere has none there), here and as
   // what it uses on a fallback run.
-  const env = { ...opts.env, THREADBEAR_CHECK_HOST: hosts.join(','), THREADBEAR_NODE: node, THREADBEAR_CHECK_BUSY_EXIT: String(UNAVAILABLE_EXIT) };
+  const env = { ...opts.env, THREADBEAR_CHECK_HOST: hosts.join(','), THREADBEAR_NODE: node, THREADBEAR_CHECK_BUSY_EXIT: String(UNAVAILABLE_EXIT), THREADBEAR_CHECK_OFFLINE_EXIT: String(UNAVAILABLE_EXIT), THREADBEAR_CHECK_TRUST_RELEASE: 'off' };
   // Each try is classified the same way, the second included (Codex, 9 Nov).
   const run = (name) => {
     try {
@@ -250,8 +257,28 @@ function readOr(file) {
 }
 
 // node --test's summary names each failure as "test at <file>:<line>:<col>".
+// Tests registered via a helper (like testSkippedOnWindows in
+// test/helpers/platform.ts) name the helper there and the real .test.ts file
+// in their stack trace instead. If any failure block cannot be mapped to a
+// .test.ts file, return [] so unitTests() reruns the whole suite rather than
+// silently dropping a failure.
 export function failedTestFiles(output) {
-  return [...new Set([...output.matchAll(/^test at (\S+?\.test\.ts):\d+:\d+$/gm)].map((m) => m[1]))];
+  const blocks = [...output.matchAll(/^test at (\S+):\d+:\d+$/gm)];
+  if (!blocks.length) return [];
+  const files = new Set();
+  for (let i = 0; i < blocks.length; i++) {
+    const loc = blocks[i][1].replace(/\\/g, '/');
+    if (loc.endsWith('.test.ts')) {
+      files.add(loc);
+      continue;
+    }
+    const start = blocks[i].index + blocks[i][0].length;
+    const end = i + 1 < blocks.length ? blocks[i + 1].index : output.length;
+    const frame = /(?:^|[\s(/\\])(test[/\\][^\s:)]+?\.test\.ts):\d+:\d+/.exec(output.slice(start, end));
+    if (!frame) return [];
+    files.add(frame[1].replace(/\\/g, '/'));
+  }
+  return [...files];
 }
 
 // Whether the smoke test gives up on a release that hasn't said it's

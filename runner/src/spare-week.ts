@@ -31,13 +31,14 @@ import type { Logger } from './log.ts';
 import type { Account, Pool, UsageWindow } from './protocol.ts';
 import type { HistoryRow, Sample } from './usage-history.ts';
 import type { Runner } from './runner.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 
-export const LOOKAHEAD_H = 24; // starts saying so this long before a reset
-export const LAST_CALL_H = 8; // a second nudge this close to it
-export const MIN_LEFTOVER = 30; // % of the week left at the reset, at the current rate
-export const MIN_LEFTOVER_LAST = 20;
-export const OLD_READING_H = 6; // older than this, the thread checks it first
-export const CHECK_MS = 30 * 60_000;
+const LOOKAHEAD_H = 24; // starts saying so this long before a reset
+const LAST_CALL_H = 8; // a second nudge this close to it
+const MIN_LEFTOVER = 30; // % of the week left at the reset, at the current rate
+const MIN_LEFTOVER_LAST = 20;
+const OLD_READING_H = 6; // older than this, the thread checks it first
+const CHECK_MS = 30 * 60_000;
 const HOUR_MS = 3_600_000;
 const WEEK_MS = 7 * 24 * HOUR_MS;
 // Providers can reconstruct the same reset from a rounded countdown: live
@@ -82,7 +83,7 @@ export function burnRate(samples: readonly Sample[], windowStart: number, remain
   return rates.length ? Math.max(...rates) : 0;
 }
 
-export function project(window: UsageWindow, samples: readonly Sample[], now: number): Projection | undefined {
+function project(window: UsageWindow, samples: readonly Sample[], now: number): Projection | undefined {
   const reset = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
   if (!Number.isFinite(reset)) return undefined;
   const hoursLeft = (reset - now) / HOUR_MS;
@@ -121,7 +122,7 @@ export function projections(account: Account, samples: SamplesFor, now: number):
 
 // Whether a login can be offered work at all: signed in, on a plan, with a
 // reading, and not at its limit.
-export function usable(a: Account): boolean {
+function usable(a: Account): boolean {
   return !a.signedOut && !a.planEnded && !a.usage?.blocked && Boolean(a.usage?.windows.length);
 }
 
@@ -267,8 +268,7 @@ export class SpareWeek {
   }
 
   private write(s: State): void {
-    fs.mkdirSync(path.dirname(this.file()), { recursive: true });
-    fs.writeFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
+    atomicWriteFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
   }
 
   start(): void {

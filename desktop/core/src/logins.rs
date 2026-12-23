@@ -2,7 +2,9 @@
 // pickers: a port of RunnerLogins, Account, ModelChoice and Pool, and of what
 // ThreadSettings, ModelPicker and Pools work out from them. Lenient, as the
 // protocol's readers are: an unknown or missing field never fails.
-use crate::composer::{effort_title, model_title, CODEX_EFFORT_LEVELS, EFFORT_LEVELS};
+use crate::composer::{
+    effort_title, model_title, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, PERSISTENT_EFFORT,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,6 +22,8 @@ pub struct ModelChoice {
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::list")]
     pub effort_levels: Vec<String>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub supports_fast_mode: bool,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub default_effort: Option<String>,
 }
@@ -134,6 +138,9 @@ pub struct Pool {
     pub title: String,
     #[serde(default, deserialize_with = "crate::wire::list")]
     pub account_ids: Vec<String>,
+    /// Per-login overrides; missing means backup for Grok and OpenCode.
+    #[serde(default, deserialize_with = "crate::wire::map")]
+    pub backup: HashMap<String, bool>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub icon: Option<String>,
     /// Folders whose threads start in this pool (`Pools.forFolder`).
@@ -366,6 +373,25 @@ impl RunnerLogins {
         self.pools = pools_from(pools);
     }
 
+    /// `settings.get` / `settings.update` / `settings.updated`: keeps
+    /// `defaults.cwd` current when the default folder changes (including from
+    /// `tb rpc settings.update`) without restarting the app (#78). Returns true
+    /// when `defaults.cwd` changed.
+    pub fn apply_settings(&mut self, settings: &Value) -> bool {
+        let Some(cwd) = settings["defaultCwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.defaults.cwd == cwd {
+            return false;
+        }
+        self.defaults.cwd = cwd.to_owned();
+        true
+    }
+
     pub fn account(&self, id: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.id == id)
     }
@@ -399,6 +425,40 @@ impl RunnerLogins {
 /// Sentinel pool column for the "No pool" tab when pools are in use and at
 /// least one login isn't in any pool.
 pub const UNPOOLED_COLUMN: &str = "@unpooled";
+
+/// Synthetic provider id for the left rail's Starred tab, which lists starred
+/// models across every provider available in the active pool (or runner).
+pub const STARRED_PROVIDER: &str = "@starred";
+
+/// Canonical key for a starred model in user preferences: `"<provider>:<id>"`.
+/// Empty provider ids normalize to `"claude"`, matching `Account::provider_id`.
+pub fn starred_model_key(provider: &str, id: &str) -> String {
+    let provider = if provider.is_empty() {
+        "claude"
+    } else {
+        provider
+    };
+    format!("{provider}:{id}")
+}
+
+/// Whether `(provider, id)` is present in `starred`.
+pub fn is_model_starred(starred: &[String], provider: &str, id: &str) -> bool {
+    let key = starred_model_key(provider, id);
+    starred.iter().any(|k| k == &key)
+}
+
+/// Toggles `(provider, id)` in `starred`, appending newly starred models so
+/// their order stays stable. Returns `true` when the model is now starred.
+pub fn toggle_starred_model(starred: &mut Vec<String>, provider: &str, id: &str) -> bool {
+    let key = starred_model_key(provider, id);
+    if let Some(pos) = starred.iter().position(|k| k == &key) {
+        starred.remove(pos);
+        false
+    } else {
+        starred.push(key);
+        true
+    }
+}
 
 fn accounts_from(v: &Value) -> Vec<Account> {
     let mut accounts: Vec<Account> = lossy(v);
@@ -443,6 +503,7 @@ pub fn provider_title(id: &str) -> String {
         "claude" | "" => "Claude".to_owned(),
         "codex" => "Codex".to_owned(),
         "opencode" => "OpenCode".to_owned(),
+        "antigravity" => "Gemini".to_owned(),
         other => {
             let mut chars = other.chars();
             chars
@@ -477,6 +538,13 @@ pub struct PickerSection {
     pub provider: String,
     pub title: Option<String>,
     pub rows: Vec<PickerRow>,
+}
+
+/// One model row in the Starred tab, paired with the provider it belongs to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StarredPickerRow {
+    pub provider: String,
+    pub row: PickerRow,
 }
 
 /// ComposerChips.choice: the picker row an id belongs to.
@@ -1082,6 +1150,107 @@ impl<'a> ChipSettings<'a> {
         providers.into_iter().next()
     }
 
+    /// Like `resolve_picker_provider`, plus the rail's Starred tab:
+    /// - an explicit `STARRED_PROVIDER` stays on Starred;
+    /// - when nothing is explicitly picked yet (`picked == None`) and the
+    ///   thread's current model is starred in `column`, opens directly on
+    ///   Starred so the current selection is checked and all other starred
+    ///   models across providers are one click away;
+    /// - otherwise falls back to `resolve_picker_provider`.
+    pub fn resolve_picker_provider_with_starred(
+        &self,
+        column: &str,
+        picked: Option<&str>,
+        starred: &[String],
+    ) -> Option<String> {
+        if picked == Some(STARRED_PROVIDER) {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        if picked.is_none()
+            && self
+                .starred_rows(column, starred)
+                .iter()
+                .any(|item| item.row.is_selected)
+        {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        self.resolve_picker_provider(column, picked)
+    }
+
+    /// The category tab to keep when switching to `next_column` from a pool
+    /// whose active tab was `current_provider`:
+    /// - keeps `STARRED_PROVIDER` (every pool has a Starred tab);
+    /// - keeps any provider that also exists in `next_column`;
+    /// - otherwise returns `None` so `resolve_picker_provider_with_starred`
+    ///   falls back to `next_column`'s default tab.
+    pub fn provider_after_pool_switch(
+        &self,
+        next_column: &str,
+        current_provider: Option<&str>,
+    ) -> Option<String> {
+        let current = current_provider?;
+        if current == STARRED_PROVIDER {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        let next_providers = self.picker_providers(next_column);
+        next_providers
+            .iter()
+            .any(|p| p == current)
+            .then(|| current.to_owned())
+    }
+
+    /// Starred models available in `column`, preserving the order the user
+    /// starred them in and skipping models whose provider isn't in `column`.
+    pub fn starred_rows(&self, column: &str, starred: &[String]) -> Vec<StarredPickerRow> {
+        if starred.is_empty() {
+            return Vec::new();
+        }
+        let by_provider: Vec<(String, Vec<PickerRow>)> = self
+            .picker_providers(column)
+            .into_iter()
+            .map(|provider| {
+                let rows = if !self.uses_pools() {
+                    self.rows(&provider, "")
+                } else if column == UNPOOLED_COLUMN {
+                    self.unpooled_provider_rows(&provider, "")
+                } else if let Some(pool) = self.logins.pool(column) {
+                    self.pool_provider_rows(pool, &provider, "")
+                } else if provider == self.provider {
+                    self.rows(&self.provider, "")
+                } else {
+                    Vec::new()
+                };
+                (provider, rows)
+            })
+            .collect();
+
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for key in starred {
+            let Some((provider, id)) = key.split_once(':') else {
+                continue;
+            };
+            let provider = if provider.is_empty() {
+                "claude"
+            } else {
+                provider
+            };
+            let Some((_, rows)) = by_provider.iter().find(|(p, _)| p == provider) else {
+                continue;
+            };
+            if let Some(row) = rows.iter().find(|r| r.id == id) {
+                let dedup = starred_model_key(provider, &row.id);
+                if seen.insert(dedup) {
+                    out.push(StarredPickerRow {
+                        provider: provider.to_owned(),
+                        row: row.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// The model sections shown in the Pool -> Provider -> Model picker:
     /// - Browsing (`query` empty): only the active `provider`'s models in
     ///   `column`, headed with the provider's title so the icon-only rail is
@@ -1177,6 +1346,22 @@ impl<'a> ChipSettings<'a> {
             &self.provider,
         )
     }
+
+    /// Persistent belongs to the Send menu, outside the ordinary effort bar.
+    pub fn effort_bar_levels(&self) -> Vec<String> {
+        let mut levels = self.effort_levels();
+        levels.retain(|l| l != PERSISTENT_EFFORT);
+        levels
+    }
+
+    /// The model lists Persistent mode (Codex's model/list says which do).
+    pub fn offers_persistent(&self) -> bool {
+        self.effort_levels().iter().any(|l| l == PERSISTENT_EFFORT)
+    }
+
+    pub fn persistent_on(&self) -> bool {
+        self.effective_effort().as_deref() == Some(PERSISTENT_EFFORT)
+    }
 }
 
 /// How a mode reads on the chip (PermissionMode.composerTitle).
@@ -1199,6 +1384,78 @@ pub fn permission_help(mode: &str) -> &'static str {
         "plan" => "Reads and plans, and changes nothing until you approve its plan",
         "unknown" => "Its runner doesn't say what access this thread has. Updating Threadbear there shows it",
         _ => "A mode from a newer runner that this app doesn't know. Update the app to see it. Anything made from this thread here asks before edits",
+    }
+}
+
+/// Tooltip for the permission chip while outside content holds the thread back.
+pub fn outside_permission_chip_help(outside: &crate::inbox::OutsideMark) -> &'static str {
+    let email = outside.source == "email";
+    let capped_from_full = outside.saved_mode.as_deref() == Some("full");
+    match (email, capped_from_full) {
+        (true, true) => {
+            "Held on Auto after an email. Pick Full access to lift now, or reply to return."
+        }
+        (true, false) => {
+            "Held after an email. Sends ask first until you reply or pick Full access."
+        }
+        (false, true) => {
+            "Held on Auto by outside content. Pick Full access to lift now, or reply to return."
+        }
+        (false, false) => {
+            "Held by outside content. Sends ask first until you reply or pick Full access."
+        }
+    }
+}
+
+/// Badge shown beside "Full access" in the permission menu while an outside
+/// hold is active.
+pub fn outside_full_badge(outside: &crate::inbox::OutsideMark) -> &'static str {
+    if outside.source == "email" {
+        "Lifts email hold"
+    } else {
+        "Lifts hold"
+    }
+}
+
+/// Subtitle under "Full access" in the permission menu while an outside hold
+/// is active.
+pub fn outside_full_help(outside: &crate::inbox::OutsideMark) -> &'static str {
+    let email = outside.source == "email";
+    let capped_from_full = outside.saved_mode.as_deref() == Some("full");
+    match (email, capped_from_full) {
+        (true, true) => "Held on Auto after an email. Click to lift now, or reply to return.",
+        (true, false) => "Held after an email. Click to lift the hold and switch to Full access.",
+        (false, true) => "Held on Auto by outside content. Click to lift now, or reply to return.",
+        (false, false) => {
+            "Held by outside content. Click to lift the hold and switch to Full access."
+        }
+    }
+}
+
+/// Confirmation prompt shown when lifting an outside hold while a turn is
+/// still running or waiting on a card. Waiting, Full access also allows
+/// what the cards ask that it wouldn't have asked (the runner's update).
+pub fn outside_lift_confirm_copy(
+    outside: &crate::inbox::OutsideMark,
+    waiting: bool,
+) -> (&'static str, &'static str) {
+    match (outside.source == "email", waiting) {
+        (true, false) => (
+            "Lift the email hold now?",
+            "An email started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
+        ),
+        (true, true) => (
+            "Lift the email hold now?",
+            "An email started this turn, and its agent is waiting on you. Switching to Full access lifts the hold for this turn too, and allows what only the hold was asking.",
+        ),
+        (false, false) => (
+            "Lift the hold now?",
+            "Outside content started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
+        ),
+        (false, true) => (
+            "Lift the hold now?",
+            "Outside content started this turn, and its agent is waiting on you. Switching to Full access lifts the hold for this turn too, and allows what only the hold was asking.",
+        ),
     }
 }
 
@@ -1274,6 +1531,64 @@ pub fn sign_in_label(account: &Account) -> String {
     } else {
         format!("{} ({name})", account.id)
     }
+}
+
+/// Parses the version tuple of a Codex Sol model id (`gpt-<ver>-sol`, ASCII
+/// case-insensitive), where `<ver>` is one or more dot-separated non-empty
+/// ASCII unsigned integer segments. Non-Sol and malformed ids return `None`.
+pub fn codex_sol_version(id: &str) -> Option<Vec<u64>> {
+    let lower = id.to_ascii_lowercase();
+    let ver = lower.strip_prefix("gpt-")?.strip_suffix("-sol")?;
+    if ver.is_empty() {
+        return None;
+    }
+    ver.split('.')
+        .map(|seg| {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            seg.parse::<u64>().ok()
+        })
+        .collect()
+}
+
+/// Compares two parsed version tuples numerically with trailing-zero padding
+/// so `[6, 10] > [6, 2] > [6, 1] > [6] == [6, 0] > [5, 6]`.
+pub fn cmp_model_version(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// The Codex Sol version of a model choice, checking `id` first and falling
+/// back to `model`.
+pub fn choice_sol_version(choice: &ModelChoice) -> Option<Vec<u64>> {
+    codex_sol_version(&choice.id).or_else(|| codex_sol_version(&choice.model))
+}
+
+/// Selects the newest `gpt-<version>-sol` model from a Codex login's model
+/// list, breaking exact version ties by keeping the first match.
+pub fn latest_codex_sol(models: &[ModelChoice]) -> Option<&ModelChoice> {
+    let mut best: Option<(Vec<u64>, &ModelChoice)> = None;
+    for choice in models {
+        let Some(version) = choice_sol_version(choice) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_ver, _)| cmp_model_version(&version, best_ver).is_gt())
+        {
+            best = Some((version, choice));
+        }
+    }
+    best.map(|(_, choice)| choice)
 }
 
 #[cfg(test)]
@@ -1370,6 +1685,59 @@ mod tests {
             cwd: "/x".into(),
             is_new: false,
         }
+    }
+
+    fn astra_logins() -> RunnerLogins {
+        RunnerLogins::from_hello(&json!({
+            "providers": [{ "id": "codex", "name": "Codex", "effort": "codex" }],
+            "accounts": [
+                { "id": "codex-main", "provider": "codex", "title": "Codex", "defaultModel": "gpt-6.3-astra", "models": [
+                    { "id": "gpt-6.3-astra", "title": "GPT-6.3-Astra", "effortLevels": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "defaultEffort": "medium" },
+                    { "id": "gpt-6.1-sol", "title": "GPT-6.1-Sol", "effortLevels": ["low", "medium", "high", "xhigh", "max", "ultra"], "defaultEffort": "low" }
+                ]}
+            ]
+        }))
+    }
+
+    fn astra_settings<'a>(
+        l: &'a RunnerLogins,
+        model: &str,
+        effort: Option<&str>,
+    ) -> ChipSettings<'a> {
+        ChipSettings {
+            account: "codex-main".into(),
+            provider: "codex".into(),
+            pool_id: None,
+            model: Some(model.into()),
+            effort: effort.map(str::to_owned),
+            ..settings(l)
+        }
+    }
+
+    #[test]
+    fn persistent_is_available_only_for_a_model_that_lists_it() {
+        let l = astra_logins();
+        let off = astra_settings(&l, "gpt-6.3-astra", None);
+        assert!(off.offers_persistent());
+        assert!(!off.persistent_on());
+        assert_eq!(
+            off.effort_bar_levels(),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        let on = astra_settings(&l, "gpt-6.3-astra", Some("persistent"));
+        assert!(on.persistent_on());
+        assert_eq!(on.model_chip_title(), "GPT-6.3-Astra · Persistent");
+        // The CLI's last level showing through still reads as on.
+        let ran = ChipSettings {
+            effort_in_use: Some("persistent".into()),
+            ..astra_settings(&l, "gpt-6.3-astra", None)
+        };
+        assert!(ran.persistent_on());
+        let sol = astra_settings(&l, "gpt-6.1-sol", None);
+        assert!(!sol.offers_persistent());
+        // A Codex model whose list isn't known never gets it.
+        let unknown = astra_settings(&l, "gpt-9", None);
+        assert!(!unknown.offers_persistent());
     }
 
     #[test]
@@ -1835,6 +2203,289 @@ mod tests {
         assert_eq!(
             l.effort_levels(Some("opus"), &legacy, "claude"),
             vec!["low", "medium", "high", "xhigh", "max"]
+        );
+    }
+    #[test]
+    fn gemini_has_its_service_name_without_provider_metadata() {
+        assert_eq!(provider_title("antigravity"), "Gemini");
+        assert_eq!(
+            RunnerLogins::default().provider_title("antigravity"),
+            "Gemini"
+        );
+    }
+
+    #[test]
+    fn starred_models_filter_by_column_keep_order_and_resolve_initial_tab() {
+        let mut l = logins();
+        l.accounts.push(Account {
+            id: "opencode-main".into(),
+            provider: "opencode".into(),
+            models: vec![ModelChoice {
+                id: "google/gemini-4-neon".into(),
+                model: "google/gemini-4-neon".into(),
+                title: "Gemini 4 Neon".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        l.pools.push(Pool {
+            id: "mixed".into(),
+            title: "Mixed".into(),
+            account_ids: vec![
+                "codex-main".into(),
+                "claude-main".into(),
+                "opencode-main".into(),
+            ],
+            ..Default::default()
+        });
+
+        let mut starred = Vec::new();
+        assert!(toggle_starred_model(
+            &mut starred,
+            "opencode",
+            "google/gemini-4-neon"
+        ));
+        assert!(toggle_starred_model(&mut starred, "claude", "opus"));
+        assert!(toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+        assert!(is_model_starred(&starred, "claude", "opus"));
+        assert!(is_model_starred(&starred, "", "opus"));
+        assert!(!toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+        assert!(!is_model_starred(&starred, "codex", "gpt-6.1-sol"));
+        assert!(toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+
+        // Preserves user's starred order across providers in the mixed pool.
+        let mut s = settings(&l);
+        s.pool_id = Some("mixed".into());
+        s.model = Some("opus".into());
+        let in_mixed = s.starred_rows("mixed", &starred);
+        assert_eq!(
+            in_mixed
+                .iter()
+                .map(|r| (r.provider.as_str(), r.row.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("opencode", "google/gemini-4-neon"),
+                ("claude", "opus"),
+                ("codex", "gpt-6.1-sol"),
+            ]
+        );
+        assert!(in_mixed[1].row.is_selected);
+
+        // In the Claude-only pool, Codex and OpenCode stars are filtered out.
+        let in_claude = s.starred_rows("claude", &starred);
+        assert_eq!(in_claude.len(), 1);
+        assert_eq!(in_claude[0].provider, "claude");
+        assert_eq!(in_claude[0].row.id, "opus");
+
+        // Initial tab opens on Starred when the thread's current model is starred.
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", None, &starred)
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+        // When the thread's current model isn't starred, opens on its provider.
+        s.model = Some("sonnet".into());
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", None, &starred)
+                .as_deref(),
+            Some("claude")
+        );
+        // Explicitly picking Starred stays on Starred even when nothing is starred.
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", Some(STARRED_PROVIDER), &[])
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+    }
+
+    #[test]
+    fn switching_pools_keeps_the_active_category_when_available() {
+        let l = logins();
+        let starred = vec!["opencode:google/gemini-4-neon".into(), "claude:opus".into()];
+        let mut s = settings(&l);
+        s.pool_id = Some("mixed".into());
+        s.model = Some("opus".into());
+
+        // Picker opened on Starred (provider was None before any tab click):
+        // switching from mixed -> claude stays on Starred.
+        let initial = s.resolve_picker_provider_with_starred("mixed", None, &starred);
+        assert_eq!(initial.as_deref(), Some(STARRED_PROVIDER));
+        let carried = s.provider_after_pool_switch("claude", initial.as_deref());
+        assert_eq!(carried.as_deref(), Some(STARRED_PROVIDER));
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("claude", carried.as_deref(), &starred)
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+
+        // Staying on a provider that exists in the target pool keeps it.
+        assert_eq!(
+            s.provider_after_pool_switch("claude", Some("claude"))
+                .as_deref(),
+            Some("claude")
+        );
+
+        // Switching to a pool without that provider drops it so resolution falls back.
+        let missing = s.provider_after_pool_switch("claude", Some("codex"));
+        assert_eq!(missing, None);
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("claude", missing.as_deref(), &starred)
+                .as_deref(),
+            Some("claude")
+        );
+    }
+
+    #[test]
+    fn apply_settings_updates_default_cwd_and_ignores_missing_or_blank() {
+        let mut l = logins();
+        l.defaults.cwd = "/Users/alex/old".into();
+
+        assert!(!l.apply_settings(&json!({})));
+        assert!(!l.apply_settings(&json!({ "defaultCwd": "   " })));
+        assert_eq!(l.defaults.cwd, "/Users/alex/old");
+
+        assert!(l.apply_settings(&json!({ "defaultCwd": " /Users/alex/new " })));
+        assert_eq!(l.defaults.cwd, "/Users/alex/new");
+
+        assert!(!l.apply_settings(&json!({ "defaultCwd": "/Users/alex/new" })));
+    }
+
+    #[test]
+    fn codex_sol_version_parses_only_valid_sol_ids() {
+        assert_eq!(codex_sol_version("gpt-5.6-sol"), Some(vec![5, 6]));
+        assert_eq!(codex_sol_version("gpt-6-sol"), Some(vec![6]));
+        assert_eq!(codex_sol_version("gpt-6.1-sol"), Some(vec![6, 1]));
+        assert_eq!(codex_sol_version("gpt-6.2-sol"), Some(vec![6, 2]));
+        assert_eq!(codex_sol_version("gpt-6.10-sol"), Some(vec![6, 10]));
+        assert_eq!(codex_sol_version("GPT-6.2-Sol"), Some(vec![6, 2]));
+        assert_eq!(codex_sol_version("gpt-6.2.1-sol"), Some(vec![6, 2, 1]));
+
+        for non_sol in [
+            "gpt-6.2-astra",
+            "gpt-6-luna",
+            "gpt-6.1-terra",
+            "gpt-reserve",
+            "codex-auto-review",
+            "gpt-sol",
+            "gpt--sol",
+            "gpt-6.-sol",
+            "gpt-.1-sol",
+            "gpt-6..1-sol",
+            "gpt-6.1a-sol",
+            "gpt-+6.1-sol",
+            "gpt-6.1-sol-mini",
+            "",
+        ] {
+            assert_eq!(codex_sol_version(non_sol), None, "{non_sol}");
+        }
+    }
+
+    #[test]
+    fn cmp_model_version_orders_numerically_with_zero_padding() {
+        use std::cmp::Ordering;
+        assert_eq!(cmp_model_version(&[6, 10], &[6, 2]), Ordering::Greater);
+        assert_eq!(cmp_model_version(&[6, 2], &[6, 1]), Ordering::Greater);
+        assert_eq!(cmp_model_version(&[6, 1], &[6]), Ordering::Greater);
+        assert_eq!(cmp_model_version(&[6], &[6, 0]), Ordering::Equal);
+        assert_eq!(cmp_model_version(&[6], &[5, 6]), Ordering::Greater);
+        assert_eq!(cmp_model_version(&[6, 0, 1], &[6]), Ordering::Greater);
+    }
+
+    #[test]
+    fn latest_codex_sol_picks_newest_regardless_of_order_and_ignores_others() {
+        let m = |id: &str| ModelChoice {
+            id: id.into(),
+            model: id.into(),
+            ..Default::default()
+        };
+
+        // Picks gpt-6.2-sol regardless of input order.
+        let asc = vec![
+            m("gpt-5.6-sol"),
+            m("gpt-6-sol"),
+            m("gpt-6.1-sol"),
+            m("gpt-6.2-sol"),
+        ];
+        assert_eq!(
+            latest_codex_sol(&asc).map(|c| c.id.as_str()),
+            Some("gpt-6.2-sol")
+        );
+
+        let desc = vec![
+            m("gpt-6.2-sol"),
+            m("gpt-6.1-sol"),
+            m("gpt-6-sol"),
+            m("gpt-5.6-sol"),
+        ];
+        assert_eq!(
+            latest_codex_sol(&desc).map(|c| c.id.as_str()),
+            Some("gpt-6.2-sol")
+        );
+
+        let mixed = vec![
+            m("gpt-6.1-sol"),
+            m("gpt-6.2-astra"),
+            m("gpt-6-luna"),
+            m("gpt-6.2-sol"),
+            m("gpt-6.1-terra"),
+            m("gpt-5.6-sol"),
+            m("gpt-6-sol"),
+        ];
+        assert_eq!(
+            latest_codex_sol(&mixed).map(|c| c.id.as_str()),
+            Some("gpt-6.2-sol")
+        );
+
+        // Numeric comparison: 6.10 > 6.2 and 6.1 > 6.
+        let ten_vs_two = vec![m("gpt-6.2-sol"), m("gpt-6.10-sol")];
+        assert_eq!(
+            latest_codex_sol(&ten_vs_two).map(|c| c.id.as_str()),
+            Some("gpt-6.10-sol")
+        );
+        let one_vs_major = vec![m("gpt-6-sol"), m("gpt-6.1-sol")];
+        assert_eq!(
+            latest_codex_sol(&one_vs_major).map(|c| c.id.as_str()),
+            Some("gpt-6.1-sol")
+        );
+
+        // Exact version tie keeps the first match in the slice.
+        let tied = vec![m("gpt-6-sol"), m("gpt-6.0-sol")];
+        assert_eq!(
+            latest_codex_sol(&tied).map(|c| c.id.as_str()),
+            Some("gpt-6-sol")
+        );
+
+        // Works when only gpt-6.1-sol exists (like mock-runner).
+        let mock_only = vec![m("gpt-6.1-sol"), m("gpt-6-luna")];
+        assert_eq!(
+            latest_codex_sol(&mock_only).map(|c| c.id.as_str()),
+            Some("gpt-6.1-sol")
+        );
+
+        // Returns None when no Sol model exists.
+        assert_eq!(latest_codex_sol(&[]), None);
+        let no_sol = vec![
+            m("gpt-6.2-astra"),
+            m("gpt-6-luna"),
+            m("gpt-6.1-terra"),
+            m("gpt-reserve"),
+            m("codex-auto-review"),
+        ];
+        assert_eq!(latest_codex_sol(&no_sol), None);
+
+        // Falls back to `model` if `id` does not match.
+        let fallback = vec![
+            m("gpt-6.1-sol"),
+            ModelChoice {
+                id: "codex-latest".into(),
+                model: "gpt-6.2-sol".into(),
+                title: "GPT-6.2-Sol".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            latest_codex_sol(&fallback).map(|c| c.id.as_str()),
+            Some("codex-latest")
         );
     }
 }

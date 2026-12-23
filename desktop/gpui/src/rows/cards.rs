@@ -43,8 +43,9 @@ pub(crate) fn pill(
         style::label_text(cx),
         style::tertiary_label(cx),
     );
+    let on_accent = style::on_accent_text(cx);
     let (bg, border, fg): (Hsla, Hsla, Hsla) = match (prominent, enabled) {
-        (true, true) => (accent, gpui_kit::transparent_black(), gpui_kit::white()),
+        (true, true) => (accent, gpui_kit::transparent_black(), on_accent),
         (true, false) => (inline_bg, gpui_kit::transparent_black(), tertiary),
         (false, true) => (card_bg, card_border, label),
         (false, false) => (card_bg, card_border, tertiary),
@@ -80,7 +81,7 @@ pub(crate) fn pill(
                 div()
                     .text_size(px(size::SMALL))
                     .text_color(if prominent && enabled {
-                        gpui_kit::white().opacity(0.7)
+                        on_accent.opacity(0.75)
                     } else {
                         tertiary
                     })
@@ -92,7 +93,7 @@ pub(crate) fn pill(
 /// A card's frame: the faint fill, the hairline border, and for one waiting on
 /// Mike an accent bar down its left edge, drawn over the border and following
 /// the corners (`FillView.accent`).
-fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div {
+pub(super) fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div {
     let left = CARD_PAD + if accent.is_some() { ACCENT_BAR } else { 0. };
     div()
         .relative()
@@ -120,7 +121,7 @@ fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div 
 }
 
 /// The vertical room a card leaves (`rowTop + 2` above, `rowBottom + 2` below).
-fn card_row(row: &Row, card: impl IntoElement) -> AnyElement {
+pub(super) fn card_row(row: &Row, card: impl IntoElement) -> AnyElement {
     row_wrap(
         row,
         div()
@@ -164,6 +165,7 @@ fn approval_title(item: &ApprovalItem, cx: &App) -> Div {
         .map(str::trim)
         .filter(|r| !r.is_empty());
     let runner_reason = ApprovalText::runner_reason(&item.request);
+    let ask_reason = ApprovalText::ask_reason(&item.request);
     v_flex()
         .child(
             title.child(
@@ -189,6 +191,15 @@ fn approval_title(item: &ApprovalItem, cx: &App) -> Div {
                     .text_size(px(size::DETAIL))
                     .line_height(px(19.))
                     .text_color(label)
+                    .child(why),
+            )
+        })
+        .when_some(ask_reason, |d, why| {
+            d.child(
+                div()
+                    .text_size(px(size::DETAIL))
+                    .line_height(px(19.))
+                    .text_color(quiet)
                     .child(why),
             )
         })
@@ -595,6 +606,9 @@ impl ThreadPane {
         } else {
             approval_payload(ix, 0, &item.request, item.root.as_deref(), cx)
         };
+        let remote_note = (!start)
+            .then(|| ApprovalText::remote_only_note(&item.request))
+            .flatten();
         let content = v_flex()
             .child(title)
             .child(
@@ -605,6 +619,16 @@ impl ThreadPane {
                     .bg(style::code_background(cx))
                     .child(payload),
             )
+            .when_some(remote_note, |d, note| {
+                d.child(
+                    div()
+                        .mt(px(8.))
+                        .text_size(px(size::DETAIL))
+                        .line_height(px(18.))
+                        .text_color(style::quiet_text(cx))
+                        .child(note),
+                )
+            })
             .child(self.approval_buttons(ix, item, busy, cx));
         card_row(
             row,
@@ -1516,9 +1540,9 @@ impl ThreadPane {
             None => params["decline"] = Value::Bool(true),
         }
         let id = approval_id.to_owned();
-        let client = self.client_handle();
+        let going = crate::call_action(self.client_handle(), "secrets.answer", params);
         cx.spawn(async move |this, cx| {
-            let result = crate::call(client, "secrets.answer", params).await;
+            let result = going.await;
             this.update(cx, |this, cx| {
                 // It went; the card closes when approval.resolved comes.
                 this.rows.secret_states.insert(
@@ -1717,32 +1741,19 @@ impl ThreadPane {
             style::secondary_label(cx),
         );
         let accent = review.is_pending().then(|| style::needs_you_text(cx));
-        let picked = review
-            .response
-            .as_ref()
-            .and_then(|r| r.picked_ids.first())
-            .and_then(|id| review.options.iter().find(|o| &o.id == id));
-        let state = if review.is_pending() {
-            "Waiting for your review".to_owned()
-        } else if review.status == "answered" {
-            picked
-                .map(|o| format!("Picked {}. {}", o.id, o.title))
-                .unwrap_or_else(|| "Notes sent".to_owned())
-        } else if review.status == "superseded" {
-            "Answered in the thread".to_owned()
-        } else {
-            "Review closed".to_owned()
-        };
-        let detail = format!("{} images · {state}", review.options.len());
+        let state = review_state(review);
+        let count = threadbear_core::review::options_count(review);
+        let (_, plural) = threadbear_core::review::options_noun(review);
+        let detail = format!("{count} · {state}");
         let open_title = if review.is_pending() {
-            format!("Compare {} images", review.options.len())
+            format!("Compare {count}")
         } else {
             "Open review".to_owned()
         };
         let open_tip = if review.is_pending() {
-            "Open the images side by side to pick and reply"
+            format!("Open the {plural} beside the thread to pick and reply")
         } else {
-            "Open the review to look at the images and what was sent"
+            format!("Open the review to look at the {plural} and what was sent")
         };
         let opened = review.clone();
         let head = v_flex().child(
@@ -1802,32 +1813,39 @@ impl ThreadPane {
                         format!("Look at {} and what was sent", option.label())
                     },
                 );
-                let name = h_flex()
-                    .mt(px(6.))
-                    .w(px(REVIEW_TILE.0))
-                    .gap(px(5.))
-                    .items_center()
-                    .text_size(px(size::DETAIL))
-                    .line_height(px(style::natural_line(size::DETAIL)))
-                    .text_color(label)
-                    .when(picked_ids.contains(&option.id), |s| {
-                        s.child(
-                            gpui_kit::component::Icon::from(gpui_kit::assets::IconName::Check)
-                                .with_size(px(11.))
-                                .text_color(style::control_accent(cx)),
-                        )
-                    })
-                    .child(div().min_w_0().truncate().child(option.title.clone()))
-                    .when(
-                        review.recommended.as_deref() == Some(option.id.as_str()),
-                        |s| {
+                let name =
+                    h_flex()
+                        .mt(px(6.))
+                        .w(px(REVIEW_TILE.0))
+                        .gap(px(5.))
+                        .items_center()
+                        .text_size(px(size::DETAIL))
+                        .line_height(px(style::natural_line(size::DETAIL)))
+                        .text_color(label)
+                        .when(picked_ids.contains(&option.id), |s| {
                             s.child(
-                                crate::icons::symbol("star.fill")
-                                    .with_size(px(10.))
-                                    .text_color(style::recommended_star(cx)),
+                                gpui_kit::component::Icon::from(gpui_kit::assets::IconName::Check)
+                                    .with_size(px(11.))
+                                    .text_color(style::control_accent(cx)),
                             )
-                        },
-                    );
+                        })
+                        .child(div().min_w_0().truncate().child(
+                            option.question.as_ref().map_or_else(
+                                || option.title.clone(),
+                                |q| format!("{q} · {}", option.title),
+                            ),
+                        ))
+                        .when(
+                            option.suggested
+                                || review.recommended.as_deref() == Some(option.id.as_str()),
+                            |s| {
+                                s.child(
+                                    crate::icons::symbol("star.fill")
+                                        .with_size(px(10.))
+                                        .text_color(style::recommended_star(cx)),
+                                )
+                            },
+                        );
                 tiles = tiles.child(
                     v_flex()
                         .id(("review-tile", ix * 16 + index))
@@ -1855,6 +1873,7 @@ impl ThreadPane {
                         ("review-lead", ix),
                         &note,
                         label,
+                        threadbear_core::open_policy::Origin::ThisMac,
                         &self.summary.cwd,
                         cx,
                     ))
@@ -1885,6 +1904,37 @@ impl ThreadPane {
             row,
             div().py(px(ROW_TOP)).child(card_frame(content, accent, cx)),
         )
+    }
+}
+
+fn review_state(review: &DesignReview) -> String {
+    let picked = review
+        .response
+        .as_ref()
+        .and_then(|r| r.picked_ids.first())
+        .and_then(|id| review.options.iter().find(|o| &o.id == id));
+    if review.is_pending() {
+        "Waiting for your review".to_owned()
+    } else if review.status == "answered" {
+        if review.options.iter().any(|o| o.question.is_some()) {
+            if review
+                .response
+                .as_ref()
+                .is_some_and(|r| !r.later.is_empty())
+            {
+                "Some questions left open".to_owned()
+            } else {
+                "Answers sent".to_owned()
+            }
+        } else {
+            picked
+                .map(|o| format!("Picked {}. {}", o.id, o.title))
+                .unwrap_or_else(|| "Notes sent".to_owned())
+        }
+    } else if review.status == "superseded" {
+        "Answered in the thread".to_owned()
+    } else {
+        "Review closed".to_owned()
     }
 }
 

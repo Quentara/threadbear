@@ -2,36 +2,46 @@
 // sidebar (sidebar.tsx) beside a thread with each finished turn folded to
 // "Worked for 4m 12s" and its reply, and the agent's card of asks joined to
 // the composer. A shared thread (/s/<slug>) is share.tsx.
-import { Component, Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { useMutation } from 'convex/react';
+import { Component, Fragment, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useMutation, useQuery } from 'convex/react';
 import { useLiveQuery } from './live';
 import { InboxProvider, useInbox } from './inbox';
 import { useTranscript } from './transcript';
 import { ConvexError } from 'convex/values';
 import { api } from '../../convex/_generated/api';
-import { go, threadPath, useRoute } from './route';
+import { go, threadPath, useRoute, viewPath } from './route';
 import { stillWorking } from './sections';
 import { useSignInNote, useSigningIn, useToken } from './token';
-import { EditedDrafts, MessageText, Pictures, PlanCard, picturesByRow, ToolRun, Worked, type PageMessage } from './messages';
-import { splitEdited } from './draft';
+import { MessageText, WorkingLine, type PageMessage } from './messages';
+import { TranscriptRows } from './transcript-rows';
 import { ReplyButton } from './reply-button';
 import { OutLink } from './link-confirm';
 import { CommandNote, useCommand } from './command-state';
+import { CouncilStageBar } from './council-bar-view';
+import { doneTaskRows, type TaskTick } from './done-tasks';
+import { DoneTasksStrip } from './done-tasks-view';
+import { canCarryOn, followUpMessage, followUpNotes, giveBackRow, mayCarryOnFrom, takeRow, type TakenRow } from './project-tasks';
+import { SaveTaskDialog, savedLine, useSaveFollowUp, type Saved } from './save-task-dialog';
+import { FollowUpRow } from './follow-up-row';
 import { STOP_HOLD_MS, unqueued } from './command';
 import { holdStop, releaseStop, stopHeldFor } from './stop-hold';
 import { withFailed, withoutSent } from './composer-draft';
+import { isPaged, nextUnanswered } from './ask-pager';
 import { previewOf, ShareControl, SharePage } from './share';
 import { busy, Lists, ResizeHandle, type Row, useSidebarWidth } from './sidebar';
 import { Pop } from './menu';
-import { pastedOf } from './picture-chips';
+import { TaskWorkspace } from './task-workspace';
 import { Rail } from './rail';
 // Loaded only when it's opened: the viewer's diagrams are most of its size.
 const MachinesPage = lazy(() => import('./machines'));
+// The design review board, loaded when one is opened.
+const ThreadReviews = lazy(() => import('./review-board'));
+import { OpenReview } from './review-open';
 import { NewThread, ProjectPage, ProjectsList, RunnerPage, RunnersList, ScheduledList, SchedulePage, UsageList, UsagePage } from './pages';
-import { duration, fold, gapLabel, isNote, splitTurns, type Item } from './turns';
-import { folderName, sender } from './format';
+import { doneCardSeq, duration, fold, isNote, splitTurns } from './turns';
+import { folderName, linkWords } from './format';
+import { lastSleepNoteSeq, type NoteButtonId } from './note-card';
 import * as Icon from './icons';
-import { ReviewRow } from './review-row';
 import { reviewSeq, type LabReviewLedger } from './lab-review';
 
 type Approval = NonNullable<Row['pendingApproval']>;
@@ -82,9 +92,13 @@ function SignIn({ expired }: { expired?: boolean }) {
       <h1>Threadbear</h1>
       {note ? <p>{note}</p> : null}
       <p>{expired ? 'This browser’s sign-in has expired or been revoked.' : 'This browser isn’t signed in yet.'}</p>
-      <p>On the Mac, open Threadbear, then Settings › Phone &amp; browser › Open signed in.</p>
+      <p className="signin-actions">
+        <a className="btn primary" href="threadbear://sign-in">
+          Sign in with Threadbear
+        </a>
+      </p>
       <p className="muted small">
-        It opens this site in your browser, signed in. From a terminal instead, in the repo: <code>npm run web:sign-in</code> (add <code>-- --qr</code> for a code to scan on another device).
+        Or open Threadbear on your Mac › Settings › Phone &amp; browser › Open signed in. From a terminal: <code>npm run web:sign-in</code>.
       </p>
     </main>
   );
@@ -130,42 +144,136 @@ function Shell({ token, route }: { token: string; route: ReturnType<typeof useRo
   const id = route.page === 'scheduled' || route.page === 'projects' || route.page === 'runners' || route.page === 'usage' ? route.id : undefined;
   const [width, setWidth] = useSidebarWidth();
   const shell = useRef<HTMLDivElement>(null);
+  if (route.page === 'tasks') {
+    return (
+      <div className="app-frame">
+        <AccessRequestBanners token={token} />
+        <div className="shell task-shell">
+          <Rail token={token} route={route} />
+          <TaskWorkspace token={token} />
+        </div>
+      </div>
+    );
+  }
   // On a phone there's one column: a list, or what's open from it.
   const open = !!selected || !!id || route.page === 'new';
   return (
-    <div ref={shell} className={`shell ${open ? 'has-thread' : ''}`} style={{ '--sidebar-width': `${width}px` } as CSSProperties}>
-      <Rail token={token} route={route} />
-      <aside className="sidebar">
-        {route.page === 'scheduled' ? (
-          <ScheduledList token={token} selected={id} />
-        ) : route.page === 'projects' ? (
-          <ProjectsList token={token} selected={route.page === 'projects' && id && route.runnerId ? { runnerId: route.runnerId, id } : undefined} />
-        ) : route.page === 'runners' ? (
-          <RunnersList token={token} selected={id} />
-        ) : route.page === 'usage' ? (
-          <UsageList token={token} selected={id} />
-        ) : (
-          <Lists token={token} selected={selected} isNew={route.page === 'new'} />
-        )}
-        <ResizeHandle shell={shell} width={width} setWidth={setWidth} />
-      </aside>
-      <main className="main">
-        {selected ? (
-          <ThreadView key={selected} token={token} threadId={selected} />
-        ) : route.page === 'new' ? (
-          <NewThread token={token} />
-        ) : route.page === 'scheduled' && id ? (
-          <SchedulePage key={id} token={token} id={id} />
-        ) : route.page === 'projects' && id ? (
-          <ProjectPage key={`${route.runnerId ?? ''}/${id}`} token={token} runnerId={route.runnerId} id={id} />
-        ) : route.page === 'runners' && id ? (
-          <RunnerPage key={id} token={token} id={id} />
-        ) : route.page === 'usage' && id ? (
-          <UsagePage key={id} token={token} id={id} />
-        ) : (
-          <Empty text={route.page === 'scheduled' ? 'Pick a schedule.' : route.page === 'projects' ? 'Pick a project.' : route.page === 'runners' ? 'Pick a runner.' : route.page === 'usage' ? 'Pick a login.' : 'Pick a thread.'} />
-        )}
-      </main>
+    <div className="app-frame">
+      <AccessRequestBanners token={token} />
+      <div ref={shell} className={`shell ${open ? 'has-thread' : ''}`} style={{ '--sidebar-width': `${width}px` } as CSSProperties}>
+        <Rail token={token} route={route} />
+        <aside className="sidebar">
+          {route.page === 'scheduled' ? (
+            <ScheduledList token={token} selected={id} />
+          ) : route.page === 'projects' ? (
+            <ProjectsList token={token} selected={route.page === 'projects' && id && route.runnerId ? { runnerId: route.runnerId, id } : undefined} />
+          ) : route.page === 'runners' ? (
+            <RunnersList token={token} selected={id} />
+          ) : route.page === 'usage' ? (
+            <UsageList token={token} selected={id} />
+          ) : (
+            <Lists token={token} selected={selected} isNew={route.page === 'new'} />
+          )}
+          <ResizeHandle shell={shell} width={width} setWidth={setWidth} />
+        </aside>
+        <main className="main">
+          {selected ? (
+            <ThreadView key={selected} token={token} threadId={selected} />
+          ) : route.page === 'new' ? (
+            <NewThread token={token} />
+          ) : route.page === 'scheduled' && id ? (
+            <SchedulePage key={id} token={token} id={id} />
+          ) : route.page === 'projects' && id ? (
+            <ProjectPage key={`${route.runnerId ?? ''}/${id}`} token={token} runnerId={route.runnerId} id={id} />
+          ) : route.page === 'runners' && id ? (
+            <RunnerPage key={id} token={token} id={id} />
+          ) : route.page === 'usage' && id ? (
+            <UsagePage key={id} token={token} id={id} />
+          ) : (
+            <Empty text={route.page === 'scheduled' ? 'Pick a schedule.' : route.page === 'projects' ? 'Pick a project.' : route.page === 'runners' ? 'Pick a runner.' : route.page === 'usage' ? 'Pick a login.' : 'Pick a thread.'} />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+const ACCESS_REQUESTS_API = 129;
+// phone:update's unarchive takes Quiet inbox's "Should've shown me" verdict.
+const SHOULD_HAVE_SHOWN_API = 156;
+
+function AccessRequestBanners({ token }: { token: string }) {
+  const me = useQuery(api.phone.me, { token });
+  const supported = me?.apiVersion !== undefined && me.apiVersion >= ACCESS_REQUESTS_API;
+  const requests = useLiveQuery(api.phone.artifactAccessRequests, supported ? { token } : 'skip');
+  const resolve = useMutation(api.phone.resolveArtifactAccessRequest);
+  const [busy, setBusy] = useState<Record<string, 'makePublic' | 'ignore'>>({});
+  const [error, setError] = useState<string>();
+
+  if (!requests?.length) return null;
+
+  const answer = async (id: string, action: 'makePublic' | 'ignore', expectedUpdatedAt?: number) => {
+    if (busy[id]) return;
+    setError(undefined);
+    setBusy((prev) => ({ ...prev, [id]: action }));
+    try {
+      const res = await resolve({
+        token,
+        id,
+        action,
+        ...(action === 'makePublic' && expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+      });
+      if (!res.ok) setError(res.error ?? 'Could not update page access.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not update page access.');
+    } finally {
+      setBusy((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  return (
+    <div className="access-banners">
+      {requests.slice(0, 4).map((req) => {
+        const state = busy[req.id];
+        const more = Math.max(0, (req.count ?? 1) - 1);
+        const headline = req.requesterName
+          ? more === 0
+            ? `“${req.requesterName}” asked to view “${req.title}”`
+            : more === 1
+              ? `“${req.requesterName}” and 1 other asked to view “${req.title}”`
+              : `“${req.requesterName}” and ${more} others asked to view “${req.title}”`
+          : more === 0
+            ? `Someone asked to view “${req.title}”`
+            : `${req.count} people asked to view “${req.title}”`;
+        return (
+          <div key={req.id} className="access-banner">
+            <span className="access-banner-text" title={headline}>{headline}</span>
+            <div className="access-banner-actions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={Boolean(state)}
+                onClick={() => void answer(req.id, 'makePublic', req.artifactUpdatedAt)}
+              >
+                {state === 'makePublic' ? 'Making public…' : 'Make public'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={Boolean(state)}
+                onClick={() => void answer(req.id, 'ignore')}
+              >
+                {state === 'ignore' ? 'Ignoring…' : 'Ignore'}
+              </button>
+            </div>
+          </div>
+        );
+      })}
+      {error ? <div className="access-banner-error">{error}</div> : null}
     </div>
   );
 }
@@ -187,14 +295,22 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   // For thread: links, as agents may give only the start of an id.
   const inbox = useInbox();
   const update = useMutation(api.phone.update);
-  // The ... menu's Star, Hibernate, Wake, Archive and Bring back, and the
-  // done card's Archive: one at a time, each said under the thread.
+  // Should've shown me's verdict needs a backend of SHOULD_HAVE_SHOWN_API.
+  const me = useQuery(api.phone.me, { token });
+  // The ... menu's Star, Hibernate, Wake, Archive and Bring back, the
+  // done card's Archive and a note's Wake now and Should've shown me: one
+  // at a time, each said under the thread.
   const change = useCommand(token);
   const bottom = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const keepFromBottom = useRef<number | null>(null);
   const seen = useRef(false);
+  // The design review board over the page: a review's id, '' for the pending list.
+  const [reviewShown, setReviewShown] = useState<string>();
   const lastSeq = shown?.messages.at(-1)?.seq;
+  // What the Done card's ticks, asks and saves are kept against: a note
+  // after it (a thread started from one of its rows) doesn't clear them.
+  const cardSeq = shown ? doneCardSeq(shown.messages) : undefined;
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'end' });
   }, [lastSeq, t?.status]);
@@ -210,7 +326,8 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   useEffect(() => {
     if (!t || seen.current) return;
     seen.current = true;
-    if (t.unread || t.needsYou) void update({ token, threadId, change: { markSeen: true } });
+    // Best effort: a refused one (too many sent for now) leaves it unread, which is all it does.
+    if (t.unread || t.needsYou) update({ token, threadId, change: { markSeen: true } }).catch(() => undefined);
   }, [t, token, threadId, update]);
 
   useEffect(() => {
@@ -221,23 +338,49 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   }, [t?.title]);
 
   const rows = (shown?.messages ?? []) as PageMessage[];
-  const items = useMemo(() => fold(rows, t ? busy(t) : false), [rows, t?.status]);
+  const review = t?.review as LabReviewLedger | undefined;
   // Without the login notes, which only the fold places: everything else
   // here (links to steps, pictures, the review's place) is about what Mike
   // and the agent said and did.
   const messages = useMemo(() => rows.filter((m) => !isNote(m)), [rows]);
+  const keepTurn = !t
+    ? undefined
+    : t.status === 'error' || t.status === 'stopped' || t.status === 'waiting'
+      ? messages.at(-1)?.turn
+      : t.needs === 'you' || review?.findings.some((f) => f.outcome === 'left')
+        ? (t.cardTurn ?? messages.at(-1)?.turn)
+        : undefined;
+  const items = useMemo(() => fold(rows, t ? busy(t) : false, keepTurn), [rows, t?.status, keepTurn]);
+  // Wake now goes only on the last note that put it to sleep or woke it.
+  const lastSleepSeq = useMemo(() => lastSleepNoteSeq(shown?.messages ?? []), [shown?.messages]);
   if (!shown || !t) return <div className="pad muted">Loading…</div>;
 
   // A live page (API 95) runs only in the Mac and iPhone apps' sealed views:
   // here it's its title, never an <img> or a link to its file.
   const pictures = (shown.images ?? []).filter((p) => (p as { mediaType?: string }).mediaType !== 'text/html');
-  const inText = new Map(pictures.filter((p) => p.src).map((p) => [p.src!, p.url]));
-  const after = picturesByRow(messages, pictures);
-  const linkTo = (id: string) => threadPath(inbox?.find((r) => r.threadId.startsWith(id))?.threadId ?? id);
+  const resolveThreadId = (id: string) => inbox?.find((r) => r.threadId.startsWith(id))?.threadId;
+  const linkTo = (id: string) => threadPath(resolveThreadId(id) ?? id);
   const act = (c: Parameters<typeof update>[0]['change']) => void change.run(() => update({ token, threadId, change: c }), undefined);
+  // A note's buttons, as the Mac's (note-card.ts noteButtons).
+  const noteActions = {
+    now: {
+      asleep: t.view === 'hibernating' || !!t.snoozedUntil,
+      archived: t.view === 'den' || !!t.archivedAt,
+      lastSleepSeq,
+      canSayShouldHaveShown: me?.apiVersion !== undefined && me.apiVersion >= SHOULD_HAVE_SHOWN_API,
+    },
+    busy: change.busy,
+    press: (id: NoteButtonId) => {
+      if (id === 'wake') act({ wake: true });
+      else if (id === 'shouldHaveShown') act({ unarchive: true, verdict: 'shouldHaveShown' });
+      else go(viewPath(id === 'schedules' ? 'scheduled' : 'usage'));
+    },
+  };
   // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
-  const review = t.review as LabReviewLedger | undefined;
-  const reviewAt = review ? reviewSeq(messages, t.cardTurn) : undefined;
+  const reviewAt = review ? reviewSeq(messages, t.cardTurn, items) : undefined;
+  // The message the thread opened with sets it up, so it stays open where
+  // later schedules' and threads' messages fold (Model::opening_message).
+  const openingSeq = shown.hasMore ? undefined : messages.find((m) => m.role === 'user')?.seq;
 
   // The meta line under the last reply: how long its turn took and what the
   // thread has cost, as on the Mac.
@@ -253,81 +396,42 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
     return b ? <ReplyButton key={id} token={token} threadId={threadId} button={b} title={title} threadPath={linkTo} /> : <>{title}</>;
   };
 
-  const renderItem = (item: Item<PageMessage>): ReactNode => {
-    if (item.kind === 'worked') {
-      return (
-        <Worked key={`w${item.key}`} ms={item.ms}>
-          {item.items.map((w) => (w.kind === 'tools' ? <ToolRun key={w.items[0]!.seq} items={w.items} open source={{ token, threadId }} /> : renderItem(w)))}
-        </Worked>
-      );
-    }
-    if (item.kind === 'tools') {
-      return (
-        <div key={item.items[0]!.seq}>
-          <ToolRun items={item.items} source={{ token, threadId }} />
-          <Pictures items={item.items.flatMap((m) => after.get(m.seq) ?? [])} />
-        </div>
-      );
-    }
-    if (item.kind === 'gap') {
-      // "5 min later · Codex answered": the wait before a turn the agent woke
-      // up for, or the runner's own message started, as the Mac draws it.
-      return (
-        <div key={`g${item.gap.seq}`} className="turn-gap">
-          <span>{gapLabel(item.gap)}</span>
-        </div>
-      );
-    }
-    const m = item.m;
-    if (item.kind === 'note') {
-      return (
-        <div key={m.seq} className="login-note">
-          {m.text}
-        </div>
-      );
-    }
-    const from = sender(m);
-    // Drafts he changed, sent on the end of his words: chips, not the raw fences.
-    const edited = !from && m.role === 'user' ? splitEdited(m.text) : undefined;
-    const shownText = edited ? edited.words : m.text;
-    return (
-      <Fragment key={m.seq}>
-      {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
-      <div className={`msg ${m.role}`}>
-        {from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
-        {m.plan && m.role === 'assistant' ? <PlanCard m={m} pictures={inText} rows={messages} threadPath={linkTo} button={buttonFor(m)} /> : from ? <MessageText text={from.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : edited && !shownText.trim() ? null : <MessageText text={shownText} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} pictureChips={m.role === 'user'} pasted={m.role === 'user' ? pastedOf(pictures, m.seq, shownText).byNumber : undefined} button={m.role === 'assistant' ? buttonFor(m) : undefined} />}
-        {edited ? <EditedDrafts drafts={edited.drafts} /> : null}
-        <Pictures items={[...(after.get(m.seq) ?? []), ...(m.role === 'user' ? pastedOf(pictures, m.seq, shownText).unplaced : [])]} />
-      </div>
-      </Fragment>
-    );
-  };
-
   return (
+    <OpenReview.Provider value={setReviewShown}>
     <article className="thread">
-      <header className="thread-head">
-        <button className="icon-btn back" onClick={() => go('/')} aria-label="Back to the threads" title="Back to the threads">
+      <header className="thread-head tb-header">
+        <button type="button" className="tb-icon-btn back" onClick={() => go('/')} aria-label="Back to the threads" title="Back to the threads">
           <Icon.Back />
         </button>
-        <div className="crumbs" title={t.cwd}>
-          <span className="folder">{folderName(t.cwd)}</span>
-          <span className="sep">/</span>
-          <h1>{t.title || 'Untitled'}</h1>
+        <div className="tb-header-left" title={`In ${t.cwd}`}>
+          <span className="tb-header-folder" aria-hidden="true" title={folderName(t.cwd)}>
+            <Icon.Folder />
+          </span>
+          <h1 className="tb-title">{t.title || 'Untitled'}</h1>
         </div>
-        <ShareControl token={token} threadId={threadId} share={t.share} preview={previewOf(t.title, messages, pictures.filter((p) => !p.src?.startsWith('picture:')))} />
-        <MoreMenu
-          items={[
-            { label: 'Copy link', icon: <Icon.Link />, run: () => void navigator.clipboard.writeText(location.origin + location.pathname) },
-            { label: t.starredAt ? 'Unstar' : 'Star', icon: t.starredAt ? <Icon.StarOff /> : <Icon.Star />, run: () => act({ star: !t.starredAt }), busy: change.busy },
-            t.view === 'hibernating' || t.snoozedUntil ? { label: 'Wake', icon: <Icon.Sun />, run: () => act({ wake: true }), busy: change.busy } : t.view === 'inbox' ? { label: 'Hibernate', icon: <Icon.Moon />, run: () => act({ snooze: { untilRestart: true } }), busy: change.busy } : null,
-            t.view === 'den' ? { label: 'Bring back', icon: <Icon.Inbox />, run: () => act({ unarchive: true }), busy: change.busy } : { label: 'Archive', icon: <Icon.Archive />, run: () => act({ archive: true }), busy: change.busy },
-          ]}
-        />
+        <div className="tb-header-actions">
+          {(t.pendingReviews ?? 0) > 0 ? (
+            <button type="button" className="tb-pill-btn reviews-btn" onClick={() => setReviewShown('')} title="Read the pending design reviews and answer">
+              <Icon.Boards />
+              Reviews
+            </button>
+          ) : null}
+          <ShareControl token={token} threadId={threadId} share={t.share} compact preview={previewOf(t.title, messages, pictures.filter((p) => !p.src?.startsWith('picture:')))} />
+          <MoreMenu
+            items={[
+              { label: 'Copy link', icon: <Icon.Link />, run: () => void navigator.clipboard.writeText(location.origin + location.pathname) },
+              { label: t.starredAt ? 'Unstar' : 'Star', icon: t.starredAt ? <Icon.StarOff /> : <Icon.Star />, run: () => act({ star: !t.starredAt }), busy: change.busy },
+              t.view === 'hibernating' || t.snoozedUntil ? { label: 'Wake', icon: <Icon.Sun />, run: () => act({ wake: true }), busy: change.busy } : t.view === 'inbox' ? { label: 'Hibernate', icon: <Icon.Moon />, run: () => act({ snooze: { untilRestart: true } }), busy: change.busy } : null,
+              t.view === 'den' ? { label: 'Bring back', icon: <Icon.Inbox />, run: () => act({ unarchive: true }), busy: change.busy } : { label: 'Archive', icon: <Icon.Archive />, run: () => act({ archive: true }), busy: change.busy },
+            ]}
+          />
+        </div>
       </header>
 
       <div className="messages" ref={list}>
         {shown.hasMore ? (
           <button
+            type="button"
             className="btn earlier"
             disabled={shown.loadingMore}
             onClick={() => {
@@ -339,12 +443,23 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
             {shown.loadingMore ? 'Loading…' : 'Load earlier messages'}
           </button>
         ) : null}
-        {items.map(renderItem)}
+        <TranscriptRows
+          items={items}
+          messages={messages}
+          pictures={pictures}
+          busy={busy(t)}
+          openingSeq={openingSeq}
+          toolSource={{ token, threadId }}
+          threadPath={linkTo}
+          resolveThreadId={resolveThreadId}
+          buttonFor={buttonFor}
+          review={review}
+          reviewAt={reviewAt}
+          noteActions={noteActions}
+        />
         {meta ? <div className="meta">{meta}</div> : null}
         {busy(t) ? (
-          <div className="working">
-            <span className="spinner" /> {t.working || 'Working…'}
-          </div>
+          <WorkingLine text={t.working} />
         ) : t.status === 'error' ? (
           <div className="failed-note">The last turn failed. Send a message to try again.</div>
         ) : null}
@@ -353,9 +468,16 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
 
       <div className="dock">
         <CommandNote command={change} sending />
-        <Dock token={token} thread={t} lastSeq={lastSeq} onArchive={() => act({ archive: true })} archiving={change.busy} linkTo={linkTo} />
+        {t.council ? <CouncilStageBar token={token} threadId={threadId} bar={t.council} /> : null}
+        <Dock token={token} thread={t} cardSeq={cardSeq} onArchive={() => act({ archive: true })} archiving={change.busy} linkTo={linkTo} />
       </div>
+      {reviewShown !== undefined ? (
+        <Suspense fallback={<div className="rb"><div className="rb-wait center"><span className="spinner" /></div></div>}>
+          <ThreadReviews token={token} threadId={threadId} reviewId={reviewShown} onClose={() => setReviewShown(undefined)} />
+        </Suspense>
+      ) : null}
     </article>
+    </OpenReview.Provider>
   );
 }
 
@@ -396,12 +518,14 @@ function bookedWhen(at: string): string {
   return d.toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 }
 
-// What the composer sent, to put back if it fails.
-type Draft = { text: string; picks: { card?: number; by: Record<number, number> }; ticked: { seq?: number; set: Set<number> } };
+// What the composer sent, to put back if it fails. ticked and explained:
+// the Done card's rows to carry on and to ask about, for its last message.
+type Draft = { text: string; picks: { card?: number; by: Record<number, number> }; ticked: { seq?: number; set: Set<number> }; explained: { seq?: number; set: Set<number> } };
 
-function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { token: string; thread: Row; lastSeq?: number; onArchive: () => void; archiving: boolean; linkTo: (id: string) => string }) {
+function Dock({ token, thread: t, cardSeq, onArchive, archiving, linkTo }: { token: string; thread: Row; cardSeq?: number; onArchive: () => void; archiving: boolean; linkTo: (id: string) => string }) {
   const send = useMutation(api.phone.send);
   const interrupt = useMutation(api.phone.interrupt);
+  const openReview = useContext(OpenReview);
   const [text, setText] = useState('');
   // Stop pressed: a spinner in its place, taking no more clicks, until the
   // turn is over (or STOP_HOLD_MS after its runner said done, as the iPhone
@@ -441,7 +565,15 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
   const stopLocked = stopCmd.busy || (carried > 0 && stopCmd.state.kind === 'idle');
   // Picks on the card of asks: ask index to choice index, for one card.
   const [picks, setPicks] = useState<Draft['picks']>({ by: {} });
+  const [pager, setPager] = useState<{ threadId?: string; card?: number; page: number }>({ page: 0 });
+  const pageTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(pageTimerRef.current), [t.threadId, t.asksSeq]);
+  // After a pick pages on by itself, focus goes to the new ask's first choice,
+  // so a keyboard or screen reader isn't left on a button that's gone.
+  const asksRef = useRef<HTMLElement>(null);
+  const focusPageRef = useRef(false);
   const [ticked, setTicked] = useState<Draft['ticked']>({ set: new Set() });
+  const [explained, setExplained] = useState<Draft['explained']>({ set: new Set() });
   // The composer keeps what's typed and picked until the backend has the
   // message, and gets it back if it fails later: its words above whatever
   // is there now (composer-draft.ts), its picks and ticks only where there
@@ -451,6 +583,7 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
       setText((cur) => withoutSent(cur, d.text));
       setPicks((cur) => (cur === d.picks ? { by: {} } : cur));
       setTicked((cur) => (cur === d.ticked ? { set: new Set() } : cur));
+      setExplained((cur) => (cur === d.explained ? { set: new Set() } : cur));
     },
     onFailed: (_error, d, queued) => {
       // Never queued: it was never taken out of the composer.
@@ -458,11 +591,57 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
       setText((cur) => withFailed(cur, d.text));
       setPicks((cur) => (Object.values(cur.by).some((n) => n >= 0) ? cur : d.picks));
       setTicked((cur) => (cur.set.size ? cur : d.ticked));
+      setExplained((cur) => (cur.set.size ? cur : d.explained));
     },
   });
   const holding = unqueued(sending.state);
+  // A tick on the done card's Tasks strip: shown at once, one at a time,
+  // and back as it was with the reason if the runner refuses it.
+  const update = useMutation(api.phone.update);
+  const taskCmd = useCommand<TaskTick>(token);
+  // Save as task on a follow-up row: the row whose form is open, and what
+  // each row saved as, both for this card only (its last message's seq).
+  const saveFollowUp = useSaveFollowUp(token, t.runnerId, t.threadId);
+  const [saving, setSaving] = useState<{ seq?: number; index: number }>();
+  const [saved, setSaved] = useState<{ seq?: number; rows: Record<number, Saved> }>({ rows: {} });
+  // Start it in a new thread on a follow-up row, from a backend with
+  // phone:carryOn, on a runner that isn't one thread's box.
+  const me = useQuery(api.phone.me, { token });
+  const runners = useLiveQuery(api.phone.runners, canCarryOn(me?.apiVersion) ? { token } : 'skip');
+  const carryOnOk = canCarryOn(me?.apiVersion) && mayCarryOnFrom(runners, t.runnerId);
   const asks = !busy(t) && !t.pendingApproval ? (t.asks ?? []) : [];
   const by = picks.card === t.asksSeq ? picks.by : {};
+  const paged = isPaged(asks);
+  const sameCard = pager.threadId === t.threadId && pager.card === t.asksSeq;
+  const page = Math.min(sameCard ? pager.page : 0, Math.max(0, asks.length - 1));
+  const pickAsk = (index: number, choice: number) => {
+    clearTimeout(pageTimerRef.current);
+    const nextBy = { ...by, [index]: by[index] === choice ? -1 : choice };
+    setPicks({ card: t.asksSeq, by: nextBy });
+    if (!paged || nextBy[index]! < 0) return;
+    const to = nextUnanswered(index, asks.length, nextBy, false);
+    if (to === null) return;
+    const threadKey = t.threadId;
+    const card = t.asksSeq;
+    pageTimerRef.current = setTimeout(
+      () =>
+        setPager((cur) => {
+          if ((cur.threadId === threadKey && cur.card === card ? cur.page : 0) !== page) return cur;
+          focusPageRef.current = true;
+          return { threadId: threadKey, card, page: to };
+        }),
+      300,
+    );
+  };
+  useEffect(() => {
+    if (!focusPageRef.current) return;
+    focusPageRef.current = false;
+    asksRef.current?.querySelector<HTMLElement>('.choices button')?.focus();
+  }, [page]);
+  const goPage = (p: number) => {
+    clearTimeout(pageTimerRef.current);
+    setPager({ threadId: t.threadId, card: t.asksSeq, page: p });
+  };
   // Waiting on its own work isn't done, as on the Mac (19 Nov: a thread
   // waiting for CI before it could land said Done and was archived).
   const finished = !busy(t) && !t.needsYou && !t.pendingApproval && !asks.length && !t.archivedAt && !t.working && !stillWorking(t);
@@ -470,24 +649,45 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
   // What the runner found still open (docs/protocol/threads.md, "Loose ends"), as
   // on the Mac and the phone: open ones first, then booked check-ins.
   const ends = finished ? [...(t.looseEnds ?? []).filter((e) => e.kind !== 'scheduled'), ...(t.looseEnds ?? []).filter((e) => e.kind === 'scheduled')] : [];
-  const follow = ticked.seq === lastSeq ? [...ticked.set].sort().map((i) => next[i]).filter((x): x is string => !!x) : [];
+  const pickOne = t.nextPick === 'one' && next.length > 1;
+  // Why each row is suggested, the muted line under it (API 163).
+  const notes = followUpNotes(next.length, t.nextNotes);
+  const tickOnItsWay = taskCmd.state.kind === 'idle' || taskCmd.state.kind === 'failed' ? undefined : taskCmd.state.payload;
+  const closes = doneTaskRows(finished ? t.doneTasks : undefined, tickOnItsWay);
+  const tick = (key: string, on: boolean, change: { taskClosing: { taskId: string; on: boolean } }) => void taskCmd.run(() => update({ token, threadId: t.threadId, change }), { key, on });
+  const rowsOf = (set: { seq?: number; set: Set<number> }) => (set.seq === cardSeq ? [...set.set].sort((a, b) => a - b).map((i) => next[i]).filter((x): x is string => !!x) : []);
+  const follow = rowsOf(ticked);
+  const explain = rowsOf(explained);
 
   const submit = async () => {
     const answers = asks.flatMap((a, i) => (by[i] !== undefined && choices(a)[by[i]!] !== undefined ? [{ index: i, action: a.action, answer: choices(a)[by[i]!]! }] : []));
     const extra = text.trim();
-    const body = follow.length ? followUpMessage(follow, extra) : answers.length ? answerMessage(asks.length, answers, extra) : extra;
+    const body = follow.length || explain.length ? followUpMessage(follow, explain, extra) : answers.length ? answerMessage(asks.length, answers, extra) : extra;
     if (!body) return;
-    await sending.run(() => send({ token, threadId: t.threadId, text: body, ...(answers.length ? { answers: answers.map(({ action, answer }) => ({ action, answer })) } : {}) }), { text, picks, ticked }, { again: true });
+    await sending.run(() => send({ token, threadId: t.threadId, text: body, ...(answers.length ? { answers: answers.map(({ action, answer }) => ({ action, answer })) } : {}) }), { text, picks, ticked, explained }, { again: true });
   };
 
   const card = t.pendingApproval ? (
     <ApprovalCard key={t.pendingApproval.approvalId} token={token} threadId={t.threadId} approval={t.pendingApproval} />
   ) : asks.length ? (
-    <section className="card">
+    <section className="card" ref={asksRef}>
       <h2>
         ✋ {asks.length === 1 ? 'Decision needed' : 'Decisions needed'}
+        {paged ? (
+          <span className="pager">
+            <button type="button" className="btn plain" disabled={page === 0} onClick={() => goPage(page - 1)} aria-label="Previous ask" title="Previous ask">
+              ‹
+            </button>
+            <span className="of" aria-live="polite">
+              {page + 1} of {asks.length}
+            </span>
+            <button type="button" className="btn plain" disabled={page === asks.length - 1} onClick={() => goPage(page + 1)} aria-label="Next ask" title="Next ask">
+              ›
+            </button>
+          </span>
+        ) : null}
       </h2>
-      {asks.map((a, i) => (
+      {asks.map((a, i) => (paged && i !== page ? null : (
         <Fragment key={i}>
           <div className="ask-q">
             <MessageText text={`${asks.length > 1 ? `${i + 1}. ` : ''}${a.action.replace(/\s*\n\s*/g, ' ').trim()}`} />
@@ -514,11 +714,11 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
                   >
                     {l.title}
                   </a>
-                ) : /^review:/i.test(l.url) ? (
-                  // A show_options review in this thread: its window is on the Mac.
-                  <span key={l.url} className="btn inert-link" title="This review opens in Threadbear on your Mac or iPhone">
-                    {l.title} (on your Mac or iPhone)
-                  </span>
+                ) : /^review:/i.test(l.url) && openReview ? (
+                  // A show_options review in this thread: its board opens over the page.
+                  <button key={l.url} className="btn primary" onClick={() => openReview(l.url.slice(7).trim())} title="Open the design review">
+                    {l.title}
+                  </button>
                 ) : (
                   <OutLink key={l.url} className="btn primary" href={l.url}>
                     {l.title} ↗
@@ -530,7 +730,7 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
           {choices(a).length ? (
             <div className="choices">
               {choices(a).map((c, n) => (
-                <button key={n} className={`choice ${by[i] === n ? 'on' : ''}`} disabled={holding} onClick={() => setPicks({ card: t.asksSeq, by: { ...by, [i]: by[i] === n ? -1 : n } })}>
+                <button key={n} className={`choice ${by[i] === n ? 'on' : ''}`} disabled={holding} onClick={() => pickAsk(i, n)}>
                   <span className="radio" />
                   <span>
                     {c}
@@ -544,13 +744,13 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
             </div>
           ) : null}
         </Fragment>
-      ))}
+      )))}
     </section>
-  ) : next.length || ends.length ? (
+  ) : next.length || ends.length || closes.length ? (
     <section className="card">
       <h2>
         Done
-        <button className="btn plain" style={{ marginLeft: 'auto' }} disabled={archiving} onClick={onArchive}>
+        <button className="btn plain" style={{ marginLeft: 'auto' }} disabled={archiving || taskCmd.busy} title={taskCmd.busy ? 'Saving your task tick first' : undefined} onClick={onArchive}>
           Archive
         </button>
       </h2>
@@ -577,49 +777,91 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
           ))}
         </div>
       ) : null}
+      <DoneTasksStrip
+        closes={closes}
+        busy={taskCmd.busy || holding}
+        onClose={(c) => tick(c.key, !c.on, { taskClosing: { taskId: c.taskId, on: !c.on } })}
+      />
       {next.length ? (() => {
-        const pickOne = t.nextPick === 'one' && next.length > 1;
         return (
           <div className="choices">
             <div className="loose-label">{pickOne ? 'Or pick one' : 'Or carry on'}</div>
             {next.map((n, i) => {
-              const on = ticked.seq === lastSeq && ticked.set.has(i);
-              const suggested = pickOne && t.nextSuggested === i;
-              return (
-                <button
-                  key={i}
-                  className={`choice ${on ? 'on' : ''}`}
-                  disabled={holding}
-                  onClick={() => {
-                    const set = new Set(ticked.seq === lastSeq ? ticked.set : []);
-                    if (on) set.delete(i);
-                    else {
-                      if (pickOne) set.clear();
-                      set.add(i);
-                    }
-                    setTicked({ seq: lastSeq, set });
-                  }}
-                >
-                  <span className={pickOne ? 'radio' : 'radio check'} />
-                  <span>
-                    {n}
-                    {suggested ? <span className="pick"><span className="star" aria-hidden>★</span> Recommended</span> : null}
-                  </span>
-                </button>
-              );
+              const on = ticked.seq === cardSeq && ticked.set.has(i);
+              const row = {
+                words: linkWords(n),
+                note: notes[i] ? linkWords(notes[i]) : undefined,
+                saved: saved.seq === cardSeq && saved.rows[i] ? savedLine(saved.rows[i]) : undefined,
+                suggested: pickOne && t.nextSuggested === i,
+                pickOne,
+                on,
+                explained: explained.seq === cardSeq && explained.set.has(i),
+                disabled: holding,
+                onTick: () => {
+                  const set = new Set(ticked.seq === cardSeq ? ticked.set : []);
+                  if (on) set.delete(i);
+                  else {
+                    if (pickOne) set.clear();
+                    set.add(i);
+                  }
+                  setTicked({ seq: cardSeq, set });
+                },
+                onExplain: () => {
+                  const set = new Set(explained.seq === cardSeq ? explained.set : []);
+                  if (!set.delete(i)) set.add(i);
+                  setExplained({ seq: cardSeq, set });
+                },
+                ...(saveFollowUp ? { onSave: () => setSaving({ seq: cardSeq, index: i }) } : {}),
+              };
+              // Keyed on the card (its last message that isn't a note, so
+              // the note a start adds keeps "Started a new thread") and the
+              // row's words, so another card's rows start afresh.
+              const key = `${cardSeq}:${i}:${n}`;
+              // Started in a new thread, the row comes off what the next
+              // message sends as it goes, so two agents don't do the same
+              // work; a failed start gives it back.
+              const take = () => {
+                const r = takeRow(ticked, explained, cardSeq, i);
+                setTicked(r.ticked);
+                setExplained(r.explained);
+                return r.taken;
+              };
+              // Called only while the row is mounted (CarryOnRow), and it's
+              // keyed on this card, so this card is still the one on.
+              const giveBack = (taken: TakenRow) => {
+                setTicked((cur) => giveBackRow(cur, taken.ticked, taken, cardSeq, pickOne));
+                setExplained((cur) => giveBackRow(cur, taken.explained, taken, cardSeq, false));
+              };
+              return carryOnOk ? <CarryOnRow key={key} token={token} threadId={t.threadId} index={i} text={n} linkTo={linkTo} row={row} take={take} giveBack={giveBack} /> : <FollowUpRow key={key} {...row} />;
             })}
           </div>
         );
       })() : null}
     </section>
   ) : null;
+  const savingText = saveFollowUp && saving && saving.seq === cardSeq ? next[saving.index] : undefined;
 
-  const ready = !!text.trim() || Object.values(by).some((n) => n >= 0) || follow.length > 0;
+  const ready = !!text.trim() || Object.values(by).some((n) => n >= 0) || follow.length > 0 || explain.length > 0;
   return (
     <>
     {sending.watch}
     <CommandNote command={sending} />
     <CommandNote command={stopCmd} />
+    <CommandNote command={taskCmd} />
+    {saveFollowUp && saving && savingText !== undefined ? (
+      <SaveTaskDialog
+        text={savingText}
+        why={notes[saving.index]}
+        projects={saveFollowUp.projects}
+        project={t.projects?.[0]?.id}
+        save={saveFollowUp.save}
+        onClose={() => setSaving(undefined)}
+        onSaved={(s) => {
+          setSaved((cur) => ({ seq: saving.seq, rows: { ...(cur.seq === saving.seq ? cur.rows : {}), [saving.index]: s } }));
+          setSaving(undefined);
+        }}
+      />
+    ) : null}
     <div className={`box ${t.pendingApproval || asks.length ? 'asking' : ''}`}>
       {card}
       <form
@@ -679,12 +921,45 @@ function answerMessage(count: number, answers: { index: number; action: string; 
   return parts.join('\n\n');
 }
 
-// Ticked follow-ups (Decisions.followUpMessage): one on its own, several as
-// a list, then anything else typed.
-function followUpMessage(follow: string[], extra: string): string {
-  let body = follow.length === 1 ? follow[0]! : follow.map((f) => `- ${f}`).join('\n');
-  if (extra) body += `\n\n${extra}`;
-  return body;
+// A Done card's follow-up row with Start it in a new thread (phone:carryOn):
+// its own command, so two rows can be started at once. It stays done, so the
+// row keeps "Started a new thread" and its menu opens that thread rather than
+// starting another; Mike stays on this thread. Keyed on its card and words,
+// so a later card's row starts with none of this. take: the row off the next
+// message as it's sent; giveBack: back on if the start failed (not when
+// Mike stops waiting for it, which leaves it queued).
+function CarryOnRow({ token, threadId, index, text, linkTo, row, take, giveBack }: { token: string; threadId: string; index: number; text: string; linkTo: (id: string) => string; row: Omit<Parameters<typeof FollowUpRow>[0], 'carryOn'>; take: () => TakenRow; giveBack: (taken: TakenRow) => void }) {
+  const carryOn = useMutation(api.phone.carryOn);
+  // A failure that lands after the row has gone (its card replaced, the
+  // mutation throwing late) gives nothing back.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const cmd = useCommand<TakenRow>(token, {
+    keepDone: true,
+    onFailed: (_error, taken) => {
+      if (mounted.current) giveBack(taken);
+    },
+  });
+  return (
+    <FollowUpRow
+      {...row}
+      carryOn={{
+        state: cmd.state,
+        ...(cmd.state.kind === 'done' ? { started: cmd.state.threadId ?? '' } : {}),
+        run: () => {
+          if (cmd.busy) return;
+          void cmd.run(() => carryOn({ token, threadId, index, text }), take());
+        },
+        dismiss: cmd.dismiss,
+        open: (id) => go(linkTo(id)),
+      }}
+    />
+  );
 }
 
 // Keyed on the approval, so a new one starts with nothing pressed. Once its
@@ -704,6 +979,7 @@ function ApprovalCard({ token, threadId, approval }: { token: string; threadId: 
     return (
       <section className="card">
         <h2>{approval.title || approval.name}</h2>
+        {approval.reason ? <p className="muted">{approval.reason}</p> : null}
         {approval.inputSummary ? <pre className="approval-input">{approval.inputSummary}</pre> : null}
         <div className="ask-links">
           {approval.options.map((o) => (
@@ -787,10 +1063,4 @@ function ApprovalCard({ token, threadId, approval }: { token: string; threadId: 
       <CommandNote command={reply} className="in-card" />
     </section>
   );
-}
-
-// ------------------------------------------------------------ bits
-
-function originLabel(origin: string): string {
-  return origin === 'schedule' ? 'Scheduled' : origin === 'runner' ? 'From Threadbear' : origin === 'agent' ? 'From another thread' : origin;
 }

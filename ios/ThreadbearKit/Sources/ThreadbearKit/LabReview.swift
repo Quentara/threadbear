@@ -89,8 +89,10 @@ public enum LabReviewText {
         let open = r.findings.filter { $0.outcome == nil || $0.outcome == "left" }.count
         let result: String
         if r.unstructured == true {
-            result = "see its reply"
-        } else if r.unchecked == true {
+            if r.findings.isEmpty { return "Not reviewed · No verdict received" }
+            return "Review incomplete · Missing verdict" + (open > 0 ? " · \(open) open" : "")
+        }
+        if r.unchecked == true {
             result = "last fixes not re-reviewed"
         } else if r.passed {
             result = r.findings.isEmpty ? "nothing found" : "passed"
@@ -102,13 +104,14 @@ public enum LabReviewText {
         return "\(who)\(rounds): \(result)"
     }
 
-    public enum Outcome: Sendable { case fixed, disputed, left, none }
+    public enum Outcome: Sendable { case fixed, disputed, left, parked, none }
 
     public static func outcome(_ f: PhoneReviewFinding) -> (Outcome, String) {
         switch f.outcome {
         case "fixed": (.fixed, "Fixed")
         case "disputed": (.disputed, "Disputed")
         case "left": (.left, "Left for you")
+        case "parked": (.parked, "Set aside")
         default: (.none, "No answer")
         }
     }
@@ -122,12 +125,46 @@ public enum LabReviewText {
         return line
     }
 
-    /// The seq of the reply the review goes over: the last assistant message
-    /// of the turn the row says it's from. Nil when that reply isn't loaded,
-    /// or an older runner's row says no turn: not shown, rather than on the
-    /// wrong reply.
-    public static func replySeq(in messages: [PhoneMessage], cardTurn: String?) -> Int? {
+    private static func maxTurnSeq(_ item: ThreadItem, cardTurn: String) -> Int? {
+        switch item {
+        case let .message(m): m.turn == cardTurn ? m.seq : nil
+        case let .tools(items): items.filter { $0.turn == cardTurn }.map(\.seq).max()
+        case let .worked(w): w.items.compactMap { maxTurnSeq($0, cardTurn: cardTurn) }.max()
+        case .gap, .note: nil
+        }
+    }
+
+    /// The seq of the reply the review goes over: the last visible assistant
+    /// message of `cardTurn`, or (when `items` is given and `cardTurn` was a
+    /// quiet review round folded into `Worked for …`) the last visible reply
+    /// in that stretch preceding `cardTurn` (else the first visible reply in
+    /// that stretch). Nil when that turn isn't loaded, or an older runner's row
+    /// says no turn: not shown, rather than on the wrong reply.
+    public static func replySeq(in messages: [PhoneMessage], cardTurn: String?, items: [ThreadItem]? = nil) -> Int? {
         guard let cardTurn else { return nil }
+        if let items {
+            for item in items.reversed() {
+                if case let .message(m) = item, m.role == .assistant, !m.plan, m.turn == cardTurn {
+                    return m.seq
+                }
+            }
+            for i in items.indices.reversed() {
+                guard case .worked = items[i], let cardSeq = maxTurnSeq(items[i], cardTurn: cardTurn) else { continue }
+                var before: Int?
+                var first: Int?
+                for j in (i + 1)..<items.count {
+                    if case let .message(m) = items[j] {
+                        if m.role == .user && m.origin != "runner" { break }
+                        if m.role == .assistant && !m.plan {
+                            if first == nil { first = m.seq }
+                            if m.seq < cardSeq { before = m.seq }
+                        }
+                    }
+                }
+                return before ?? first
+            }
+            return nil
+        }
         return messages.last { $0.role == .assistant && !$0.plan && $0.turn == cardTurn }?.seq
     }
 }

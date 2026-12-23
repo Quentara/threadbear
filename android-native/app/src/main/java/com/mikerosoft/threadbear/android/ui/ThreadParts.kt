@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -32,7 +33,6 @@ import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PlainTooltip
@@ -47,6 +47,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,7 +60,6 @@ import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
@@ -67,12 +67,15 @@ import androidx.compose.ui.unit.sp
 import com.mikerosoft.threadbear.kit.AgentHeader
 import com.mikerosoft.threadbear.kit.CardMentions
 import com.mikerosoft.threadbear.kit.DraftBlock
+import com.mikerosoft.threadbear.kit.FoldedMessage
 import com.mikerosoft.threadbear.kit.LabReviewText
 import com.mikerosoft.threadbear.kit.PhoneLabReview
 import com.mikerosoft.threadbear.kit.InlinePictures
 import com.mikerosoft.threadbear.kit.MessageImage
+import com.mikerosoft.threadbear.kit.NoteView
 import com.mikerosoft.threadbear.kit.PhoneMessage
 import com.mikerosoft.threadbear.kit.ReviewAnswer
+import com.mikerosoft.threadbear.kit.ScheduledHeader
 import com.mikerosoft.threadbear.kit.Role
 import com.mikerosoft.threadbear.kit.ThreadItem
 import com.mikerosoft.threadbear.kit.TurnGap
@@ -80,6 +83,8 @@ import com.mikerosoft.threadbear.kit.WaitingSend
 import com.mikerosoft.threadbear.kit.WaitingSends
 import com.mikerosoft.threadbear.kit.WorkedTurn
 import com.mikerosoft.threadbear.kit.agentHeader
+import com.mikerosoft.threadbear.kit.isFromSchedule
+import com.mikerosoft.threadbear.kit.scheduledCard
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -110,46 +115,47 @@ fun ItemView(item: ThreadItem, pinned: Map<Int, List<MessageImage>> = emptyMap()
         is ThreadItem.Tools -> ToolRunView(item.items)
         is ThreadItem.Worked -> WorkedView(item.worked)
         is ThreadItem.Gap -> GapView(item.gap)
-        is ThreadItem.Note -> LoginNoteView(item.message.text)
+        is ThreadItem.Note -> LoginNoteView(item.message)
     }
 }
 
 @Composable
 fun MessageView(m: PhoneMessage, pinned: List<MessageImage> = emptyList()) {
     when (m.role) {
-        Role.USER -> {
-            val header = m.agentHeader
-            if (header != null) AgentMessageCard(header, m.seq) else UserBubble(m)
-        }
+        Role.USER -> UserMessageView(m)
         Role.ASSISTANT -> Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             MarkdownText(m.text, Modifier.fillMaxWidth(), seq = m.seq, buttons = m.buttons)
             for (image in pinned) PinnedPicture(image)
         }
         Role.TOOL -> ToolRunView(listOf(m))
         // Drawn by the thread as an item of its own (ThreadItem.Note); here for a work: link's sheet.
-        Role.NOTE -> LoginNoteView(m.text)
+        Role.NOTE -> LoginNoteView(m)
     }
 }
 
 /**
- * "Moved to alex@example.org: mike@example.net hit its 5-hour limit, back
- * at 11:30 am.", or "Your stopped message and pictures are saved for your
- * next message.": the runner's own line. Quiet and centred, as on the Mac
- * and the iPhone (LoginNoteView), on as many lines as it needs.
+ * "Hibernating until 11:37 am", "Moved to alex@example.org: mike@example.net
+ * hit its 5-hour limit", or "Your stopped message and pictures are saved":
+ * the runner's own note, as a pill on its line that opens to the whole
+ * sentence and its facts (NotePills.kt), as on the Mac. Its pill comes from
+ * the runner's `noteCard`, or else from the sentence.
  */
 @Composable
-fun LoginNoteView(text: String) {
-    Text(
-        text, style = MaterialTheme.typography.labelMedium, color = LocalSignals.current.faint,
-        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-    )
+fun LoginNoteView(m: PhoneMessage) {
+    val view = remember(m) { NoteView.of(m) }
+    val actions = LocalNoteActions.current
+    val buttons = actions?.buttons?.invoke(m, view).orEmpty()
+    NoteLine(view, m.at, "note-${m.seq}", buttons = buttons, press = { actions?.press?.invoke(it) })
 }
 
 /**
  * Another lab's review as a quiet row over its turn's reply, as the Mac
  * (rows/lab_review.rs), the iPhone (ReviewRow.swift) and the website draw
- * it: who reviewed and how it came out, which opens the review's thread,
- * then each finding with what was done about it. The words are
+ * it: who reviewed and how it came out, folded to that one line until
+ * tapped, then each finding with what was done about it and a line to the
+ * review's thread. A review with no findings doesn't open: its line goes
+ * straight to the review's thread. Folded since 28 Nov 2026, open findings
+ * too: nine unanswered ones ran a screen tall over the reply. The words are
  * LabReviewText's.
  */
 @Composable
@@ -157,27 +163,48 @@ fun ReviewRow(review: PhoneLabReview) {
     val colors = MaterialTheme.colorScheme
     val signals = LocalSignals.current
     val push = LocalPushThread.current
+    var open by remember(review.threadId) { mutableStateOf(false) }
+    val folds = review.findings.isNotEmpty()
     Column(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            LabReviewText.heading(review), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-            modifier = if (review.threadId.isEmpty()) Modifier
-            else Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Open the review's thread") { push(review.threadId) },
-        )
-        for (finding in review.findings) {
-            val kind = LabReviewText.outcome(finding)
-            val (icon, tint) = when (kind) {
-                LabReviewText.Outcome.FIXED -> Line.CheckCircle to signals.done
-                LabReviewText.Outcome.DISPUTED -> Line.MessageAlert to signals.needsYou
-                LabReviewText.Outcome.LEFT -> Line.UserCircle to signals.accent
-                LabReviewText.Outcome.NONE -> Line.Circle to colors.onSurfaceVariant
+        Row(
+            when {
+                folds -> Modifier.clip(RoundedCornerShape(6.dp))
+                    .clickable(onClickLabel = if (open) "Hide the findings" else "Show every finding") { open = !open }
+                review.threadId.isEmpty() -> Modifier
+                else -> Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Open the review's thread") { push(review.threadId) }
+            },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(LabReviewText.heading(review), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            if (folds) {
+                Spacer(Modifier.width(3.dp))
+                Icon(Line.ChevronRight, null, Modifier.size(14.dp).rotate(if (open) 90f else 0f), tint = signals.faint)
             }
-            Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.Top) {
-                Icon(icon, kind.words, Modifier.padding(top = 2.dp).size(16.dp), tint = tint)
-                Spacer(Modifier.width(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(finding.claim, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-                    Text(LabReviewText.detail(finding), style = MaterialTheme.typography.bodySmall, color = signals.faint)
+        }
+        if (open) {
+            for (finding in review.findings) {
+                val kind = LabReviewText.outcome(finding)
+                val (icon, tint) = when (kind) {
+                    LabReviewText.Outcome.FIXED -> Line.CheckCircle to signals.done
+                    LabReviewText.Outcome.DISPUTED -> Line.MessageAlert to signals.needsYou
+                    LabReviewText.Outcome.LEFT -> Line.UserCircle to signals.accent
+                    LabReviewText.Outcome.PARKED, LabReviewText.Outcome.NONE -> Line.Circle to colors.onSurfaceVariant
                 }
+                Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.Top) {
+                    Icon(icon, kind.words, Modifier.padding(top = 2.dp).size(16.dp), tint = tint)
+                    Spacer(Modifier.width(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(finding.claim, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        Text(LabReviewText.detail(finding), style = MaterialTheme.typography.bodySmall, color = signals.faint)
+                    }
+                }
+            }
+            if (review.threadId.isNotEmpty()) {
+                Text(
+                    "Open the review's thread", style = MaterialTheme.typography.bodySmall, color = signals.faint,
+                    modifier = Modifier.padding(start = 24.dp).clip(RoundedCornerShape(6.dp))
+                        .clickable(onClickLabel = "Open the review's thread") { push(review.threadId) },
+                )
             }
         }
     }
@@ -239,7 +266,6 @@ private fun UserBubble(m: PhoneMessage) {
         for (draft in edited.drafts) EditedDraftChip(draft)
         when (m.origin) {
             "phone" -> PhoneMark()
-            "schedule" -> Text("Scheduled", style = MaterialTheme.typography.labelSmall, color = LocalSignals.current.faint)
             "runner" -> Text("From the runner", style = MaterialTheme.typography.labelSmall, color = LocalSignals.current.faint)
         }
     }
@@ -266,15 +292,48 @@ private fun ReviewLines(review: ReviewAnswer) {
     }
 }
 
+private val VIDEO_FILE_PATTERN = Regex("""`((?:~|/)[^`\n]+\.(?:mp4|mov|m4v))`""", RegexOption.IGNORE_CASE)
+
+private data class InlineWordChip(
+    val start: Int,
+    val end: Int,
+    val title: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val threadTarget: String? = null,
+)
+
+private fun findWordChips(words: String): List<InlineWordChip> {
+    val mentions = CardMentions.find(words).map { m ->
+        InlineWordChip(
+            start = m.start,
+            end = m.end,
+            title = m.title,
+            icon = if (m.isThread) Line.Message else Line.FileText,
+            threadTarget = if (m.isThread) m.url.removePrefix("thread:") else null,
+        )
+    }
+    val all = mentions.toMutableList()
+    for (match in VIDEO_FILE_PATTERN.findAll(words)) {
+        val start = match.range.first
+        val end = match.range.last + 1
+        if (mentions.any { it.start < end && start < it.end }) continue
+        val path = match.groupValues[1]
+        val name = path.substringAfterLast('/')
+        if (name.isNotEmpty()) all += InlineWordChip(start, end, name, Line.Film)
+    }
+    return all.sortedBy { it.start }
+}
+
 /**
- * A message's words with its [Picture N] markers and Notion cards drawn as
- * chips, as the Mac draws them; a thread's chip opens it.
+ * A message's words with its [Picture N], [Video N], Notion cards and
+ * backticked local video file paths drawn as chips, as the Mac and iPhone draw
+ * them; a thread's chip opens it.
  */
 @Composable
 private fun ChipText(text: String) {
     val pieces = remember(text) { InlinePictures.pieces(text) }
-    val mentions = remember(text) { CardMentions.find(text) }
-    val hasChip = pieces.any { it is InlinePictures.Piece.Picture } || mentions.isNotEmpty()
+    val allWordChips = remember(text) { findWordChips(text) }
+    val hasChip = pieces.any { it is InlinePictures.Piece.Picture || it is InlinePictures.Piece.Video } || allWordChips.isNotEmpty()
     val style = MaterialTheme.typography.bodyLarge
     if (!hasChip) {
         Text(text, style = style)
@@ -286,17 +345,16 @@ private fun ChipText(text: String) {
         for (piece in pieces) when (piece) {
             is InlinePictures.Piece.Words -> {
                 var last = 0
-                for (mention in CardMentions.find(piece.text)) {
-                    append(piece.text.substring(last, mention.start))
+                for (item in findWordChips(piece.text)) {
+                    append(piece.text.substring(last, item.start))
                     val id = "c${chips.size}"
-                    val words = mention.title.take(28)
+                    val words = item.title.take(28)
                     chips[id] = InlineTextContent(Placeholder((words.length * 0.55 + 2.4).em, 1.45.em, PlaceholderVerticalAlign.TextCenter)) {
-                        val target = mention.url.removePrefix("thread:")
-                        Chip(mention.title, if (mention.isThread) Line.Message else Line.FileText,
-                            if (mention.isThread) ({ push(target) }) else null)
+                        val target = item.threadTarget
+                        Chip(item.title, item.icon, if (target != null) ({ push(target) }) else null)
                     }
-                    appendInlineContent(id, mention.title)
-                    last = mention.end
+                    appendInlineContent(id, item.title)
+                    last = item.end
                 }
                 append(piece.text.substring(last))
             }
@@ -307,6 +365,14 @@ private fun ChipText(text: String) {
                     Chip(words, Line.Photo, null)
                 }
                 appendInlineContent(id, InlinePictures.marker(piece.number))
+            }
+            is InlinePictures.Piece.Video -> {
+                val id = "c${chips.size}"
+                val words = "Video ${piece.number}"
+                chips[id] = InlineTextContent(Placeholder((words.length * 0.55 + 2.4).em, 1.45.em, PlaceholderVerticalAlign.TextCenter)) {
+                    Chip(words, Line.Film, null)
+                }
+                appendInlineContent(id, InlinePictures.videoMarker(piece.number))
             }
         }
     }
@@ -343,28 +409,119 @@ private fun PhoneMark() {
 }
 
 /**
+ * A user message: Mike's bubble, or a card for one a schedule or an agent
+ * wrote. A schedule's or another thread's folds to one line until tapped
+ * (FoldedMessage), and its card's top line folds it again. Open or not is
+ * the row's own, kept while it scrolls away, never saved.
+ */
+@Composable
+private fun UserMessageView(m: PhoneMessage) {
+    val folds = FoldedMessage.folds(m) && LocalOpeningMessage.current != m.seq
+    var open by rememberSaveable(m.seq) { mutableStateOf(false) }
+    val fold: (() -> Unit)? = if (folds) ({ open = false }) else null
+    val schedule = m.scheduledCard
+    val header = m.agentHeader
+    when {
+        // A schedule's is a note's pill and box, open or not.
+        folds && m.isFromSchedule -> ScheduledMessagePill(m)
+        folds && !open -> FoldedMessageLine(m) { open = true }
+        schedule != null -> ScheduledMessageCard(schedule.first, schedule.second, m.seq, fold)
+        header != null -> AgentMessageCard(header, m.seq, fold)
+        else -> UserBubble(m)
+    }
+}
+
+/**
+ * A schedule's message to the thread: a blue "Scheduled message" pill on its
+ * line that opens into a note's box, the message in it as a reply's words
+ * and the schedule and when it runs under that (the Mac's
+ * `schedule_message_pill`). Mike picked option A of review 8e97aa7f on 19
+ * Dec 2026: the old calendar pill read like a change to the thread, and
+ * opened into the old message card. An older runner's with no header line
+ * has no name, so it says Untitled over its whole text.
+ */
+@Composable
+private fun ScheduledMessagePill(m: PhoneMessage) {
+    val header = remember(m.text) { ScheduledHeader.parse(m.text) }
+    val view = remember(m.text) { NoteView.schedule(header?.title.orEmpty(), header?.whenText.orEmpty(), FoldedMessage.checkFound(m)) }
+    val words = (header?.body ?: m.text).trim()
+    NoteLine(view, m.at, "schedule-${m.seq}", body = if (words.isEmpty()) null else ({ MarkdownText(words, Modifier.fillMaxWidth(), seq = m.seq) }))
+}
+
+/**
+ * Another thread's message folded to one line, as the Mac draws it
+ * (rows/folded_message.rs): that thread's chip, the gist (its first
+ * sentence) and a chevron; its name keeps its width up to 40% of the line.
+ */
+@Composable
+private fun FoldedMessageLine(m: PhoneMessage, open: () -> Unit) {
+    val signals = LocalSignals.current
+    val gist = remember(m.text) { FoldedMessage.gist(m) }
+    val header = m.agentHeader ?: return
+    val style = MaterialTheme.typography.bodyMedium
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val most = maxWidth * 0.4f
+        Row(
+            Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Show the whole message", onClick = open)
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Line.CornerDownRight, null, Modifier.size(14.dp), tint = signals.faint)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                header.title.ifEmpty { header.threadId }, style = style, color = signals.accent, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = most).clip(RoundedCornerShape(5.dp)).background(signals.accent.copy(alpha = 0.16f)).padding(horizontal = 5.dp),
+            )
+            if (gist.isNotEmpty()) {
+                Spacer(Modifier.width(6.dp))
+                Text(gist, style = style, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            }
+            Spacer(Modifier.width(3.dp))
+            Icon(Line.ChevronRight, null, Modifier.size(14.dp), tint = signals.faint)
+        }
+    }
+}
+
+/**
  * A message an agent wrote, not Mike: another thread's (its send_message or
  * create_thread) or this thread's own before a move. Full width in a quiet
  * card with who sent it on top, as the Mac draws it, so it never reads as
- * his bubble.
+ * his bubble. `fold`: opened from its folded line, whose top line folds it.
  */
 @Composable
-private fun AgentMessageCard(header: AgentHeader, seq: Int) {
+private fun AgentMessageCard(header: AgentHeader, seq: Int, fold: (() -> Unit)?) {
+    val from = header.movedTo?.let { "Left by this thread's agent when it moved to ${abbreviate(it)}" }
+        ?: "From the agent in ${header.title.ifEmpty { header.threadId }}"
+    MessageCard(if (header.movedTo == null) Line.CornerDownRight else Line.Folder, from, header.body, seq, fold)
+}
+
+/** A schedule's message: the clock, its name and when it runs on top, then its words, as the Mac and iPhone draw it. */
+@Composable
+private fun ScheduledMessageCard(label: String, body: String, seq: Int, fold: (() -> Unit)?) =
+    MessageCard(Line.Clock, label, body, seq, fold)
+
+@Composable
+private fun MessageCard(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, body: String, seq: Int, fold: (() -> Unit)?) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(16.dp)
     Column(
         Modifier.fillMaxWidth().clip(shape).background(colors.surfaceContainer.copy(alpha = 0.5f)).border(1.dp, colors.surfaceContainerHigh, shape).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(if (header.movedTo == null) Line.CornerDownRight else Line.Folder, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+        Row(
+            if (fold != null) Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Fold to one line", onClick = fold) else Modifier,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
             Spacer(Modifier.width(6.dp))
-            val from = header.movedTo?.let { "Left by this thread's agent when it moved to ${abbreviate(it)}" }
-                ?: "From the agent in ${header.title.ifEmpty { header.threadId }}"
-            Text(from, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(title, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            if (fold != null) {
+                Spacer(Modifier.width(3.dp))
+                Icon(Line.ChevronDown, null, Modifier.size(13.dp), tint = LocalSignals.current.faint)
+            }
         }
-        val body = header.body.trim()
-        if (body.isNotEmpty()) MarkdownText(body, Modifier.fillMaxWidth(), seq = seq)
+        val words = body.trim()
+        if (words.isNotEmpty()) MarkdownText(words, Modifier.fillMaxWidth(), seq = seq)
     }
 }
 
@@ -468,27 +625,25 @@ private fun StepLine(seq: Int, content: @Composable () -> Unit) {
 }
 
 /**
- * "6 min later · Mine the repo finished": a thin rule with the wait in the
- * middle, before a turn the agent started by itself. Quiet, like a chat
- * app's day divider, as on the Mac.
+ * "6 min later · Mine the repo finished" before a turn the agent started by
+ * itself: a clock pill on its line, as on
+ * the Mac. It opens only when more finished than the pill can say.
  */
 @Composable
 fun GapView(gap: TurnGap) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        HorizontalDivider(Modifier.weight(1f).widthIn(min = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
-        Text(gap.label, style = MaterialTheme.typography.labelSmall, color = LocalSignals.current.faint, maxLines = 1,
-            overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 10.dp))
-        HorizontalDivider(Modifier.weight(1f).widthIn(min = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
-    }
+    val view = remember(gap) { NoteView.gap(gap) }
+    NoteLine(view, gap.to, "gap-${gap.seq}")
 }
 
 /**
  * "Bear with me · 12s" while a turn runs, or what it's doing. The seconds
- * count from when the phone first saw it working.
+ * count from the turn's start (`Turns.liveStart`), or else from when the
+ * phone first saw it working.
  */
 @Composable
-fun WorkingLine(text: String?) {
-    val started = remember { System.currentTimeMillis() }
+fun WorkingLine(text: String?, since: java.time.Instant? = null) {
+    val seen = remember { System.currentTimeMillis() }
+    val started = since?.toEpochMilli() ?: seen
     val now = rememberNow(1000)
     val seconds = maxOf(0L, (now.toEpochMilli() - started) / 1000)
     val elapsed = if (seconds < 60) "${seconds}s" else "${seconds / 60}m ${seconds % 60}s"

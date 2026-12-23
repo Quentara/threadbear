@@ -160,6 +160,9 @@ import Testing
         #expect(AskAnswer.answers(asks: asks, picks: [0: 5]).isEmpty)
         #expect(AskAnswer.followUpMessage(["Check the nightly"]) == "Check the nightly")
         #expect(AskAnswer.followUpMessage(["Check the nightly", "Refresh the cache"], extra: " quick \n") == "- Check the nightly\n- Refresh the cache\n\nquick")
+        #expect(AskAnswer.linkWords("Check [README images #59](https://github.com/o/r/pull/59) with [Fix \\[it\\]](thread:abc), then go") == "Check README images #59 with Fix [it], then go")
+        #expect(AskAnswer.linkWords("no links [here] (or) here") == "no links [here] (or) here")
+        #expect(AskAnswer.linkWords("[a b](x y) stays") == "[a b](x y) stays")
     }
 
     /// A message that answered asks is drawn as the Mac draws it (Mike, 18
@@ -196,6 +199,34 @@ import Testing
         #expect(thread.next == ["Ship it"])
         let msg = try JSONDecoder().decode(PhoneMessage.self, from: Data(#"{"seq":3.0,"role":"assistant","text":"- a","summary":true,"at":"2026-10-30T00:00:00.000Z"}"#.utf8))
         #expect(msg.summary)
+    }
+
+    /// Opened 5 minutes into a turn, the working line counts from the turn's
+    /// start, not from opening it (9 Dec).
+    @Test func theLiveTurnStartsAtTheMessageThatStartedIt() {
+        let now = t0.addingTimeInterval(400)
+        let rows = [
+            m(1, .user, "Make an event", at: 0, turn: "a"),
+            m(2, .tool, "Read Slack", at: 5, turn: "a"),
+            m(3, .assistant, "- Made it", at: 60, summary: true, turn: "a"),
+            m(4, .user, "Maybe 3pm?", at: 100, turn: "b"),
+            m(5, .tool, "List events", at: 110, turn: "b"),
+            m(6, .user, "or 10:15", at: 200, turn: "b"),
+            m(7, .tool, "Check calendars", at: 210, turn: "b"),
+        ]
+        #expect(Turns.liveStart(rows, now: now) == t0.addingTimeInterval(100))
+        // Rows from before turn ids: Mike's last message starts it.
+        let old = rows.map { var r = $0; r.turn = nil; return r }
+        #expect(Turns.liveStart(old, now: now) == t0.addingTimeInterval(200))
+        // A turn the agent started that has written nothing yet: the phone's own count.
+        #expect(Turns.liveStart(Array(rows.prefix(3)), now: now) == nil)
+        // A week-old start is no start.
+        #expect(Turns.liveStart(rows, now: t0.addingTimeInterval(8 * 24 * 3600)) == nil)
+        // Nor does a hibernation note after the reply start one.
+        let noted = Array(rows.prefix(3)) + [m(8, .note, "Hibernating until 9am", at: 3600)]
+        #expect(Turns.liveStart(noted, now: t0.addingTimeInterval(7200)) == nil)
+        // A runner clock ahead of the phone's: the phone's own count, not 0s.
+        #expect(Turns.liveStart(rows, now: t0.addingTimeInterval(50)) == nil)
     }
 }
 

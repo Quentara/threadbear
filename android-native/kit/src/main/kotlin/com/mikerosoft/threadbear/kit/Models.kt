@@ -1,7 +1,9 @@
 package com.mikerosoft.threadbear.kit
 
 import java.time.Instant
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -69,6 +71,8 @@ sealed class PendingApproval {
         val inputSummary: String?,
         /** On Claude's ExitPlanMode card: the seq of the plan row it waits on (backend API 72). */
         val planSeq: Int? = null,
+        /** What made it ask, in a sentence (backend API 113): Auto's safety check, a rule, a hook. */
+        val reason: String? = null,
     ) : PendingApproval()
 
     data class Questions(override val id: String, val questions: List<Question>) : PendingApproval()
@@ -101,6 +105,7 @@ sealed class PendingApproval {
                     options = (o.strings("options") ?: listOf("allow", "deny")).mapNotNull(ApprovalOption::of),
                     inputSummary = o.str("inputSummary"),
                     planSeq = o.num("planSeq")?.wholeCount(),
+                    reason = o.str("reason")?.takeIf { it.isNotBlank() },
                 )
                 else -> Other(id, kind)
             }
@@ -212,10 +217,13 @@ data class PhoneThread(
     val next: List<String>? = null,
     val nextPick: String? = null,
     val nextSuggested: Double? = null,
+    val nextNotes: List<String>? = null,
     val needs: String? = null,
     val pendingReviews: Double? = null,
     val waitingForRoom: PhoneWaitingForRoom? = null,
     val waitingForNetwork: PhoneWaitingForNetwork? = null,
+    /** A running council's stage bar (backend API 157), gone once it ends. */
+    val council: PhoneCouncil? = null,
     val links: List<PhoneLink>? = null,
     /**
      * What the runner found still open on a thread whose last turn needs
@@ -234,12 +242,29 @@ data class PhoneThread(
      * from a runner before 23 Nov 2026, which leaves the app's own rule.
      */
     val waitState: WaitState? = null,
+    /** The usage pool id when on auto pool rotation (backend API 107). */
+    val poolId: String? = null,
+    /** Model actually running on this thread (backend API 107). */
+    val modelInUse: String? = null,
+    /** Explicit effort level set on this thread (backend API 107). */
+    val effort: String? = null,
+    /** Effective effort level in use on this thread (backend API 107). */
+    val effortInUse: String? = null,
 ) {
     val id get() = threadId
     val isBusy get() = status == ThreadStatus.RUNNING || status == ThreadStatus.STARTING
 
     /** Whether the Done card follow-ups are mutually exclusive choices. */
     val nextPickOne: Boolean get() = nextPick == "one" && (next?.size ?: 0) > 1
+
+    /**
+     * Why the agent suggests follow-up `i` (backend API 163), or null for none.
+     * `nextNotes` runs parallel to `next`; a missing, blank or extra entry is no reason.
+     */
+    fun nextNote(i: Int): String? {
+        if (i !in (next ?: return null).indices) return null
+        return nextNotes?.getOrNull(i)?.trim()?.ifEmpty { null }
+    }
 
     /** Validated 0-based index for `nextSuggested` when `nextPick == "one"`. */
     val nextSuggestedIndex: Int?
@@ -319,10 +344,13 @@ data class PhoneThread(
             next = o.strings("next"),
             nextPick = o.str("nextPick"),
             nextSuggested = o.num("nextSuggested"),
+            // Kept in step with `next`: an entry that isn't a string is no reason, not a dropped one.
+            nextNotes = o.arr("nextNotes")?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: "" },
             needs = o.str("needs"),
             pendingReviews = o.num("pendingReviews"),
             waitingForRoom = o.obj("waitingForRoom")?.let { w -> w.str("until")?.let { PhoneWaitingForRoom(it, w.str("accountId")) } },
             waitingForNetwork = o.obj("waitingForNetwork")?.let { w -> w.str("since")?.let { PhoneWaitingForNetwork(it) } },
+            council = o.obj("council")?.let { runCatching { PhoneCouncil.read(it) }.getOrNull() },
             links = o.arr("links")?.lossy { val l = it as JsonObject; PhoneLink(l.needStr("title"), l.needStr("url"), l.str("icon")) },
             looseEnds = o.arr("looseEnds")?.lossy { PhoneLooseEnd.read(it as JsonObject) },
             // Lenient field by field: a ledger in a shape this phone doesn't know never stops the thread loading.
@@ -330,6 +358,10 @@ data class PhoneThread(
             cardTurn = o.str("cardTurn"),
             share = PhoneShare.read(o.obj("share")),
             waitState = WaitState.of(o.str("waitState")),
+            poolId = o.str("poolId"),
+            modelInUse = o.str("modelInUse"),
+            effort = o.str("effort"),
+            effortInUse = o.str("effortInUse"),
         )
     }
 }
@@ -360,8 +392,6 @@ data class PhoneAsk(
         if (notes.size != opts.size || choice !in notes.indices) return null
         return notes[choice].trim().ifEmpty { null }
     }
-
-    val hasNotes get() = choices.indices.any { note(it) != null }
 
     val suggestedIndex: Int? get() = suggested?.wholeCount()
 
@@ -422,8 +452,18 @@ data class PhoneMessage(
     val at: Instant,
     /** A Plan first plan in full (backend API 72): drawn as a plan card, never folded into the turn's working. */
     val plan: Boolean = false,
+    /** What became of that plan: "go" or "revise" (backend API 76), null while it waits. */
+    val planDecision: String? = null,
     /** Why the runner sent its own message, in a few words (backend API 98): "Codex answered". */
     val wakeReason: String? = null,
+    /** The asks answered by this user message (backend API 89). */
+    val answers: List<AskAnswer>? = null,
+    /**
+     * A note's pill and box as the runner describes them (role note): its
+     * kind, headline, detail and facts. Optional: without one the phone reads
+     * the note's sentence (NoteView.sentence), and a bad one is dropped, not the row.
+     */
+    val noteCard: NoteCard? = null,
 ) {
     companion object {
         fun read(o: JsonObject): PhoneMessage = PhoneMessage(
@@ -447,7 +487,10 @@ data class PhoneMessage(
             },
             at = o.needDate("at"),
             plan = o.bool("plan") ?: false,
+            planDecision = o.str("planDecision"),
             wakeReason = o.str("wakeReason"),
+            answers = o.arr("answers")?.lossy { val a = it as JsonObject; AskAnswer(a.needStr("action"), a.needStr("answer")) },
+            noteCard = o.obj("noteCard")?.let { runCatching { NoteCard.read(it) }.getOrNull() },
         )
     }
 }
@@ -505,6 +548,16 @@ data class PhoneRunner(
     val draining: Boolean? = null,
     val placed: Boolean? = null,
     val main: Boolean? = null,
+    /** Usage pools configured on this runner (backend API 107). */
+    val usagePools: List<PhoneUsagePool>? = null,
+    /** Default pool, login, models and efforts on this runner (backend API 107). */
+    val defaults: PhoneRunnerDefaults? = null,
+    /**
+     * One thread's box on a virtual runner (convex runners.box), which runs
+     * that thread only and takes no new ones. Absent (every backend so far
+     * leaves it out) is a machine.
+     */
+    val box: Boolean = false,
 ) {
     fun isOnline(now: Instant): Boolean = now.toEpochMilli() - lastSeenAt.toEpochMilli() < OFFLINE_AFTER_MS
 
@@ -520,7 +573,19 @@ data class PhoneRunner(
             draining = o.bool("draining"),
             placed = o.bool("placed"),
             main = o.bool("main"),
+            usagePools = o.arr("usagePools")?.lossy { PhoneUsagePool.read(it as JsonObject) },
+            defaults = o.obj("defaults")?.let { runCatching { PhoneRunnerDefaults.read(it) }.getOrNull() },
+            box = o.bool("box") == true,
         )
+
+        /**
+         * Whether a done card's row can be started in a new thread from here:
+         * a backend with phone:carryOn (API 166), and the thread's runner
+         * listed and not a box on a virtual runner, which phone:carryOn
+         * always refuses. Not until the runners have loaded, as the website.
+         */
+        fun takesCarryOn(apiVersion: Int, runnerId: String, runners: List<PhoneRunner>): Boolean =
+            apiVersion >= BackendApi.CARRY_ON && runners.any { it.runnerId == runnerId && !it.box }
     }
 }
 
@@ -556,8 +621,6 @@ object BackendApi {
     const val NOTIFICATION_SETTING = 3
     /** From 16 phone:search looks through archived threads past the newest 100. */
     const val SEARCH = 16
-    /** From 19 agents file cards in the Pocket (phone:pocket). */
-    const val POCKET = 19
     /** From 56 runners have an order (phone:setRunnerOrder). */
     const val RUNNER_ORDER = 56
     /** A message or new thread can carry photos (phone:imageUploadUrl). */
@@ -575,7 +638,178 @@ object BackendApi {
      * phone:webPushKey for the VAPID key): the fdroid build's UnifiedPush.
      */
     const val WEB_PUSH = 93
+    /**
+     * From 86 phone:designReviews and phone:respondReview read and answer a
+     * thread's design reviews through its runner, and phone:reviewImages
+     * follows their stills. Older backends: a review opens on the Mac.
+     */
+    const val DESIGN_REVIEWS = 86
+    /**
+     * From 106 a review's shots carry the agent's marks and their video or
+     * sound, and phone:respondReview takes the phone's own marks.
+     */
+    const val REVIEW_MARKS = 106
+    /** From 107 the desktop-twin model picker (pools, usage, defaults, existing-thread settings). */
+    const val MOBILE_PICKER = 107
+    /** From 114 a message or new thread can carry compressed or chunked videos (`videos`). */
+    const val VIDEOS = 114
+    /** From 116 starred models in the model picker sync through Convex (`phone:starredModels`, `phone:setStarredModels`). */
+    const val STARRED_MODELS = 116
+    /** From 118 cross-device user preferences sync through Convex (`phone:userPrefs`, `phone:setUserPrefs`). */
+    const val USER_PREFS = 118
+    /**
+     * From 156 phone:update takes `{ unarchive: true, verdict: "shouldHaveShown" }`:
+     * brought back, and Quiet inbox learns it shouldn't have hidden it (a
+     * note's Should've shown me). Older backends: no button.
+     */
+    const val SHOULD_HAVE_SHOWN = 156
+    /**
+     * From 166 `phone:carryOn({ threadId, index, text })` starts a done
+     * card's follow-up in a new thread of its own (a done card row's Start
+     * it in a new thread). Older backends: no menu item.
+     */
+    const val CARRY_ON = 166
 }
+
+/** Synced model-picker favourites (`phone:starredModels`, `phone:setStarredModels`, API 116). */
+data class StarredModelsSnapshot(val models: List<String>, val rev: Int) {
+    companion object {
+        fun read(o: JsonObject): StarredModelsSnapshot {
+            val models = o.arr("models")
+                ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+                ?: throw BadRow("Missing models")
+            val rev = o.num("rev")?.wholeCount() ?: 1
+            return StarredModelsSnapshot(models, rev)
+        }
+    }
+}
+
+/** Wayne Sutton's bear accent colours (matching desktop `style::Accent`), synced via `userPrefs.accent`. */
+enum class AccentChoice(val wire: String, val title: String, val rgb: Long?) {
+    SYSTEM("system", "System Blue", null),
+    FUR("fur", "Fur", 0xFFD69454),
+    HONEY("honey", "Honey", 0xFFE0A33A),
+    BERRY("berry", "Berry", 0xFFC2414B),
+    ROSE("rose", "Rose", 0xFFD9668C),
+    PLUM("plum", "Plum", 0xFF8A5CC2),
+    SKY("sky", "Sky", 0xFF3E8ED0),
+    MOSS("moss", "Moss", 0xFF5E9B4F),
+    SLATE("slate", "Slate", 0xFF6B7280);
+
+    companion object {
+        fun fromName(name: String?): AccentChoice = entries.firstOrNull { it.wire == name } ?: SYSTEM
+    }
+}
+
+/** Last-used new-thread picker choices synced across Mac and phones (`userPrefs.lastPicker`, API 118). */
+data class LastPickerPrefs(
+    val poolId: String? = null,
+    val poolProviders: Map<String, String> = emptyMap(),
+    val models: Map<String, String> = emptyMap(),
+    val efforts: Map<String, String> = emptyMap(),
+) {
+    val isEmpty: Boolean
+        get() = poolId.isNullOrEmpty() && poolProviders.isEmpty() && models.isEmpty() && efforts.isEmpty()
+
+    fun toJson(): JsonObject = buildJsonObject {
+        poolId?.takeIf { it.isNotEmpty() }?.let { put("poolId", JsonPrimitive(it)) }
+        if (poolProviders.isNotEmpty()) put("poolProviders", JsonObject(poolProviders.mapValues { JsonPrimitive(it.value) }))
+        if (models.isNotEmpty()) put("models", JsonObject(models.mapValues { JsonPrimitive(it.value) }))
+        if (efforts.isNotEmpty()) put("efforts", JsonObject(efforts.mapValues { JsonPrimitive(it.value) }))
+    }
+
+    companion object {
+        private fun readMap(o: JsonObject, key: String): Map<String, String> =
+            o.obj(key)?.entries?.mapNotNull { (k, v) ->
+                val s = (v as? JsonPrimitive)?.takeIf { it.isString }?.content
+                if (k.isNotEmpty() && !s.isNullOrEmpty()) k to s else null
+            }?.toMap() ?: emptyMap()
+
+        fun read(o: JsonObject): LastPickerPrefs = LastPickerPrefs(
+            poolId = o.str("poolId")?.takeIf { it.isNotEmpty() },
+            poolProviders = readMap(o, "poolProviders"),
+            models = readMap(o, "models"),
+            efforts = readMap(o, "efforts"),
+        )
+    }
+}
+
+/** Partial update to cross-device user preferences (`phone:setUserPrefs`, API 118). */
+data class UserPrefsPatch(
+    val recentSlash: List<String>? = null,
+    val lastPicker: LastPickerPrefs? = null,
+    val accent: String? = null,
+    val dictationWords: List<String>? = null,
+) {
+    val isEmpty: Boolean
+        get() = recentSlash == null && lastPicker == null && accent == null && dictationWords == null
+
+    fun hasField(field: String): Boolean = when (field) {
+        "recentSlash" -> recentSlash != null
+        "lastPicker" -> lastPicker != null
+        "accent" -> accent != null
+        "dictationWords" -> dictationWords != null
+        else -> false
+    }
+
+    fun merge(other: UserPrefsPatch): UserPrefsPatch = UserPrefsPatch(
+        recentSlash = other.recentSlash ?: recentSlash,
+        lastPicker = other.lastPicker ?: lastPicker,
+        accent = other.accent ?: accent,
+        dictationWords = other.dictationWords ?: dictationWords,
+    )
+
+    fun fillMissing(baseline: UserPrefsPatch): UserPrefsPatch = UserPrefsPatch(
+        recentSlash = recentSlash ?: baseline.recentSlash,
+        lastPicker = lastPicker ?: baseline.lastPicker,
+        accent = accent ?: baseline.accent,
+        dictationWords = dictationWords ?: baseline.dictationWords,
+    )
+
+    fun withoutFieldsIn(other: UserPrefsPatch): UserPrefsPatch = UserPrefsPatch(
+        recentSlash = if (other.recentSlash == null) recentSlash else null,
+        lastPicker = if (other.lastPicker == null) lastPicker else null,
+        accent = if (other.accent == null) accent else null,
+        dictationWords = if (other.dictationWords == null) dictationWords else null,
+    )
+
+    fun toJson(): JsonObject = buildJsonObject {
+        recentSlash?.let { put("recentSlash", JsonArray(it.map(::JsonPrimitive))) }
+        lastPicker?.let { put("lastPicker", it.toJson()) }
+        accent?.let { put("accent", JsonPrimitive(it)) }
+        dictationWords?.let { put("dictationWords", JsonArray(it.map(::JsonPrimitive))) }
+    }
+}
+
+/** Cross-device user preferences snapshot (`phone:userPrefs`, `phone:setUserPrefs`, API 118). */
+data class UserPrefsSnapshot(
+    val recentSlash: List<String>? = null,
+    val lastPicker: LastPickerPrefs? = null,
+    val accent: String? = null,
+    val dictationWords: List<String>? = null,
+    val revs: Map<String, Int> = emptyMap(),
+) {
+    fun rev(field: String): Int = revs[field] ?: 0
+
+    companion object {
+        fun read(o: JsonObject): UserPrefsSnapshot {
+            val revs = o.obj("revs")?.entries?.mapNotNull { (k, v) ->
+                val n = (v as? JsonPrimitive)?.content?.toDoubleOrNull()?.wholeCount()
+                if (n != null && n > 0) k to n else null
+            }?.toMap() ?: emptyMap()
+            return UserPrefsSnapshot(
+                recentSlash = o.arr("recentSlash")?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content },
+                lastPicker = o.obj("lastPicker")?.let(LastPickerPrefs::read),
+                accent = o.str("accent"),
+                dictationWords = o.arr("dictationWords")?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content },
+                revs = revs,
+            )
+        }
+    }
+}
+
+/** One video queued with `phone:send` or `phone:create` (backend API 114). */
+data class PhoneVideoUpload(val chunks: List<String>, val name: String? = null)
 
 enum class CommandState { PENDING, TAKEN, DONE, FAILED }
 
@@ -585,6 +819,8 @@ data class CommandStatus(
     val threadId: String? = null,
     /** A slashCommands command's answer (API 62): phone:command's `result`. Anything that isn't a list of commands reads as none. */
     val commands: List<SlashCommand>? = null,
+    /** A designReviews command's answer (API 86), from the same `result`. */
+    val designReviews: DesignReviewResult? = null,
 ) {
     companion object {
         fun read(o: JsonObject) = CommandStatus(
@@ -597,9 +833,11 @@ data class CommandStatus(
             },
             note = o.str("note"),
             threadId = o.str("threadId"),
+            // One per name: the palette keys its rows by name, and two the same would crash it.
             commands = o.arr("result")?.let { list ->
-                runCatching { list.map { SlashCommand.read(it as JsonObject) } }.getOrNull()
+                runCatching { list.map { SlashCommand.read(it as JsonObject) }.distinctBy { it.name } }.getOrNull()
             },
+            designReviews = DesignReviewResult.fromResult(o["result"]),
         )
     }
 }
@@ -621,6 +859,49 @@ enum class ThreadsView(val wire: String) { INBOX("inbox"), HIBERNATING("hibernat
 
 enum class ArchiveVerdict(val wire: String) { WORKED("worked"), DIDNT_WORK("didntWork"), NOT_NEEDED("notNeeded") }
 
+/** Why a thread came back from the archive: Quiet inbox shouldn't have hidden it (API 156). */
+enum class UnarchiveVerdict(val wire: String) { SHOULD_HAVE_SHOWN("shouldHaveShown") }
+
+/** Three-state patch field for thread settings updates (API 107). */
+sealed interface SettingsField {
+    data object Keep : SettingsField
+    data object Clear : SettingsField
+    data class Set(val value: String) : SettingsField
+}
+
+/** Settings patch sent via phone:update (API 107). */
+data class ThreadSettingsChange(
+    val accountId: String? = null,
+    val poolId: SettingsField = SettingsField.Keep,
+    val provider: String? = null,
+    val model: SettingsField = SettingsField.Keep,
+    val effort: SettingsField = SettingsField.Keep,
+) {
+    val isEmpty: Boolean
+        get() = accountId == null && poolId == SettingsField.Keep && provider == null && model == SettingsField.Keep && effort == SettingsField.Keep
+
+    val json: JsonObject
+        get() = buildJsonObject {
+            accountId?.let { put("accountId", it) }
+            when (poolId) {
+                SettingsField.Keep -> {}
+                SettingsField.Clear -> put("poolId", JsonNull)
+                is SettingsField.Set -> put("poolId", poolId.value)
+            }
+            provider?.let { put("provider", it) }
+            when (model) {
+                SettingsField.Keep -> {}
+                SettingsField.Clear -> put("model", JsonNull)
+                is SettingsField.Set -> put("model", model.value)
+            }
+            when (effort) {
+                SettingsField.Keep -> {}
+                SettingsField.Clear -> put("effort", JsonNull)
+                is SettingsField.Set -> put("effort", effort.value)
+            }
+        }
+}
+
 sealed class ThreadChange {
     data class Snooze(val until: Instant) : ThreadChange()
     data object SnoozeUntilRestart : ThreadChange()
@@ -628,9 +909,11 @@ sealed class ThreadChange {
     data object Archive : ThreadChange()
     data class ArchiveWithVerdict(val verdict: ArchiveVerdict) : ThreadChange()
     data object Unarchive : ThreadChange()
+    data class UnarchiveWithVerdict(val verdict: UnarchiveVerdict) : ThreadChange()
     data object MarkSeen : ThreadChange()
     data class Rename(val title: String) : ThreadChange()
     data class Star(val on: Boolean) : ThreadChange()
+    data class Settings(val settings: ThreadSettingsChange) : ThreadChange()
 
     val json: JsonElement
         get() = when (this) {
@@ -640,9 +923,11 @@ sealed class ThreadChange {
             Archive -> buildJsonObject { put("archive", true) }
             is ArchiveWithVerdict -> buildJsonObject { put("archive", true); put("verdict", verdict.wire) }
             Unarchive -> buildJsonObject { put("unarchive", true) }
+            is UnarchiveWithVerdict -> buildJsonObject { put("unarchive", true); put("verdict", verdict.wire) }
             MarkSeen -> buildJsonObject { put("markSeen", true) }
             is Rename -> buildJsonObject { put("title", title) }
             is Star -> buildJsonObject { put("star", on) }
+            is Settings -> settings.json
         }
 }
 
@@ -653,6 +938,7 @@ data class WaitingSend(
     val text: String,
     val photos: Int = 0,
     val createdAt: Double,
+    val videos: Int? = null,
 ) {
     val id get() = commandId
     val canCancel get() = state == CommandState.PENDING
@@ -664,6 +950,7 @@ data class WaitingSend(
             text = o.needStr("text"),
             photos = o.num("photos")?.wholeCount() ?: 0,
             createdAt = o.needNum("createdAt"),
+            videos = o.num("videos")?.wholeCount()?.takeIf { it > 0 },
         )
     }
 }

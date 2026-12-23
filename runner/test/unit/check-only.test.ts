@@ -5,8 +5,7 @@
 // rather than halve the group one whole check at a time (worktrees.ts,
 // findBroken; docs/thread-worktrees.md, "Finding who broke a group").
 //
-// The real check.sh in a throwaway checkout whose steps are stand-ins, as
-// check-mock-swift-tests.test.ts does it.
+// The real check.sh in a throwaway checkout whose steps are stand-ins.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -29,19 +28,18 @@ function checkout(webTest = 'true') {
   };
   const copy = (rel: string, mode?: number) => put(rel, fs.readFileSync(path.join(repo, rel), 'utf8'), mode);
   copy('check.sh', 0o755);
-  copy('scripts/swift-freeze.sh', 0o755);
   copy('runner/scripts/find-node.sh');
   copy('scripts/limit-step.mjs');
   copy('runner/test/helpers/failed-files-reporter.mjs');
   put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'true' } }));
-  put('runner/node_modules/.keep', '');
+  put('runner/node_modules/.package-lock.json', '{}');
   put('runner/test/helpers/clean-env.ts', '');
   put('runner/test/unit/ok.test.ts', PASSES);
-  put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': webTest, lint: 'true', 'lint:files': 'true' } }));
-  put('node_modules/.keep', '');
-  put('app/Tools/ok.mjs', '');
+  put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': webTest, lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
+  put('node_modules/.package-lock.json', '{}');
   put('mock-runner/ok.mjs', '');
-  put('mock-runner/node_modules/.keep', '');
+  put('scripts/unused-exports.mjs', '');
+  put('mock-runner/node_modules/.package-lock.json', '{}');
   put('desktop/.keep', '');
   // swift and cargo that pass at once.
   put('bin/swift', '#!/bin/bash\n', 0o755);
@@ -103,7 +101,17 @@ test('a failed run ends with the --only that runs what failed again, and that ru
   const c = checkout('false');
   try {
     c.put('runner/test/unit/bad.test.ts', FAILS);
-    const r = run(c.root, ['--quick']);
+    // A grouped landing should isolate the cheap failure first. A full
+    // check still reports both, and --only must run everything requested.
+    const quick = run(c.root, ['--quick']);
+    assert.equal(quick.status, 1, quick.out);
+    assert.equal(onlyFailed(quick.out), 'web tests', quick.out);
+    assert.equal(step(quick.out, 'runner unit tests'), undefined, quick.out);
+    assert.equal(step(quick.out, 'desktop core tests'), undefined, quick.out);
+    const fresh = run(c.root, ['--quick', '--fresh']);
+    assert.equal(fresh.status, 1, fresh.out);
+    assert.match(step(fresh.out, 'runner unit tests') ?? '', /^FAIL/, fresh.out);
+    const r = run(c.root, []);
     assert.equal(r.status, 1, r.out);
     const only = onlyFailed(r.out);
     assert.equal(only, 'web tests;runner unit tests=test/unit/bad.test.ts', r.out);
@@ -201,11 +209,48 @@ test('a run that is for a check host or nowhere never runs on this Mac', () => {
     assert.equal(local.status, 4, local.out);
     assert.match(local.out, /this run was only for a check host/);
     assert.doesNotMatch(local.out, /^(ok|skip|FAIL) /m);
+    // With THREADBEAR_CHECK_OFFLINE_EXIT (tb land), unreachable hosts exit with
+    // that code instead of falling back onto this Mac.
+    const offline = run(c.root, ['--quick', '--only', 'web tests'], { THREADBEAR_CHECK_HOST: 'nowhere', THREADBEAR_CHECK_OFFLINE_EXIT: '68' }, false);
+    assert.equal(offline.status, 68, offline.out);
+    assert.match(offline.out, /No check host could be reached \(nowhere\), and this landing check stays off this Mac\./);
+    assert.doesNotMatch(offline.out, /So the checks run on this Mac instead|^(ok|skip|FAIL) /m);
+    // Pre-fix tb land (THREADBEAR_CHECK_FIRST + BUSY_EXIT, no OFFLINE_EXIT) stays off this Mac too.
+    const legacyOffline = run(c.root, ['--quick', '--only', 'web tests'], { THREADBEAR_CHECK_HOST: 'nowhere', THREADBEAR_CHECK_FIRST: '1', THREADBEAR_CHECK_BUSY_EXIT: '69' }, false);
+    assert.equal(legacyOffline.status, 69, legacyOffline.out);
+    assert.doesNotMatch(legacyOffline.out, /So the checks run on this Mac instead|^(ok|skip|FAIL) /m);
     // Without it, as ever: the run comes here.
     const here = run(c.root, ['--quick', '--only', 'web tests'], { THREADBEAR_CHECK_HOST: 'nowhere', THREADBEAR_JOB_PRIORITY: 'normal' }, false);
     assert.equal(here.status, 0, here.out);
     assert.match(here.out, /So the checks run on this Mac instead/);
     assert.match(step(here.out, 'web tests') ?? '', /^ok/, here.out);
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
+test('an interrupted package install is retried before the next check', { skip: process.platform === 'win32' }, () => {
+  const c = checkout();
+  try {
+    fs.rmSync(path.join(c.root, 'runner/node_modules/.package-lock.json'), { force: true });
+    c.put('runner/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
+    const result = run(c.root, ['--quick', '--only', 'runner packages']);
+    assert.equal(result.status, 0, result.out);
+    assert.ok(fs.existsSync(path.join(c.root, 'runner/node_modules/.package-lock.json')), result.out);
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
+test('a clean checkout installs the root packages before typechecking runner tests that import Convex code', { skip: process.platform === 'win32' }, () => {
+  const c = checkout();
+  try {
+    fs.rmSync(path.join(c.root, 'node_modules/.package-lock.json'));
+    c.put('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
+    c.put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'test -f ../node_modules/.package-lock.json' } }));
+    const result = run(c.root, ['--quick', '--only', 'runner typecheck']);
+    assert.equal(result.status, 0, result.out);
+    assert.match(step(result.out, 'runner typecheck') ?? '', /^ok/, result.out);
   } finally {
     fs.rmSync(c.root, { recursive: true, force: true });
   }

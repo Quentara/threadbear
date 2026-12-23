@@ -93,26 +93,26 @@ impl RowDebug {
                 if card.is_done() {
                     let loose = match &card.loose_ends {
                         None => String::new(),
-                        Some(ends) if ends.is_empty() => ", loose ends: none".to_owned(),
+                        Some(ends) if ends.is_empty() => ", Still open: none".to_owned(),
                         Some(ends) => {
-                            // A booked check-in is drawn under its own label.
-                            let booked: Vec<String> = ends
-                                .iter()
-                                .filter(|e| e.is_booked())
-                                .map(|e| e.text.clone())
-                                .collect();
-                            let coming = if booked.is_empty() {
-                                String::new()
-                            } else {
-                                format!(", Coming back: {}", booked.join("; "))
-                            };
-                            format!(
-                                ", loose ends: {}{coming}",
+                            // Under the labels the card draws (composer_card.rs),
+                            // which the parity check looks for: open ones under
+                            // "Still open", booked check-ins under "Coming back".
+                            let texts = |booked: bool| -> Vec<String> {
                                 ends.iter()
+                                    .filter(|e| e.is_booked() == booked)
                                     .map(|e| e.text.clone())
-                                    .collect::<Vec<_>>()
-                                    .join("; ")
-                            )
+                                    .collect()
+                            };
+                            let (open, booked) = (texts(false), texts(true));
+                            let mut s = String::new();
+                            if !open.is_empty() {
+                                s += &format!(", Still open: {}", open.join("; "));
+                            }
+                            if !booked.is_empty() {
+                                s += &format!(", Coming back: {}", booked.join("; "));
+                            }
+                            s
                         }
                     };
                     let next = if card.next.is_empty() {
@@ -134,7 +134,11 @@ impl RowDebug {
                                 } else {
                                     ""
                                 };
-                                format!("{mark}{n}{star}")
+                                let why = card
+                                    .next_note(i)
+                                    .map(|w| format!(" (why: {w})"))
+                                    .unwrap_or_default();
+                                format!("{mark}{n}{star}{why}")
                             })
                             .collect();
                         let label = if pick_one { "next (pick one)" } else { "next" };
@@ -183,7 +187,6 @@ impl RowDebug {
             RowContent::Group(group) => group.summary.clone(),
             RowContent::Working(_) => "Working".to_owned(),
             RowContent::Background(status) => BackgroundWork::line_with_detail(&status.tasks),
-            RowContent::Changes(card) => card.title(),
             RowContent::Gap(gap) => gap.label(),
             // Another lab's review, as the Swift RowDebug says it.
             RowContent::LabReview(r) => {
@@ -365,28 +368,16 @@ pub fn seq_ranges(seqs: &[i64]) -> String {
 
 /// The seqs of the loaded events a row was built from, oldest first
 /// (`TranscriptModel.sourceSeqs`): a tool's call, result and diff; an
-/// approval's request and its answer; a group's members; a changes card's
-/// edits; the turn's start for the working line.
+/// approval's request and its answer; a group's members; the turn's start
+/// for the working line.
 pub fn source_seqs(model: &super::model::TranscriptModel, row_id: &str) -> Vec<i64> {
     let mut wanted: BTreeSet<String> = BTreeSet::from([row_id.to_owned()]);
-    match model
+    if let Some(RowContent::Group(group)) = model
         .row(row_id)
         .or_else(|| model.item(row_id))
         .map(|r| &r.content)
     {
-        Some(RowContent::Group(group)) => wanted = group.member_ids.iter().cloned().collect(),
-        Some(RowContent::Changes(card)) => {
-            wanted = model
-                .items()
-                .iter()
-                .filter(|i| {
-                    i.turn_id.as_deref() == Some(card.turn_id.as_str())
-                        && i.kind() == super::row::RowKind::Diff
-                })
-                .map(|i| i.id.clone())
-                .collect();
-        }
-        _ => {}
+        wanted = group.member_ids.iter().cloned().collect();
     }
     let mut plan_rows = std::collections::HashMap::new();
     model
@@ -453,7 +444,7 @@ fn row_ids_for(
                 done.turn_id.clone()
             }
         )],
-        P::SystemNote(_) => vec![format!("n:{seq}")],
+        P::SystemNote { .. } => vec![format!("n:{seq}")],
         P::ThreadRewound(_) => vec![format!("rw:{seq}")],
         P::Error(_) => vec![format!("e:{seq}")],
         P::ActionRun(_) => vec![format!("t:{}", ActionRun::item_id(seq))],

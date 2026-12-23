@@ -14,6 +14,9 @@ import type { BackgroundTask, LooseEnd, Schedule } from './protocol.ts';
 import { MAIN, type WorktreeRecord } from './worktrees.ts';
 import { untrustedGit } from './safe-git.ts';
 import { cutSafely } from './safe-cut.ts';
+import type { Highlight } from './highlights.ts';
+import { prStatus } from './github-pr.ts';
+import type { Gh } from './land-gate.ts';
 
 // Any repo a thread touched can be anyone's (a clone it just made, a folder
 // from a zip with its own .git/config), and these run by themselves when a
@@ -160,7 +163,20 @@ export async function editedLooseEnds(edited: string[], commits: string[], skip?
     if (unpushed > 0) out.push({ kind: 'unpushed', text: `${unpushed === 1 ? '1 commit' : `${unpushed} commits`} it made in ${name} ${unpushed === 1 ? "isn't" : "aren't"} pushed` });
     out.push(...(await unmergedLooseEnds(top, pushed, prs, budget)));
   }
-  return out;
+  return onePerUrl(out);
+}
+
+// Two checkouts of one GitHub repo (a clone and a worktree of it, folders
+// named anything) found the same PR, and the card showed it twice under two
+// folder names (17 Dec 2026). The first line for each PR stays.
+function onePerUrl(ends: LooseEnd[]): LooseEnd[] {
+  const urls = new Set<string>();
+  return ends.filter((e) => {
+    if (!e.url) return true;
+    if (urls.has(e.url)) return false;
+    urls.add(e.url);
+    return true;
+  });
 }
 
 // Pushed isn't finished. On 11 Nov 2026 the examples thread (0222c475) said
@@ -170,10 +186,17 @@ export async function editedLooseEnds(edited: string[], commits: string[], skip?
 // one is open, one line per branch, naming the PR when GitHub has one. A
 // merged or closed PR whose head is still the branch's tip isn't (a squash
 // merge leaves the commits off main for good); one from before newer pushes
-// to a reused branch doesn't cover them. A commit no remote branch has any
-// more (rebased and force-pushed) can't be told, so it's left out. Known
-// gaps (Codex's review): only origin is looked at, so work pushed to a fork
-// remote isn't seen; a branch squashed into another thread's stacked base
+// to a reused branch doesn't cover them. Only a PR from origin's owner's
+// branch counts, as any fork can have a branch of that name (a repo moved
+// to a new owner, its clone's origin still on the old name, misses its PRs
+// and keeps its lines: the safe way to be wrong). In a fork the
+// PR is usually on the repo it came from, its `upstream` remote, so that's
+// asked too: one merged there at the branch's tip isn't open
+// either (Crispaul Obana's PR #136, 30 Nov 2026), and one closed there
+// unmerged still is, as main here lacks the work. A commit no remote branch
+// has any more (rebased and force-pushed) can't be told, so it's left out.
+// Known gaps (Codex's review): only origin's branches are looked at, so
+// work pushed to another fork remote isn't seen; a branch squashed into another thread's stacked base
 // counts as done there; and a repo it only reached through a shell, outside
 // its own folder, isn't found. end_turn's needs rule covers what this
 // misses.
@@ -202,18 +225,35 @@ async function unmergedLooseEnds(top: string, pushed: string[], prs: PrLookup, b
   const into = main.slice('origin/'.length);
   const url = await readGit(top, ['remote', 'get-url', 'origin']);
   const repo = url.ok ? githubRepo(url.stdout.trim()) : undefined;
+  const up = repo ? await readGit(top, ['remote', 'get-url', 'upstream']) : undefined;
+  const parent = up?.ok ? githubRepo(up.stdout.trim()) : undefined;
+  const upstream = repo && parent && parent.toLowerCase() !== repo.toLowerCase() ? parent : undefined;
   const out: LooseEnd[] = [];
   for (const branch of [...branches].sort()) {
     if (out.length >= MAX_UNMERGED) break;
-    const pr = repo && budget.lookups++ < MAX_LOOKUPS ? await prs(repo, branch) : undefined;
-    if (pr && pr.state !== 'OPEN') {
-      const tip = await readGit(top, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`]);
-      if (tip.ok && tip.stdout.trim() === pr.headRefOid) continue;
+    const tip = await readGit(top, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`]);
+    const atTip = (p: Pr) => tip.ok && tip.stdout.trim() === p.headRefOid;
+    const owner = repo?.split('/')[0];
+    const own = repo && owner && budget.lookups++ < MAX_LOOKUPS ? await prs(repo, branch, owner) : undefined;
+    // In a fork, only a merged one there drops the line: one closed there
+    // (opened on the fork by mistake) mustn't hide a PR upstream (Gemini's
+    // and Codex's reviews, 1 Dec 2026).
+    if (own && own.state !== 'OPEN' && atTip(own) && (own.state === 'MERGED' || !upstream)) continue;
+    let pr = own;
+    let prRepo = repo;
+    if (own?.state !== 'OPEN' && owner && upstream && budget.lookups++ < MAX_LOOKUPS) {
+      const theirs = await prs(upstream, branch, owner);
+      if (theirs?.state === 'MERGED' && atTip(theirs)) continue;
+      // None found, or the lookup failed: the line stays, as nothing here says it's merged.
+      if (theirs) [pr, prRepo] = [theirs, upstream];
     }
-    out.push({
-      kind: 'unmerged',
-      text: pr?.state === 'OPEN' ? `PR #${pr.number} in ${name} ${pr.isDraft ? 'is still a draft' : "isn't merged"}` : `Work it pushed to ${branch} in ${name} isn't on ${into}`,
-    });
+    if (pr?.state === 'OPEN' && prRepo) {
+      // Named by the repo the PR is in, not this checkout's folder: a
+      // worktree's folder can be called anything (17 Dec 2026).
+      const repoName = prRepo.split('/')[1];
+      const after = pr.isDraft ? 'is still a draft' : "isn't merged";
+      out.push({ kind: 'unmerged', text: `PR #${pr.number} in ${repoName} ${after}`, url: `https://github.com/${prRepo}/pull/${pr.number}`, label: `${repoName} #${pr.number}`, after });
+    } else out.push({ kind: 'unmerged', text: `Work it pushed to ${branch} in ${name} isn't on ${into}` });
   }
   return out;
 }
@@ -225,28 +265,29 @@ export function githubRepo(url: string): string | undefined {
 }
 
 export type Pr = { number: number; state: 'OPEN' | 'MERGED' | 'CLOSED'; isDraft: boolean; headRefOid?: string };
-export type PrLookup = (repo: string, branch: string) => Promise<Pr | undefined>;
+export type PrLookup = (repo: string, branch: string, owner: string) => Promise<Pr | undefined>;
 
-// The newest PR from that branch, through the gh CLI, or undefined (no gh,
-// not signed in, offline, no PR). Run outside the repo with -R, so the
+// The newest PR into `repo` from `owner`'s branch, or undefined (no gh, not
+// signed in, offline, no PR). Through gh's REST call, as `gh pr list --head`
+// takes no owner: other forks' branches of the same name crowded ours out of
+// a page of them (Codex's review, 1 Dec 2026). Run outside the repo, so the
 // repo's own git config never runs under gh. Kept a minute, the lookup
 // itself included, as opening a thread checks again every few seconds.
 const PR_TTL_MS = 60_000;
 const prCache = new Map<string, { at: number; pr: Promise<Pr | undefined> }>();
-export const githubPr: PrLookup = (repo, branch) => {
-  const key = `${repo}#${branch}`;
+const githubPr: PrLookup = (repo, branch, owner) => {
+  const key = `${repo}#${owner}:${branch}`;
   const hit = prCache.get(key);
   if (hit && Date.now() - hit.at < PR_TTL_MS) return hit.pr;
   const pr = new Promise<Pr | undefined>((resolve) => {
     execFile(
       'gh',
-      ['pr', 'list', '-R', repo, '--head', branch, '--state', 'all', '--limit', '1', '--json', 'number,state,isDraft,headRefOid'],
+      ['api', '-X', 'GET', `repos/${repo}/pulls`, '-f', `head=${owner}:${branch}`, '-f', 'state=all', '-f', 'per_page=1'],
       { cwd: os.tmpdir(), timeout: 15_000, killSignal: 'SIGKILL', env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } },
       (err, stdout) => {
         if (err) return resolve(undefined);
         try {
-          const [p] = JSON.parse(String(stdout)) as Pr[];
-          resolve(p && typeof p.number === 'number' ? p : undefined);
+          resolve(newestPr(JSON.parse(String(stdout))));
         } catch {
           resolve(undefined);
         }
@@ -256,6 +297,53 @@ export const githubPr: PrLookup = (repo, branch) => {
   prCache.set(key, { at: Date.now(), pr });
   return pr;
 };
+
+// GitHub's pulls list, newest first, as a Pr: a closed one with merged_at
+// set was merged.
+type Pull = { number?: unknown; state?: unknown; draft?: unknown; merged_at?: unknown; head?: { sha?: unknown } | null };
+export function newestPr(list: Pull[]): Pr | undefined {
+  const p = Array.isArray(list) ? list[0] : undefined;
+  if (!p || typeof p.number !== 'number' || (p.state !== 'open' && p.state !== 'closed')) return undefined;
+  return {
+    number: p.number,
+    state: p.state === 'open' ? 'OPEN' : p.merged_at ? 'MERGED' : 'CLOSED',
+    isDraft: p.draft === true,
+    headRefOid: typeof p.head?.sha === 'string' ? p.head.sha : undefined,
+  };
+}
+
+// For end_turn (threadbear-mcp.ts, checkOpenPrs): the pull requests the
+// thread opened (`gh pr create`, in its Highlights) or pushed commits to a
+// branch of, still open on GitHub. On 21 Dec 2026 a thread ended Done with
+// the draft PR it had opened unmerged and the merge still Mike's to approve:
+// "why have you flagged this as done when that PR hasn't been merged?!".
+// No git here, only gh, from the temp folder: one GraphQL call for the PRs'
+// states, never cached (one merged a moment ago isn't open), and one REST
+// call a pushed branch. Any failure leaves
+// a PR out, so end_turn is never held up by gh.
+export type OpenPr = { url: string; title: string; draft: boolean };
+const MAX_PR_BRANCHES = 3;
+const DEFAULT_BRANCHES = new Set(['main', 'master', 'HEAD']);
+
+export async function openPrsOf(items: Highlight[], gh: Gh, byBranch: PrLookup = githubPr): Promise<OpenPr[]> {
+  const urls = new Set(items.filter((h) => h.kind === 'pr' && h.url && (h.how === 'created' || h.created)).map((h) => h.url!));
+  const branches = new Map<string, { repo: string; branch: string }>();
+  for (const h of items) {
+    if (h.kind === 'commit' && h.pushed && h.repo && h.branch && !DEFAULT_BRANCHES.has(h.branch)) branches.set(`${h.repo.toLowerCase()}#${h.branch}`, { repo: h.repo, branch: h.branch });
+  }
+  const found = await Promise.all(
+    [...branches.values()].slice(0, MAX_PR_BRANCHES).map(({ repo, branch }) => byBranch(repo, branch, repo.split('/')[0]).catch(() => undefined).then((pr) => (pr?.state === 'OPEN' ? `https://github.com/${repo}/pull/${pr.number}` : undefined))),
+  );
+  for (const url of found) if (url) urls.add(url);
+  if (!urls.size) return [];
+  const states = await prStatus([...urls], gh, Date.now(), true).catch(() => ({}) as Awaited<ReturnType<typeof prStatus>>);
+  const out: OpenPr[] = [];
+  for (const url of urls) {
+    const s = states[url];
+    if (s?.state === 'open' || s?.state === 'draft') out.push({ url, title: s.title, draft: s.state === 'draft' });
+  }
+  return out;
+}
 
 // Background work the thread's CLI is still running (a shell, a monitor,
 // a sub-agent): archiving stops the CLI and that with it, so the line

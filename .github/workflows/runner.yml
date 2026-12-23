@@ -79,10 +79,14 @@ jobs:
     if: github.repository == 'mikecann/threadbear' || github.event_name == 'workflow_dispatch'
     name: ${{ matrix.os }}, Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
-    # GitHub's Macs took 21 to 29 minutes on 24 Nov with 364 runner test files,
-    # steadily (check.sh's progress lines there name any file that sticks), and
-    # one run was stopped at 30 with 357 done. A hang still ends here.
-    timeout-minutes: 45
+    # One macOS job finished 420 of 428 test files before hitting 45 minutes.
+    # Give the hosted Macs time to finish the suite and retry failed files.
+    # By 8 Dec the Node 24 Mac job (unit tests, then the deploy tests) took
+    # 52 to 55 of its 60 minutes, and on a slow host every file ran about
+    # 1.6 times longer: it stopped at 449 of 454 files at 60 minutes with
+    # nothing stuck (run 48146262557). The per-minute progress lines still
+    # show a file that hangs, so the limit only needs to cover a slow host.
+    timeout-minutes: ${{ matrix.os == 'macos-26' && 80 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,9 +127,8 @@ jobs:
         # What INSTALL.md section 6 has a Linux runner install: ImageMagick
         # and rsvg-convert stand in for macOS's sips and Quick Look when
         # pictures are converted, and the image tests use them.
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q imagemagick librsvg2-bin
+        timeout-minutes: 25
+        run: scripts/ci-apt-install.sh imagemagick librsvg2-bin
 
       - name: Packages
         run: |
@@ -141,6 +144,19 @@ jobs:
 
       - name: Website tests
         run: npm run web:test
+
+      - name: Secure local PATH tools (Linux)
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        # The hosted image makes both /usr/local/bin and the global npm tree
+        # world-writable. Tools such as Yarn link from the former into the latter.
+        run: |
+          sudo chmod -R go-w /usr/local/bin
+          if [ -d /usr/local/lib/node_modules ]; then
+            sudo chmod -R go-w /usr/local/lib/node_modules
+          fi
+          if [ -d /usr/local/.ghcup/bin ]; then
+            sudo chmod go-w /usr/local/.ghcup/bin
+          fi
 
       - name: Runner typecheck and unit tests
         # Through check.sh, as `tb land` and the runner's self-update run
@@ -159,6 +175,10 @@ jobs:
         # (runner/test/helpers/progress-reporter.mjs), and the logs below
         # are kept for a job that was stopped too.
         run: THREADBEAR_NODE="$(command -v node)" ./check.sh --runner --local
+
+      - name: Runner deploy tests (macOS)
+        if: runner.os == 'macOS' && matrix.node == '24'
+        run: THREADBEAR_NODE="$(command -v node)" bash runner/test/deploy/run.sh
 
       - name: Keep check.sh's logs
         if: failure() || cancelled()
@@ -185,7 +205,9 @@ jobs:
     if: github.repository == 'mikecann/threadbear' || github.event_name == 'workflow_dispatch'
     name: windows-latest, Node 24
     runs-on: windows-latest
-    timeout-minutes: 60
+    # The tests that must pass take 28 to 43 minutes, then the report its 20:
+    # at 60, a slow day's report ran the job out (21 Dec) though nothing failed.
+    timeout-minutes: 80
     defaults:
       run:
         working-directory: runner

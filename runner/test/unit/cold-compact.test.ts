@@ -2,6 +2,7 @@
 // Claude thread woken after its cache expired compacts first, in the same
 // turn, and a warm or short one never does.
 import { test } from 'node:test';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { SessionNotFoundError } from '../../src/adapters/types.ts';
@@ -220,6 +221,69 @@ test('a failed compaction says so and the message still goes', async () => {
   assert.ok(notes(h, id).some((t) => t.startsWith("Couldn't compact the conversation first")));
 });
 
+test('a completed /compact without a compaction boundary never claims it compacted', async () => {
+  const { h, id, s } = setup();
+  finish(s, 500_000);
+  h.clock.advance(2 * HOUR);
+  h.runner.send(id, 'Carry on');
+  await tick(8);
+  const cli = last(h);
+  assert.match(cli.sent.at(-1)!.text, /^\/compact /);
+  cli.text('compact-refusal', 'Not enough messages to compact.');
+  cli.result('completed');
+  await tick(8);
+  assert.ok(cli.sent.at(-1)!.text.includes('Carry on'));
+  assert.ok(!notes(h, id).some((text) => text.startsWith('Compacted the conversation')));
+});
+
+test('a compaction from an unrelated CLI turn is kept separate from a skipped pre-compaction', async () => {
+  for (const foreign of ['background', 'queued'] as const) {
+    const { h, id, s } = setup();
+    finish(s, 500_000);
+    h.clock.advance(2 * HOUR);
+    h.runner.send(id, 'Carry on');
+    await tick(8);
+    const cli = last(h);
+    const compact = cli.sent.at(-1)!;
+    assert.match(compact.text, /^\/compact /);
+
+    if (foreign === 'background') cli.out({ kind: 'cliTurn' });
+    else cli.out({ kind: 'messageState', id: 'other-message', state: 'started' });
+    cli.out({ kind: 'event', event: { type: 'system.note', text: 'Compacted the conversation' } });
+    cli.result('completed', undefined, undefined, foreign === 'background' ? { own: true } : { answered: ['other-message'] });
+    assert.equal(cli.sent.at(-1)?.id, compact.id, 'the unrelated result does not release the message');
+    cli.out({ kind: 'messageState', id: compact.id!, state: 'started' });
+    cli.result('completed', undefined, undefined, { answered: [compact.id!] });
+    await tick(8);
+    assert.ok(cli.sent.at(-1)!.text.includes('Carry on'));
+    assert.equal(notes(h, id).filter((text) => text === 'Compacted the conversation').length, 1);
+    assert.ok(!notes(h, id).some((text) => text.startsWith('Compacted the conversation first')));
+  }
+});
+
+test('a background CLI turn that finishes before /compact leaves the next boundary attributable', async () => {
+  const { h, id, s } = setup();
+  finish(s, 500_000);
+  h.clock.advance(2 * HOUR);
+
+  const deliver = h.runner.deliver.bind(h.runner);
+  h.runner.deliver = (st, msg, live) => {
+    h.runner.onOutput(st, { kind: 'cliTurn' });
+    h.runner.onOutput(st, { kind: 'result', result: { outcome: 'completed', durationMs: 0, own: true } });
+    return deliver(st, msg, live);
+  };
+  h.runner.send(id, 'Carry on');
+  await tick(8);
+  const cli = last(h);
+  assert.match(cli.sent.at(-1)!.text, /^\/compact /);
+  // An older CLI supplies the boundary and result but no started frame.
+  cli.out({ kind: 'event', event: { type: 'system.note', text: 'Compacted the conversation' } });
+  cli.result('completed');
+  await tick(8);
+  assert.ok(cli.sent.at(-1)!.text.includes('Carry on'));
+  assert.ok(notes(h, id).some((text) => text.startsWith('Compacted the conversation first')));
+});
+
 test('coldWake: only a resumed Claude session past both thresholds', () => {
   const rec = { provider: 'claude', contextTokens: 300_000, sessionUsed: true };
   const now = 10 * HOUR;
@@ -297,4 +361,105 @@ test("the held message can't be edited until the compaction is done", async () =
 
 test('a message queued again after a Stop goes straight in, without a second compaction', () => {
   assert.equal(coldWake({ provider: 'claude', contextTokens: 500_000, sessionUsed: true }, { text: 'The build passed.', retryAfterInterrupt: true }, 0, 10 * HOUR), undefined);
+});
+
+// Codex's review, 1 Dec 2026: a thread whose folder was deleted moved, and
+// its CLI resumed with the whole conversation, then compacted first. Stop
+// during that kept only the message, and the next one never told the agent
+// it was in another folder.
+test("Stop while it compacts keeps a moved thread's notice for the next message", async () => {
+  const h = makeHarness(tmpDir());
+  const cwd = tmpDir();
+  const { thread } = h.runner.create({ text: 'Build it', accountId: 'claude-main', cwd });
+  const id = thread.id;
+  h.adapter.sessions.at(-1)!.init();
+  finish(h.adapter.sessions.at(-1)!, 500_000);
+  h.clock.advance(2 * HOUR);
+  await tick(8);
+  fs.rmSync(cwd, { recursive: true, force: true });
+  // The transcript comes along, so the session resumes whole and is still cold.
+  (h.runner as unknown as { copyTranscript: () => boolean }).copyTranscript = () => true;
+  h.runner.send(id, 'Carry on');
+  await tick(8);
+  const cli = last(h);
+  assert.equal(h.runner.get(id).cwd, h.cfg.defaults.cwd);
+  assert.match(cli.sent.at(-1)!.text, /^\/compact /);
+  await h.runner.interrupt(id);
+  cli.result('interrupted');
+  await tick(8);
+  h.runner.send(id, 'Go on then');
+  await tick(8);
+  // Compacts again first, this time to the end.
+  if (/^\/compact /.test(last(h).sent.at(-1)!.text)) {
+    last(h).out({ kind: 'event', event: { type: 'system.note', text: 'Compacted the conversation' } });
+    last(h).result('completed');
+    await tick(8);
+  }
+  const sent = last(h).sent.at(-1)!.text;
+  assert.match(sent, new RegExp(`Your folder ${cwd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} isn't there any more`));
+  assert.ok(sent.endsWith('Go on then'));
+  assert.equal(h.runner.mustGet(id).rec.agentNotice, undefined, 'told once');
+});
+
+// A thread whose folder was deleted, moved to the default one with its whole
+// conversation, sent a message while cold: it compacts first.
+async function movedCold() {
+  const h = makeHarness(tmpDir());
+  const cwd = tmpDir();
+  const { thread } = h.runner.create({ text: 'Build it', accountId: 'claude-main', cwd });
+  const id = thread.id;
+  h.adapter.sessions.at(-1)!.init();
+  finish(h.adapter.sessions.at(-1)!, 500_000);
+  h.clock.advance(2 * HOUR);
+  await tick(8);
+  fs.rmSync(cwd, { recursive: true, force: true });
+  (h.runner as unknown as { copyTranscript: () => boolean }).copyTranscript = () => true;
+  h.runner.send(id, 'Carry on');
+  await tick(8);
+  assert.match(last(h).sent.at(-1)!.text, /^\/compact /);
+  return { h, id, cwd };
+}
+
+const folderNotice = (cwd: string) => new RegExp(`Your folder ${cwd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} isn't there any more`);
+
+// Codex's review, 1 Dec 2026: the held message couldn't be sent once it had
+// compacted (a picture it can't read), and the notice went with it.
+test("a held message that can't be sent keeps a moved thread's notice for the next one", async () => {
+  const { h, id, cwd } = await movedCold();
+  const cli = last(h);
+  cli.send = () => {
+    throw new Error("Couldn't read the picture");
+  };
+  cli.out({ kind: 'event', event: { type: 'system.note', text: 'Compacted the conversation' } });
+  cli.result('completed');
+  await tick(8);
+  assert.equal(h.events(id).findLast((e) => e.type === 'turn.completed')?.outcome, 'failed');
+  assert.equal(typeof h.runner.mustGet(id).rec.agentNotice, 'string');
+  delete (cli as { send?: unknown }).send;
+  h.runner.send(id, 'Go on then');
+  await tick(8);
+  // Compacts again first, this time to the end.
+  if (/^\/compact /.test(last(h).sent.at(-1)!.text)) {
+    last(h).out({ kind: 'event', event: { type: 'system.note', text: 'Compacted the conversation' } });
+    last(h).result('completed');
+    await tick(8);
+  }
+  const sent = last(h).sent.at(-1)!.text;
+  assert.match(sent, folderNotice(cwd));
+  assert.ok(sent.endsWith('Go on then'));
+  assert.equal(h.runner.mustGet(id).rec.agentNotice, undefined, 'told once');
+});
+
+// Codex's review, 1 Dec 2026: the session couldn't be found while it
+// compacted, and the fresh one got the held message without the notice.
+test("a session that can't be found while a moved thread compacts: the fresh one is told it moved", async () => {
+  const { h, id, cwd } = await movedCold();
+  const cli = last(h);
+  cli.sink.exited(new SessionNotFoundError('gone'));
+  await tick(8);
+  const fresh = last(h);
+  assert.notEqual(fresh, cli);
+  const sent = fresh.sent.find((m) => m.text.includes('Carry on'))!.text;
+  assert.match(sent, folderNotice(cwd));
+  assert.equal(h.runner.mustGet(id).rec.agentNotice, undefined, 'told once');
 });

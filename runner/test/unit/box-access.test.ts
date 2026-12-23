@@ -70,9 +70,9 @@ test("a box hears and takes its own thread's commands, never another thread's or
   // A create for no thread, as one queued before boxes:startThread named its thread. The
   // main Mac can't ask a box for a new thread any more (relay.ts), but a call it can.
   assert.equal(await outcome(call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' } })), 'badArgs');
-  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' }, createdAt: Date.now() });
+  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w', from: 'mac' }, createdAt: Date.now() });
   // Only the owner or the phone queue for a box's runner; one naming another thread is hidden and refused.
-  const other = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, threadId: 'B', kind: 'send', args: { text: 'x' }, createdAt: Date.now() });
+  const other = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, threadId: 'B', kind: 'send', args: { text: 'x', from: 'mac' }, createdAt: Date.now() });
   const minis = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'send', args: { text: 'y' } });
   const pending = await call(s.ctx, sync.pendingCommands, { key: s.boxKey, runnerId: BOX_RUNNER });
   assert.deepEqual(pending.map((c: { commandId: string }) => c.commandId).sort(), [mine, create].sort());
@@ -86,13 +86,13 @@ test("a box hears and takes its own thread's commands, never another thread's or
 
 test('every function a box key has no business with is refused, owner-only ones and all', async () => {
   const s = await setup();
-  const modules = [sync, relay, moves, boxes];
+  const modules = [sync, relay, moves, boxes, load('archive')];
   const refused: string[] = [];
   for (const fn of Object.keys(ACCESS).filter((f) => !BOX_CALLS.has(f))) {
     const mod = modules.find((m) => m[fn]);
     assert.ok(mod, `found ${fn}`);
     // Actions ask the gate through a query; the rest at their first line.
-    const ctx = fn === 'setCloudToken' || fn === 'mintBootToken' || fn === 'startThread' ? s.a : s.ctx;
+    const ctx = ['setCloudToken', 'mintBootToken', 'startThread', 'putSegment'].includes(fn) ? s.a : s.ctx;
     const err = await mod[fn].handler(ctx, { key: s.boxKey }).then(
       () => null,
       (e: { data?: { kind?: string; message?: string } }) => e,
@@ -101,7 +101,30 @@ test('every function a box key has no business with is refused, owner-only ones 
     assert.match(err.data.message, /a box's key runs its one thread/, fn);
     refused.push(fn);
   }
-  for (const fn of ['issueToken', 'addRunnerKey', 'runnersList', 'queueCommand', 'startMove', 'saveSchedule', 'savePocketCard', 'setAccounts', 'sharedUsage', 'pools', 'memorySince', 'setPresence', 'prune', 'setCloudToken', 'mintBootToken', 'archiveBox', 'startThread', 'setRunnerService', 'runnerServices']) assert.ok(refused.includes(fn), fn);
+  for (const fn of ['issueToken', 'addRunnerKey', 'runnersList', 'queueCommand', 'startMove', 'saveSchedule', 'setProjects', 'setAccounts', 'sharedUsage', 'pools', 'memorySince', 'setPresence', 'prune', 'setCloudToken', 'mintBootToken', 'archiveBox', 'startThread', 'setRunnerService', 'runnerServices', 'textUploadUrl', 'addText', 'dropText', 'textMarks', 'allowTextUploads', 'liveSegments', 'putSegment']) assert.ok(refused.includes(fn), fn);
+});
+
+// Which runners get the main Mac's memory (convex/sync.ts setRunnerMemoryAccess): never a box.
+test("a box's key reads and offers no memory, and a box has no memory switch", async () => {
+  const s = await setup();
+  await call(s.ctx, sync.putMemory, { key: OWNER, files: [{ path: 'global/CLAUDE.md', hash: 'a'.repeat(64), text: 'global' }] });
+  const asBox: [string, Record<string, unknown>][] = [
+    ['memorySince', { after: 0 }],
+    ['offerMemory', { runnerId: BOX_RUNNER, files: [{ path: 'memory/~/a.md', hash: 'b'.repeat(64), text: 'x' }] }],
+    ['setRunnerMemoryAccess', { runnerId: BOX_RUNNER, access: 'on' }],
+    ['setRunnerMemoryAccess', { runnerId: MINI, access: 'on' }],
+    ['listRunnerMemoryAccess', {}],
+  ];
+  for (const [fn, args] of asBox) assert.equal(await outcome(call(s.ctx, sync[fn], { key: s.boxKey, ...args })), 'forbidden', fn);
+  assert.equal(s.rows('memoryOffers').length, 0);
+
+  // The main Mac can't switch one on either: with the box key it has, and even with a runner key made for its id.
+  const setOn = () => call(s.ctx, sync.setRunnerMemoryAccess, { key: OWNER, runnerId: BOX_RUNNER, access: 'on' }).then(() => 'set', (e: { data?: { message?: string } }) => String(e.data?.message));
+  assert.match(await setOn(), /no key of its own/);
+  await s.ctx.db.insert('runnerKeys', { runnerId: BOX_RUNNER, keyHash: await sha256('tbr_for-the-box'), name: 'box', createdAt: 2 });
+  assert.match(await setOn(), /A virtual runner's box takes no shared memory/);
+  assert.deepEqual((await call(s.ctx, sync.listRunnerMemoryAccess, { key: OWNER })).map((r: { runnerId: string }) => r.runnerId), [MINI], 'nor is it listed');
+  assert.equal((s.rows('runners').find((r) => (r as unknown as { runnerId: string }).runnerId === BOX_RUNNER) as unknown as { memoryAccess?: string }).memoryAccess, undefined);
 });
 
 test("a box's moves are its own thread's only", async () => {
@@ -174,7 +197,7 @@ test("a box neither sees nor touches another thread's rows under its own runner 
   const uRow = s.rows('threadIndex').find((r) => r.threadId === U && r.runnerId === BOX_RUNNER)!;
   assert.equal(uRow.deleted, undefined, "U's sidebar row stands");
   // A create it finishes can't name U as the thread it made.
-  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' }, createdAt: Date.now() });
+  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w', from: 'mac' }, createdAt: Date.now() });
   await call(s.ctx, sync.takeCommand, { key: s.boxKey, commandId: create });
   await call(s.ctx, sync.finishCommand, { key: s.boxKey, commandId: create, ok: true, resultThreadId: U });
   assert.equal(s.rows('commands').find((c) => c._id === create)!.resultThreadId, undefined);
@@ -267,4 +290,24 @@ test('a box\'s heartbeat drops any updateFailed it sends', async () => {
   assert.equal(s.rows('runners').find((r) => r.runnerId === BOX_RUNNER)!.updateFailed, undefined);
   await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { runnerId: MINI, name: 'mini', version: 'v', startedAt: AT, draining: false, threadCount: 1, updateFailed } });
   assert.equal((s.rows('runners').find((r) => r.runnerId === MINI)!.updateFailed as { commit: string }).commit, updateFailed.commit);
+});
+
+// Daybreak 230 (Gemini's review of the fix): a box's lists read its own
+// thread's row by id, never every thread its virtual runner holds, so
+// however many that runner has its save still works and reads little.
+test("a box's lists read only its own row, whatever its runner id holds", async () => {
+  const s = await setup();
+  await s.write(THREAD);
+  for (let i = 0; i < 2_500; i++) await s.ctx.db.insert('threads', { ...THREAD_BASICS, threadId: `other-${i}`, runnerId: BOX_RUNNER, title: 'o', view: 'den', needsYou: false, preview: 'p'.repeat(4_000) });
+  for (const cursor of [undefined, null]) {
+    s.resetReads();
+    const listed = await call(s.ctx, sync.threadsOf, { key: s.boxKey, runnerId: BOX_RUNNER, ...(cursor === undefined ? {} : { cursor }) });
+    const rows = cursor === undefined ? listed : listed.page;
+    assert.deepEqual(rows.map((t: { threadId: string }) => t.threadId), [THREAD]);
+    assert.ok(s.bytesRead() < 64 * 1024, `read ${s.bytesRead()}`);
+  }
+  s.resetReads();
+  await call(s.ctx, sync.messageHeads, { key: s.boxKey, runnerId: BOX_RUNNER });
+  assert.deepEqual(await call(s.ctx, sync.sharedThreads, { key: s.boxKey, runnerId: BOX_RUNNER }), []);
+  assert.ok(s.bytesRead() < 64 * 1024, `read ${s.bytesRead()}`);
 });

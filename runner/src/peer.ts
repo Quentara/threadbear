@@ -15,10 +15,11 @@ import { parseEnviron, parseJobs, parseProcesses, parseSnapshot, win32Helper, wi
 export type PeerDeps = {
   // threadOfPid gets the process's start time where the lookup has one
   // (Windows), so a CLI's pid taken by a newer process doesn't count.
-  registry: { threadOfPid(pid: number, created?: bigint): string | undefined | Promise<string | undefined> } & Partial<Pick<ProcessRegistry, 'threadOfGroup' | 'threadOfJob'>>;
+  registry: { threadOfPid(pid: number, created?: bigint): string | undefined | Promise<string | undefined> } & Partial<Pick<ProcessRegistry, 'threadOfGroup'>> & { threadOfJob?(name: string): string | undefined | Promise<string | undefined> };
   // A thread this runner or a draining one really has (a registry entry can
   // be a job's label, like models:<account>).
   known: (threadId: string) => boolean;
+  legacyDraining?: (threadId: string) => boolean;
   log: Logger;
   // Tests pass stand-ins: the processes holding this exact client socket.
   lsof?: (sock: PeerSocket) => Promise<number[]>;
@@ -50,6 +51,9 @@ export type PeerDeps = {
   // started for a thread (a patch's action) has the thread's id and the key's
   // variable, empty.
   self?: number;
+  // The primary also identifies legacy draining owner links by the socket's
+  // real holders, even when they skip hello. Never a request's claimed pid.
+  includeOwnerPids?: boolean;
 };
 
 // Every process's environment it could read, by pid; one it couldn't find
@@ -69,9 +73,9 @@ const LOOKUP_MS = 6000;
 // jobs). A lookup that can't say either throws UnresolvedPeer (or
 // AmbiguousPeer), and the server closes the connection: never "the owner"
 // for want of an answer (Daybreak finding 175).
-export type PeerCaller = { kind: 'thread'; threadId: string } | { kind: 'owner' };
-export const OWNER_PEER: PeerCaller = Object.freeze({ kind: 'owner' });
-export const threadPeer = (threadId: string): PeerCaller => ({ kind: 'thread', threadId });
+export type PeerCaller = { kind: 'thread'; threadId: string } | { kind: 'owner'; pids?: number[] };
+const OWNER_PEER: PeerCaller = Object.freeze({ kind: 'owner' });
+const threadPeer = (threadId: string): PeerCaller => ({ kind: 'thread', threadId });
 
 // A process as the lookup sees it. created (Windows only, a FILETIME) is
 // when it started: Windows keeps a process's parent id after the parent
@@ -276,7 +280,7 @@ export async function procTable(root = '/proc'): Promise<ProcRow[]> {
 
 // The inodes of established sockets (state 01) in a /proc/net/tcp table
 // whose local end is `local`:`lport` and far end `remote`:`rport`.
-export function socketInodes(table: string, local: Uint8Array, lport: number, remote: Uint8Array, rport: number, little = os.endianness() === 'LE'): string[] {
+function socketInodes(table: string, local: Uint8Array, lport: number, remote: Uint8Array, rport: number, little = os.endianness() === 'LE'): string[] {
   const out: string[] = [];
   for (const line of table.split('\n').slice(1)) {
     const f = line.trim().split(/\s+/);
@@ -305,7 +309,7 @@ function procAddr(field: string, little: boolean): { ip: Uint8Array; port: numbe
 }
 
 // An address as bytes: 4 for IPv4 (and IPv4-mapped IPv6), 16 for IPv6.
-export function addrBytes(addr: string): Uint8Array | undefined {
+function addrBytes(addr: string): Uint8Array | undefined {
   const v4 = (s: string) => {
     const parts = s.split('.');
     if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) < 256)) return undefined;
@@ -450,7 +454,7 @@ export async function threadOfSocket(sock: PeerSocket, deps: PeerDeps): Promise<
     if (holders.length === 0) throw new Error('nobody holds this connection');
     pids = holders.filter((p) => p !== process.pid);
     // Only the runner itself: its own connection, the owner's.
-    if (pids.length === 0) return OWNER_PEER;
+    if (pids.length === 0) return deps.includeOwnerPids ? { kind: 'owner', pids: [process.pid] } : OWNER_PEER;
     if (!(windows && !deps.lsof)) table = await deadline((deps.table ?? (platform === 'linux' ? () => procTable(deps.procRoot) : psTable))(), ms);
     // One that isn't in the process table has gone, or the table missed
     // it: either way its parents can't be walked.
@@ -509,11 +513,16 @@ export async function threadOfSocket(sock: PeerSocket, deps: PeerDeps): Promise<
       const names = jobs.get(h.pid);
       if (names === undefined) throw new UnresolvedPeer(`process ${h.pid} went before its jobs could be read`);
       for (const name of names) {
-        const t = deps.registry.threadOfJob?.(name);
+        const t = await deps.registry.threadOfJob?.(name);
         if (t !== undefined && deps.known(t)) {
           if (h.thread !== undefined && h.thread !== t) throw new ForeignPeer(`process ${h.pid} is in another thread's job`);
           threads.add(t);
         } else if (!own.has(name)) {
+          // First upgrade: old drains cannot sign their jobs yet. A real
+          // inherited thread key can still name an unsigned draining thread,
+          // whose CallerGate authority is permanently capped at Ask.
+          const legacy = threads.size === 1 ? [...threads][0] : undefined;
+          if (legacy && deps.legacyDraining?.(legacy)) continue;
           deps.log.warn("an RPC client is in another runner's thread's job; closing it", { pid: h.pid });
           throw new ForeignPeer("this connection comes from under a thread of another runner on this machine, which didn't start this one");
         }
@@ -521,7 +530,7 @@ export async function threadOfSocket(sock: PeerSocket, deps: PeerDeps): Promise<
     }
     if (threads.size > 1) throw new AmbiguousPeer(`one connection is held by processes under ${threads.size} threads`);
   }
-  return threads.size === 1 ? threadPeer([...threads][0]) : OWNER_PEER;
+  return threads.size === 1 ? threadPeer([...threads][0]) : deps.includeOwnerPids ? { kind: 'owner', pids } : OWNER_PEER;
 }
 
 // Asks made while one is going wait for it and then go as one, for every
@@ -572,7 +581,7 @@ function realEnvsOf(platform: NodeJS.Platform, procRoot: string | undefined, ms:
 // its own, its pid first. One of another user's, or one of Apple's own
 // programs (a shell), shows no environment, and has no thread key: a
 // thread's CLI is neither. ps exits 1 only when none of them is there.
-export async function psEnvs(pids: number[], ms = LOOKUP_MS): Promise<Map<number, string>> {
+async function psEnvs(pids: number[], ms = LOOKUP_MS): Promise<Map<number, string>> {
   const run = (args: string[]) =>
     new Promise<string>((resolve, reject) => {
       execFile('/bin/ps', [...args, '-o', 'pid=,command=', '-p', pids.join(',')], { encoding: 'utf8', timeout: ms, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
@@ -617,7 +626,7 @@ export function psEnvLines(out: string, pids: number[], argsOut?: string): Map<n
 // process does) reads as empty: no thread's CLI is either, and what a
 // thread's own process hides is only its own environment. One that's gone
 // is left out.
-export async function procEnvs(pids: number[], root = '/proc'): Promise<Map<number, string>> {
+async function procEnvs(pids: number[], root = '/proc'): Promise<Map<number, string>> {
   const envs = new Map<number, string>();
   for (const pid of pids) {
     try {
@@ -642,7 +651,7 @@ const MAX_LOOKED_AT = 256;
 // ids). A leader that has gone is passed over: on Linux threadOfPid has
 // already refused a holder whose session's leader has gone; on a Mac
 // nothing is left to say whose group it was (SECURITY.md).
-export function lookedAt(start: number, table: ProcRow[], platform: NodeJS.Platform): number[] {
+function lookedAt(start: number, table: ProcRow[], platform: NodeJS.Platform): number[] {
   const rows = new Map(table.map((r) => [r.pid, r]));
   const seen = new Set<number>();
   const windows = platform === 'win32';
@@ -821,7 +830,7 @@ async function threadOfPid(peer: number, table: ProcRow[], deps: PeerDeps, windo
     if (!rows.has(p) && !windows) throw new UnresolvedPeer(`process ${p}, a parent of ${peer}, isn't in the process table`);
     seen.add(p);
     const t = await deps.registry.threadOfPid(p, rows.get(p)?.created);
-    if (t && deps.known(t)) return { thread: t, below };
+    if (t && deps.known(t)) return { thread: t, below: below.length ? below : [p] };
     below.push(p);
   }
   // Left its parents behind (a nohup or a backgrounded subshell), but still

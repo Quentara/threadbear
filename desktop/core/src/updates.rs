@@ -34,6 +34,9 @@ pub struct RunnerUpdates {
     pub commit: Option<String>,
     pub subject: Option<String>,
     pub reason: Option<String>,
+    /// Idle, but main's build is waiting for a check host to run its checks
+    /// (protocol `hostWait`). Runners before 21 Dec 2026 showed it as idle.
+    pub host_wait: Option<HostWait>,
     pub old_runners: Vec<OldRunner>,
     pub launcher_changed: bool,
     /// Which way the LaunchAgent is behind main, in a sentence (runners from
@@ -48,6 +51,7 @@ pub struct RunnerUpdates {
     pub launcher_stages: bool,
     /// Left out by runners before 30 Oct 2026, and while it's off.
     pub upstream: Option<Upstream>,
+    pub tour: Option<ReleaseTour>,
     /// This machine can't follow GitHub's main properly. None while it's fine.
     pub follow_problem: Option<String>,
     pub web_runtime_problem: Option<String>,
@@ -59,6 +63,25 @@ pub struct RunnerUpdates {
     /// A fork's own changes to the old Swift app not yet rebuilt in this one
     /// (protocol "Your changes to the old app"). Empty while there are none.
     pub swift_changes: Vec<SwiftChange>,
+}
+
+/// Main's build waiting for a check host: since when, when it stops waiting
+/// and fails, and the hosts runner.json names (none when it names none).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostWait {
+    pub since: String,
+    pub until: String,
+    pub hosts: Vec<String>,
+}
+
+impl HostWait {
+    fn decode(v: &Value) -> Option<HostWait> {
+        Some(HostWait {
+            since: v["since"].as_str()?.to_owned(),
+            until: v["until"].as_str()?.to_owned(),
+            hosts: strings(&v["hosts"]),
+        })
+    }
 }
 
 /// The runner reinstalling its LaunchAgent (protocol "Runner updates",
@@ -240,6 +263,73 @@ pub struct Notes {
     pub lines: Vec<String>,
 }
 
+/// The runner only sends reviewed cards for this running update. An absent
+/// tour never falls back to the upstream digest or raw commit subjects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReleaseTour {
+    pub tag: String,
+    pub link: String,
+    pub thread_id: Option<String>,
+    pub highlights: Vec<Highlight>,
+    offer: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Highlight {
+    pub title: String,
+    pub text: String,
+    pub picture: String,
+    pub video: Option<String>,
+}
+
+impl ReleaseTour {
+    pub fn should_offer(&self, seen: Option<&str>) -> bool {
+        self.offer && seen.is_none_or(|tag| tag < self.tag.as_str())
+    }
+
+    fn decode(v: &Value) -> Option<Self> {
+        let tag = text(v, "tag")?;
+        let day = tag.strip_prefix("release/")?;
+        let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+        let site = "https://threadbear.mikecann.app";
+        let link = format!("{site}/changelog#{day}");
+        if day != date.to_string() || v["link"].as_str()? != link {
+            return None;
+        }
+        let prefix = format!("{site}/media/changelog/{day}/");
+        let media = |value: &Value, extensions: &[&str]| {
+            let url = value.as_str()?;
+            let (name, ext) = url.strip_prefix(&prefix)?.rsplit_once('.')?;
+            (name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && extensions.contains(&ext))
+            .then(|| url.to_owned())
+        };
+        let highlights: Vec<_> = v["highlights"]
+            .as_array()?
+            .iter()
+            .filter_map(|card| {
+                Some(Highlight {
+                    title: text(card, "title").filter(|s| !s.trim().is_empty())?,
+                    text: text(card, "text").filter(|s| !s.trim().is_empty())?,
+                    picture: media(&card["picture"], &["webp", "jpg", "png"])?,
+                    video: media(&card["video"], &["mp4"]),
+                })
+            })
+            .take(6)
+            .collect();
+        (!highlights.is_empty()).then(|| Self {
+            tag,
+            link,
+            highlights,
+            thread_id: text(v, "threadId").filter(|s| !s.is_empty()),
+            offer: v["offer"] == true,
+        })
+    }
+}
+
 impl RunnerUpdates {
     /// Read leniently, as the Swift decoder does; None when there's nothing
     /// there (an older runner).
@@ -252,6 +342,7 @@ impl RunnerUpdates {
             commit: text(v, "commit"),
             subject: text(v, "subject"),
             reason: text(v, "reason"),
+            host_wait: HostWait::decode(&v["hostWait"]),
             old_runners: v["oldRunners"]
                 .as_array()
                 .into_iter()
@@ -267,6 +358,7 @@ impl RunnerUpdates {
             reinstall: Reinstall::decode(&v["reinstall"]),
             launcher_stages: v["launcherStages"].as_bool().unwrap_or(false),
             upstream: Upstream::decode(&v["upstream"]),
+            tour: ReleaseTour::decode(&v["tour"]),
             follow_problem: text(v, "followProblem"),
             web_runtime_problem: text(v, "webRuntimeProblem"),
             web_runtime_note: text(v, "webRuntimeNote"),
@@ -438,6 +530,9 @@ pub struct AppSide {
     /// How long that wait is (runner.json's `updateQuietMinutes`).
     pub quiet_minutes: u32,
     pub failed: bool,
+    /// The failed build's own words for why (`app_update::failure_reason`),
+    /// said in the panel so nobody has to open the log to know.
+    pub failed_reason: Option<String>,
     /// The GPUI app's build found no Mac to build on, and tries again at its
     /// next look (the Swift app builds where it is, so never).
     pub waiting: bool,
@@ -609,11 +704,16 @@ pub fn icon_tooltip(app: &AppSide, runner: Option<&RunnerUpdates>, clis: &[CliSt
 /// waits on his Reinstall now, or whose reinstall failed,
 /// a release of his to bring in (they only come in when he says), a
 /// machine that isn't following GitHub's main, or an installed GPUI app that
-/// can't follow main until it's installed again. Anything else sorts itself
-/// out, a failed build included, so it gets the grey dot (27 Oct, Mike: "the
-/// blue dot usually indicates there's something for me to action").
+/// can't follow main until it's installed again or whose last build failed.
+/// Anything else sorts itself out, so it gets the grey dot (27 Oct, Mike:
+/// "the blue dot usually indicates there's something for me to action").
+/// The app's failed build doesn't: it isn't tried again until main moves,
+/// and on 20 Nov 2026 Ville's app failed every build for a day on a missing
+/// cargo with nothing to say so but a grey dot ("just an update that never
+/// arrives and leaves me wondering"). Not while another build is on its way.
 pub fn needs_you(app: &AppSide, runner: Option<&RunnerUpdates>) -> bool {
-    app.not_following.is_some()
+    (app.failed && !app.is_pending())
+        || app.not_following.is_some()
         || runner.is_some_and(launcher_needs_you)
         || from_mike(runner)
         || not_following(runner)
@@ -1124,7 +1224,10 @@ pub fn app_line(a: &AppSide) -> String {
         );
     }
     if a.failed {
-        return "The app's last build from main failed. The log says why.".to_owned();
+        return match &a.failed_reason {
+            Some(why) => format!("The app's last build from main failed: {why}"),
+            None => "The app's last build from main failed. The log says why.".to_owned(),
+        };
     }
     if let Some(why) = &a.not_following {
         return format!("The app isn't following main: {why}.");
@@ -1158,6 +1261,13 @@ pub fn popover_line(a: &AppSide) -> String {
 
 /// The runner's own build: building, built and starting, or failed.
 pub fn build_line(u: &RunnerUpdates) -> Option<String> {
+    build_line_at(u, &chrono::Local::now())
+}
+
+fn build_line_at<Tz: TimeZone>(u: &RunnerUpdates, now: &DateTime<Tz>) -> Option<String> {
+    if let (Some(w), "idle") = (&u.host_wait, u.state.as_str()) {
+        return host_wait_line(w, u.commit.as_deref(), now);
+    }
     let at = u
         .commit
         .as_ref()
@@ -1177,6 +1287,36 @@ pub fn build_line(u: &RunnerUpdates) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// Main's build waiting for a check host, which read as "The runner is up
+/// to date" for up to 6 hours before 21 Dec 2026 (Mike picked this wording).
+fn host_wait_line<Tz: TimeZone>(
+    w: &HostWait,
+    commit: Option<&str>,
+    now: &DateTime<Tz>,
+) -> Option<String> {
+    let when = |iso: &str| -> Option<String> {
+        let at = DateTime::parse_from_rfc3339(iso)
+            .ok()?
+            .with_timezone(&now.timezone());
+        let clock = crate::new_thread::clock(&at);
+        Some(if at.date_naive() == now.date_naive() {
+            clock
+        } else {
+            format!("{} {clock}", crate::new_thread::day_name(&at, now))
+        })
+    };
+    let (since, until) = (when(&w.since)?, when(&w.until)?);
+    let at = commit.map_or_else(String::new, |c| format!(" at {c}"));
+    let who = match w.hosts.as_slice() {
+        [] => "no check host has".to_owned(),
+        [one] => format!("{one} hasn't"),
+        [rest @ .., last] => format!("{} and {last} haven't", rest.join(", ")),
+    };
+    Some(format!(
+        "The runner hasn't moved to main{at} yet: {who} been free to check it since {since}. It keeps trying until {until}, then says the update failed."
+    ))
 }
 
 /// Threads still finishing on an old runner; the view links each one under it.
@@ -1570,11 +1710,63 @@ pub fn dump_line(cli: &CliStatus) -> String {
     line
 }
 
+/// Whether this copy follows Mike's releases, and the release's checkout on
+/// a fork, from `updates` as hello or a `runner.updates` carries it. Read
+/// from both: a runner sends no `upstream` until its first check has
+/// started, which can be after hello.
+pub fn upstream_following(updates: &Value) -> (bool, Option<String>) {
+    let upstream = &updates["upstream"];
+    (
+        upstream["state"].as_str().is_some_and(|s| s != "off"),
+        upstream["checkout"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{FixedOffset, Local};
     use serde_json::json;
+
+    #[test]
+    fn release_tour_requires_real_cards_and_only_invites_once() {
+        let mut input = json!({"tour":{
+            "tag":"release/2026-12-14","link":"https://threadbear.mikecann.app/changelog#2026-12-14",
+            "highlights":[{"title":"Pick an answer","text":"Click a row.","picture":"https://threadbear.mikecann.app/media/changelog/2026-12-14/answers.webp",
+                "video":"https://another.example/answers.mp4"}]
+        }});
+        let decode = |v: &Value| RunnerUpdates::decode(v).unwrap().tour;
+        let replay = decode(&input).unwrap();
+        assert!(!replay.should_offer(None));
+        assert!(replay.highlights[0].video.is_none());
+        input["tour"]["offer"] = json!(true);
+        let tour = decode(&input).unwrap();
+        assert!(tour.should_offer(Some("release/2026-12-13")));
+        assert!(!tour.should_offer(Some(&tour.tag)));
+        assert!(!tour.should_offer(Some("release/2026-12-15")));
+        input["tour"]["highlights"][0]["picture"] =
+            json!("https://threadbear.mikecann.app/media/changelog/2026-12-14/../other.webp");
+        assert!(decode(&input).is_none());
+        assert!(decode(&json!({"state":"idle"})).is_none());
+    }
+
+    #[test]
+    fn upstream_following_reads_a_later_update_as_well_as_hello() {
+        assert_eq!(upstream_following(&json!({})), (false, None));
+        assert_eq!(
+            upstream_following(&json!({ "upstream": { "state": "off" } })),
+            (false, None)
+        );
+        assert_eq!(
+            upstream_following(
+                &json!({ "upstream": { "state": "available", "checkout": "/x/threadbear" } })
+            ),
+            (true, Some("/x/threadbear".to_owned()))
+        );
+    }
 
     #[test]
     fn swift_changes_from_a_fork() {
@@ -1796,6 +1988,41 @@ mod tests {
         );
     }
 
+    // A failed app build isn't tried again until main moves, so it wants
+    // whoever runs the app, and says why (20 Nov 2026).
+    #[test]
+    fn a_failed_app_build_wants_you_and_says_why() {
+        let failed = AppSide {
+            failed: true,
+            failed_reason: Some("cargo: command not found".into()),
+            ..Default::default()
+        };
+        assert!(needs_you(&failed, None));
+        assert_eq!(
+            app_line(&failed),
+            "The app's last build from main failed: cargo: command not found"
+        );
+        // The popover stays a line; the panel says why.
+        assert_eq!(popover_line(&failed), "The app's last build failed.");
+        let building_again = AppSide {
+            building: true,
+            ..failed
+        };
+        assert!(
+            !needs_you(&building_again, None),
+            "not while the next build runs"
+        );
+        assert_eq!(app_line(&building_again), "Building the app from main.");
+        let unexplained = AppSide {
+            failed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            app_line(&unexplained),
+            "The app's last build from main failed. The log says why."
+        );
+    }
+
     #[test]
     fn the_popover_says_the_app_update_in_a_line() {
         let side = |staged: Option<&str>, building: bool, failed: bool| AppSide {
@@ -1900,6 +2127,66 @@ mod tests {
             ..Default::default()
         };
         assert!(quiet_dot(&nothing, Some(&old), &[]));
+    }
+
+    #[test]
+    fn waiting_for_a_check_host_says_so_rather_than_up_to_date() {
+        let perth = FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = perth.with_ymd_and_hms(2026, 12, 21, 11, 0, 0).unwrap();
+        let wait = |hosts: serde_json::Value, since: &str, until: &str| {
+            RunnerUpdates::decode(
+                &json!({ "state": "idle", "commit": "301f865", "oldRunners": [],
+                "hostWait": { "since": since, "until": until, "hosts": hosts } }),
+            )
+            .unwrap()
+        };
+        let two = wait(
+            json!(["cloud", "tinker-desk"]),
+            "2026-12-21T01:12:00.000Z",
+            "2026-12-21T07:12:00.000Z",
+        );
+        assert_eq!(
+            build_line_at(&two, &now).as_deref(),
+            Some("The runner hasn't moved to main at 301f865 yet: cloud and tinker-desk haven't been free to check it since 9:12 am. It keeps trying until 3:12 pm, then says the update failed.")
+        );
+        assert!(
+            !shown(&AppSide::default(), Some(&two)),
+            "no dot or ring: nothing needs Mike"
+        );
+        let one = wait(
+            json!(["cloud"]),
+            "2026-12-20T13:30:00.000Z",
+            "2026-12-20T19:30:00.000Z",
+        );
+        assert_eq!(
+            build_line_at(&one, &now).as_deref(),
+            Some("The runner hasn't moved to main at 301f865 yet: cloud hasn't been free to check it since yesterday 9:30 pm. It keeps trying until 3:30 am, then says the update failed.")
+        );
+        let three = wait(
+            json!(["a", "b", "c"]),
+            "2026-12-21T01:12:00.000Z",
+            "2026-12-21T07:12:00.000Z",
+        );
+        assert!(build_line_at(&three, &now)
+            .unwrap()
+            .contains(": a, b and c haven't been free"));
+        let none = wait(
+            json!([]),
+            "2026-12-21T01:12:00.000Z",
+            "2026-12-21T07:12:00.000Z",
+        );
+        assert!(build_line_at(&none, &now)
+            .unwrap()
+            .contains(": no check host has been free"));
+        // Building again, or failed, says that instead; a bad time says nothing.
+        let building = RunnerUpdates {
+            state: "building".into(),
+            ..two
+        };
+        assert!(build_line_at(&building, &now)
+            .unwrap()
+            .starts_with("Building the runner"));
+        assert_eq!(build_line_at(&wait(json!([]), "soon", "later"), &now), None);
     }
 
     #[test]

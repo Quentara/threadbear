@@ -62,7 +62,12 @@ export function fallbackCodexPath(execPath: string = process.execPath, platform:
 // hand. Resolved again on every spawn, so a new process picks up a new
 // `current`. When the native binary can't be found, the launcher itself is
 // spawned (through Node, so it works without node on PATH).
+// What CliUpdates.codexBinary() names while Threadbear's own verified copy
+// isn't there yet. Never a program: a file planted at that path must not run.
+export const AWAITING_CODEX = '.awaiting-authenticated-install';
+
 export function resolveCodexBinary(start: string, execPath: string = process.execPath): CodexBinary {
+  if (path.basename(start) === AWAITING_CODEX) throw new Error("Threadbear's own Codex copy isn't installed and verified yet, so Codex can't start.");
   const launcher = findLauncher(start);
   if (launcher) {
     const native = nativeBinaryFor(launcher);
@@ -258,7 +263,7 @@ function describeLine(head: Buffer, tail: Buffer, bytes: number): OversizedLine 
 
 // ---- The process
 
-export class CodexRpcError extends Error {
+class CodexRpcError extends Error {
   readonly code: number;
   readonly data: unknown;
   constructor(method: string, body: RpcErrorBody) {
@@ -283,7 +288,7 @@ export type AppServerTimings = {
   spawnRetryForMs: number; // how long to keep trying
   closeWaitMs: number; // after closing stdin, before killing the group
 };
-export const DEFAULT_TIMINGS: AppServerTimings = {
+const DEFAULT_TIMINGS: AppServerTimings = {
   requestMs: 30_000,
   turnStartMs: 60_000,
   spawnRetryMs: 1000,

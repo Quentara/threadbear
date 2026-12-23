@@ -51,6 +51,13 @@ export function acquireLock(runDir: string, name = 'runner.pid'): Lock | { heldB
 
 type Holder = { pid: number; lstart?: string } & Started;
 
+// Read-only check for whether a live holder currently owns `name` in `runDir`
+// (e.g. a runner starting up and loading threads before it binds its port).
+export function isLockHeld(runDir: string, name = 'runner.pid'): boolean {
+  const holder = readHolder(path.join(runDir, name));
+  return holder !== null && holderAlive(holder);
+}
+
 function readHolder(file: string): Holder | null {
   try {
     const raw = fs.readFileSync(file, 'utf8').trim();
@@ -68,9 +75,11 @@ function holderAlive(h: Holder): boolean {
   if (IS_WINDOWS) return holderAliveWindows(h);
   const info = processInfo(h.pid);
   if (!info) return false;
-  if (h.lstart || h.started) return sameStart(h, info);
   // A runner under launch.mjs (a release) shows as launch.mjs, not main.ts.
-  return /main\.ts|launch\.mjs/.test(info.command);
+  const runner = /main\.ts|launch\.mjs/.test(info.command);
+  // A lock an older runner wrote has the start in the time zone it ran in.
+  if (h.lstart || h.started) return sameStart(h, info, runner);
+  return runner;
 }
 
 // Windows reads a process's start time through PowerShell, which can fail (policy,

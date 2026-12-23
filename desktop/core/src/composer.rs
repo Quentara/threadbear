@@ -207,41 +207,7 @@ pub fn sent_text(text: &str, first: usize) -> String {
     message_text(text, first)
 }
 
-/// `InlinePictures.markers`: the `[Picture N]` markers in a message that
-/// place one of its `image_count` pictures, in the order they come, the
-/// first naming each, as the runner reads them; one naming no picture, or one
-/// already placed, is words. Byte ranges, with the picture's index.
-pub fn picture_markers(text: &str, image_count: usize) -> Vec<(std::ops::Range<usize>, usize)> {
-    const OPEN: &str = "[Picture ";
-    let mut found = Vec::new();
-    if image_count == 0 || !text.contains(OPEN) {
-        return found;
-    }
-    let mut placed = std::collections::HashSet::new();
-    let mut at = 0;
-    while let Some(i) = text[at..].find(OPEN) {
-        let start = at + i;
-        let digits_at = start + OPEN.len();
-        let digits = text[digits_at..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
-        let end = digits_at + digits;
-        if (1..=3).contains(&digits) && text[end..].starts_with(']') {
-            let index = text[digits_at..end]
-                .parse::<usize>()
-                .unwrap_or(0)
-                .wrapping_sub(1);
-            if index < image_count && placed.insert(index) {
-                found.push((start..end + 1, index));
-            }
-            at = end + 1;
-        } else {
-            at = digits_at;
-        }
-    }
-    found
-}
+pub use crate::chips::picture_markers;
 
 /// `InlinePictures.draft`: a message's words and pictures back in the box, to
 /// edit it. Each picture a marker placed goes back as a mark where its marker
@@ -389,7 +355,12 @@ pub fn effort_porridge(level: &str) -> Option<&'static str> {
 }
 
 pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Codex's levels for a model whose own list isn't known. Never
+/// `PERSISTENT_EFFORT`, which only a model that lists it gets.
 pub const CODEX_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+/// Codex's Persistent mode (GPT-6.3-Astra, Dec 2026): an effort level to the
+/// runner and Codex, a one-turn option in the Send menu.
+pub const PERSISTENT_EFFORT: &str = "persistent";
 
 /// ComposerChips.canSend.
 /// How long the Stop button stays a "Stopping…" spinner after it's pressed.
@@ -513,7 +484,9 @@ fn is_word_char(c: char) -> bool {
 /// Decisions.impliedChoices: 'Reply "export" when…' or "Say go for Short 2",
 /// so the word becomes a button; a list of quoted words a button each.
 pub fn implied_choices(action: &str) -> Vec<String> {
-    let lower = action.to_lowercase();
+    // ASCII only: the words are, and its offsets are `action`'s. A full
+    // lowercase changes some letters' lengths (İ), so the quote was missed.
+    let lower = action.to_ascii_lowercase();
     // The words 'say', 'reply', 'type', 'send', 'answer' (Decisions.quoted).
     for (start, _) in lower.char_indices() {
         if start > 0 && lower[..start].chars().next_back().is_some_and(is_word_char) {
@@ -1054,6 +1027,17 @@ mod tests {
             vec!["Land it", "Website, then land it", "Hold"]
         );
         assert!(implied_choices("Have a look at the build").is_empty());
+    }
+
+    #[test]
+    fn implied_choices_survive_letters_that_lowercase_longer() {
+        // İ lowercases to two characters (3 bytes for 2), which moved the
+        // quote's offset by one in the lowercased copy.
+        assert_eq!(
+            implied_choices("İzmir: Reply \"yes\" to book it"),
+            vec!["yes"]
+        );
+        assert_eq!(implied_choices("REPLY \"Ship\" for İstanbul"), vec!["Ship"]);
     }
 
     #[test]

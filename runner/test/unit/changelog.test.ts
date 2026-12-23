@@ -1,7 +1,12 @@
 // The What's new page's cards for a fork's Updates panel (src/changelog.ts).
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { findTour, selectHighlights } from '../../src/whats-new-tour.ts';
+import { releaseTreeAtAsync } from '../../src/update.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CHANGELOG_SITES, changelogFor, readFeed } from '../../src/changelog.ts';
+import { CHANGELOG_SITES, changelogFor, fetchFeed, readFeed } from '../../src/changelog.ts';
 import { commit, git, signedTag, upstreamFor, world } from '../helpers/upstream-harness.ts';
 
 const SITE = 'https://threadbear.mikecann.app';
@@ -113,4 +118,144 @@ test("a fork's available release carries the page's cards for the releases main 
   s = await upstreamFor(w.theirs, w.home, undefined, { changelog: async (_k: string, tags: string[]) => (asked.push(tags), cards) }).check();
   assert.equal(s.state, 'idle');
   assert.deepEqual(asked, []);
+});
+
+// Finding 227 (Daybreak, 3 Dec 2026): the feed was read whole before its
+// size was checked, so an origin streaming without end filled the runner's memory.
+const LIMIT = 512 * 1024;
+function streamed(chunks: () => Iterator<Uint8Array>, headers: Record<string, string> = {}) {
+  let pulled = 0;
+  let cancelled = false;
+  const it = chunks();
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) {
+      const n = it.next();
+      if (n.done) return c.close();
+      pulled += n.value.byteLength;
+      c.enqueue(n.value);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const fetchFn = (async () => new Response(body, { headers: { 'content-type': 'application/json', ...headers } })) as typeof fetch;
+  return { fetchFn, pulled: () => pulled, cancelled: () => cancelled };
+}
+
+test('finding 227: a feed streamed past the limit with no Content-Length is cut off at the limit', async () => {
+  const chunk = new Uint8Array(64 * 1024).fill(0x20);
+  const s = streamed(function* () {
+    for (;;) yield chunk;
+  });
+  await assert.rejects(fetchFeed(SITE, 15_000, s.fetchFn), /too big/);
+  assert.equal(s.cancelled(), true, 'the download was stopped');
+  assert.ok(s.pulled() <= LIMIT + 2 * chunk.byteLength, `read ${s.pulled()} bytes`);
+});
+
+test('finding 227: a declared Content-Length over the limit is refused before reading', async () => {
+  const s = streamed(function* () {
+    yield new TextEncoder().encode('{}');
+  }, { 'content-length': String(LIMIT + 1) });
+  await assert.rejects(fetchFeed(SITE, 15_000, s.fetchFn), /too big/);
+  assert.equal(s.cancelled(), true, 'the body was dropped unread');
+});
+
+test('finding 227: multibyte text split across chunks is counted in bytes and decoded whole', async () => {
+  const json = new TextEncoder().encode(JSON.stringify({ releases: [], note: 'café 🐻 naïve' }));
+  const s = streamed(function* () {
+    for (let i = 0; i < json.length; i += 3) yield json.slice(i, i + 3);
+  });
+  assert.deepEqual(await fetchFeed(SITE, 15_000, s.fetchFn), { releases: [], note: 'café 🐻 naïve' });
+  // Just under the limit in characters but over it in bytes: refused.
+  const wide = new TextEncoder().encode(`"${'é'.repeat(LIMIT / 2)}"`);
+  const t = streamed(function* () {
+    for (let i = 0; i < wide.length; i += 4096) yield wide.slice(i, i + 4096);
+  });
+  await assert.rejects(fetchFeed(SITE, 15_000, t.fetchFn), /too big/);
+});
+
+test('finding 227: a small feed reads as before, and a stalled one still times out', async () => {
+  const s = streamed(function* () {
+    yield new TextEncoder().encode(JSON.stringify(feed));
+  });
+  assert.deepEqual(await fetchFeed(SITE, 15_000, s.fetchFn), feed);
+  // A leading BOM is dropped, as Response.text() dropped it.
+  const bom = streamed(function* () {
+    yield new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode('{"releases":[]}')]);
+  });
+  assert.deepEqual(await fetchFeed(SITE, 15_000, bom.fetchFn), { releases: [] });
+  const stalled = (async (_u: unknown, init?: RequestInit) => {
+    const signal = init?.signal;
+    return new Response(new ReadableStream({
+      start(c) {
+        signal?.addEventListener('abort', () => c.error(signal.reason));
+      },
+    }));
+  }) as typeof fetch;
+  // AbortSignal.timeout's timer doesn't keep Node running by itself.
+  const alive = setTimeout(() => undefined, 5_000);
+  try {
+    await assert.rejects(fetchFeed(SITE, 50, stalled), (e: Error) => e.name === 'TimeoutError');
+  } finally {
+    clearTimeout(alive);
+  }
+});
+
+const release = '2026-12-14';
+const tag = 'release/' + release;
+const picture = 'a.webp';
+const highlight = { kind: 'added', title: 'Video', text: 'Play a clip.', audience: 'public', media: { type: 'clip', poster: picture, src: 'a.mp4' } };
+const tourFeed = (highlights: unknown[]) => ({ releases: [{ release, highlights }] });
+
+test('tour requires a public card even on a machine with all experiments on', () => {
+  for (const changes of [
+    { audience: undefined }, { audience: 'experimental' }, { experiment: 'sendFastOnce' },
+    { experimental: true }, { flag: 'anything' }, { featureFlag: 'setting' }, { text: 'Enable this experiment.' },
+    { media: { type: 'image', src: '../no.webp' } },
+  ]) assert.deepEqual(selectHighlights(tourFeed([{ ...highlight, ...changes }]), tag), []);
+  const many = Array.from({ length: 8 }, (_, i) => ({ ...highlight, media: { type: 'image', src: 'image-' + i + '.webp' } }));
+  assert.equal(selectHighlights(tourFeed(many), tag).length, 6);
+  const cards = selectHighlights(tourFeed([highlight]), tag);
+  assert.deepEqual(cards, [{ kind: 'added', title: 'Video', text: 'Play a clip.', picture: SITE + '/media/changelog/' + release + '/a.webp', video: SITE + '/media/changelog/' + release + '/a.mp4' }]);
+  assert.deepEqual(selectHighlights(tourFeed([highlight]), tag, []), []);
+  assert.deepEqual(selectHighlights(tourFeed([highlight]), tag, ['b.webp']), []);
+  assert.equal(selectHighlights(tourFeed([{ ...highlight, media: { ...highlight.media, src: 'https://example.com/b.mp4' } }]), tag)[0].video, undefined);
+});
+
+test('a verified release alone cannot invite a fork. Its retained cards wait for both running builds', async () => {
+  const w = world();
+  for (const dir of ['runner/src', 'desktop']) fs.mkdirSync(path.join(w.mike, dir), { recursive: true });
+  commit(w.mike, 'runner/src/a', 'New runner');
+  const released = commit(w.mike, 'desktop/a', 'New desktop');
+  signedTag(w.mike, tag, w.mikeKey.priv);
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  const fork = upstreamFor(w.theirs, w.home);
+  assert.equal((await fork.check()).release?.commit, released);
+  const old = git(w.theirs, 'rev-parse', 'HEAD');
+  git(w.theirs, 'merge', '--no-ff', '-q', '--no-edit', released);
+  const landed = git(w.theirs, 'rev-parse', 'HEAD');
+  git(w.theirs, 'remote', 'set-url', 'upstream', 'https://github.com/mikecann/threadbear.git');
+  const desktop = { commit: landed, short: landed.slice(0, 7), tree: git(w.theirs, 'rev-parse', 'HEAD:desktop') };
+  const runner = { commit: landed, checkout: w.theirs, dirty: false, tree: await releaseTreeAtAsync(w.theirs, 'runner/', landed) };
+  const get = async () => tourFeed([highlight, { ...highlight, media: { type: 'image', src: 'b.webp' } }]);
+  const options = { runner, desktop, upstream: fork, publisher: false, get };
+  assert.equal(await findTour(options), undefined);
+  const threadId = '99531f70-0731-47a8-835c-335c4ed18cd9';
+  execFileSync(process.execPath, [path.resolve(import.meta.dirname, '../../../scripts/record-tour.mjs'), release, landed, picture], { cwd: w.theirs, env: { ...process.env, THREADBEAR_THREAD_ID: threadId } });
+  assert.equal(await findTour({ ...options, runner: { ...runner, dirty: true } }), undefined);
+  assert.equal(await findTour({ ...options, desktop: { ...desktop, commit: old, tree: 'old' } }), undefined);
+  assert.equal(await findTour({ ...options, runner: { ...runner, commit: old, tree: 'old' } }), undefined);
+  assert.equal(await findTour({ ...options, get: async () => tourFeed([]) }), undefined);
+  const offer = await findTour({ ...options, desktop: { ...desktop, commit: old }, runner: { ...runner, commit: old } });
+  assert.deepEqual(offer, { tag, link: SITE + '/changelog#' + release, offer: true, threadId, highlights: selectHighlights(tourFeed([highlight]), tag) });
+  git(w.theirs, 'update-ref', 'refs/threadbear/upstream/' + release, released);
+  assert.equal(await findTour(options), undefined);
+
+  // The publisher can replay the last illustrated, signed release while the next one waits for its cards.
+  git(w.mike, 'remote', 'set-url', 'origin', 'https://github.com/mikecann/threadbear.git');
+  fs.mkdirSync(path.join(w.mike, 'site/changelog'), { recursive: true });
+  commit(w.mike, 'site/changelog/' + release + '.json', JSON.stringify(tourFeed([highlight]).releases[0]));
+  signedTag(w.mike, 'release/2026-12-15', w.mikeKey.priv);
+  const replay = await findTour({ ...options, publisher: true, runner: { ...runner, checkout: w.mike, commit: released }, upstream: upstreamFor(w.mike, w.home), desktop: { ...desktop, commit: released } });
+  assert.deepEqual(replay, { tag, link: SITE + '/changelog#' + release, offer: false, highlights: selectHighlights(tourFeed([highlight]), tag) });
 });

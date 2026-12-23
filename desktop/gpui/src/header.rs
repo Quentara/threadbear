@@ -13,8 +13,9 @@ use crate::tips::Tip as _;
 use crate::{call, icons};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
@@ -43,6 +44,61 @@ macro_rules! tipped {
             shown,
         )
     }};
+}
+
+/// Contents and ids for an elevated undoable toast (`render_undo_toast`),
+/// shared by the Archived and Hibernated notes.
+pub(crate) struct UndoToastSpec {
+    pub(crate) id: &'static str,
+    pub(crate) open_id: &'static str,
+    pub(crate) undo_id: &'static str,
+    pub(crate) dismiss_id: &'static str,
+    pub(crate) icon: &'static str,
+    pub(crate) verb: &'static str,
+    pub(crate) title: String,
+    pub(crate) undo_key: Option<&'static str>,
+    pub(crate) undo_tip: String,
+    pub(crate) dismiss_tip: String,
+}
+
+/// The undo toast's ⌘Z keycap inside its Undo button, lit amber while ⌘ is
+/// held, as the other keys are (key_hints.rs).
+fn undo_keycap(key: &'static str, dark: bool, accent: Hsla) -> Div {
+    let lit = crate::key_hints::showing();
+    let (bg, border, fg): (Hsla, Hsla, Hsla) = if lit {
+        let amber: Hsla = crate::key_hints::amber().into();
+        (amber, amber, crate::key_hints::on_amber().into())
+    } else if dark {
+        (
+            gpui_kit::white().opacity(0.12),
+            gpui_kit::white().opacity(0.18),
+            gpui_kit::white().opacity(0.9),
+        )
+    } else {
+        (accent.opacity(0.14), accent.opacity(0.28), accent)
+    };
+    div()
+        .flex_none()
+        .px(px(4.5))
+        .py(px(1.5))
+        .rounded(px(4.))
+        .bg(bg)
+        .border(gpui_kit::px(0.5))
+        .border_color(border)
+        .text_color(fg)
+        .text_size(px(10.5))
+        .line_height(px(style::natural_line(10.5)))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .when(lit, |d| {
+            d.shadow(vec![BoxShadow::new(
+                gpui_kit::px(0.),
+                px(1.),
+                hsla(0., 0., 0., 0.45),
+            )
+            .blur_radius(px(3.))])
+        })
+        .child(key)
 }
 
 /// `Banner`: a line about the runner, quiet or warning.
@@ -124,7 +180,8 @@ fn cli_failure_key(cli: &threadbear_core::updates::CliStatus) -> String {
 pub(crate) struct LimitAdvice {
     pub(crate) text: String,
     /// The logins it could carry on with now, best first, each with its
-    /// row in the Continue now on menu: "mike (78% left)".
+    /// title: "mike (78% left)". Continue now opens the picker on the
+    /// first's pool.
     pub(crate) targets: Vec<(String, String)>,
     /// A turn stopped at the limit (or the thread is waiting for room), so
     /// there's something to carry on: the box offers to do it by itself.
@@ -132,7 +189,7 @@ pub(crate) struct LimitAdvice {
     /// through the backend yet.
     pub(crate) stopped: bool,
     /// A turn stopped at the limit, or it's waiting for room, on any
-    /// runner: Continue now on asks it to carry on there at once
+    /// runner: a pick from Continue now asks it to carry on there at once
     /// (`carryOn`), which another runner's thread takes through the backend
     /// too (API 77). Without it, a thread whose Carry on by itself is off
     /// moved to the new login and sat there (Codex's review, 13 Nov).
@@ -235,9 +292,9 @@ impl Threadbear {
         let schedule = thread.schedule.clone();
         h_flex()
             .min_w_0()
-            // Where the Swift bar's title line sits, measured against it
-            // (features/tools/compare.ts): 7 further in and 1 lower than the
-            // dock's padding alone puts it.
+            // Where the Swift bar's title line sat, measured against it
+            // (features/tools/compare.ts, gone with the Swift app): 7 further
+            // in and 1 lower than the dock's padding alone puts it.
             .pl(px(7.))
             .relative()
             .top(px(1.))
@@ -245,6 +302,7 @@ impl Threadbear {
             .text_size(header_size)
             .child(projects)
             .child(title_el)
+            .children(self.render_thread_tasks(&thread.id, cx))
             .when(thread.is_archived(), |s| s.child(div().flex_none().text_color(faint).child("·  Archived")))
             .when(thread.on_old_runner == Some(true), |s| {
                 s.child(tipped!(div().id("old-runner").flex_none().text_color(faint), "This turn started before the runner updated, so it runs on the previous version. The thread moves to the new one when the turn ends.", gpui_kit::Role::GenericContainer).child("·  Finishing on the previous version"))
@@ -508,6 +566,59 @@ impl Threadbear {
         cx.notify();
     }
 
+    /// A menu's Rename: a small box over the window that renames that thread
+    /// where it is. The bar's title only shows the open thread, and not at
+    /// all when its panel's title is hidden, so opening the thread to edit it
+    /// there switched away from what Mike was on (ryryo, 29 Nov).
+    pub(crate) fn rename_in_box(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.threads.get(&id).map(|t| t.title.clone()) else {
+            return;
+        };
+        let field = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Thread title")
+                .default_value(title)
+        });
+        crate::unsent::watch_in(&field, "the rename box", Some(id.clone()), cx);
+        // Selected, so typing replaces it, as in the bar.
+        field.update(cx, |s, cx| s.select_all(window, cx));
+        let (entity, typed) = (cx.entity().downgrade(), field.clone());
+        // Return is the dialog's OK and Escape its Cancel: the field passes
+        // both on. The new name shows at once (`rename_thread`).
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (entity, field, id) = (entity.clone(), typed.clone(), id.clone());
+            dialog
+                .title("Rename thread")
+                .width(px(380.))
+                .child(
+                    div()
+                        .id("rename-box")
+                        .tip("Return saves, Escape cancels")
+                        .child(Input::new(&typed)),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Rename")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    let title = field.read(cx).value().to_string();
+                    entity
+                        .update(cx, |this, cx| this.rename_thread(&id, &title, cx))
+                        .ok();
+                    true
+                })
+        });
+        let handle = field.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        crate::web_panels::keyboard_to_app(window);
+    }
+
     /// Return or clicking away saves, Escape puts it back. A name given here
     /// is Mike's, so the runner won't let a model or an agent rename it after.
     pub(crate) fn finish_rename(&mut self, save: bool, cx: &mut Context<Self>) {
@@ -546,12 +657,6 @@ impl Threadbear {
             .open_thread()
             .cloned()
             .filter(|_| self.home_page().is_none() && self.projects.open.is_none());
-        let coordinator = self
-            .projects
-            .open
-            .is_some()
-            .then(|| self.render_coordinator_bar(cx))
-            .flatten();
         let back = self.render_history_button(true, cx);
         let forward = self.render_history_button(false, cx);
         let share = thread
@@ -565,7 +670,6 @@ impl Threadbear {
         h_flex()
             .flex_none()
             .items_center()
-            .children(coordinator)
             .child(back)
             .child(forward)
             .children(share)
@@ -596,6 +700,11 @@ impl Threadbear {
         } else {
             "chevron.right"
         };
+        let placement = if back {
+            crate::key_hints::Placement::BelowRightAligned
+        } else {
+            crate::key_hints::Placement::BelowLeftAligned
+        };
         tipped!(
             div()
                 .id(if back {
@@ -603,12 +712,12 @@ impl Threadbear {
                 } else {
                     "history-forward"
                 })
+                .relative()
                 .w(px(22.))
                 .h(px(26.))
                 .flex()
                 .items_center()
-                .justify_center()
-                .when(!enabled, |s| s.opacity(0.35)),
+                .justify_center(),
             tip
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -622,7 +731,15 @@ impl Threadbear {
                 this.sync_menus(cx);
             }))
         })
-        .child(icon(symbol, style::size::LABEL, secondary))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!enabled, |s| s.opacity(0.35))
+                .child(icon(symbol, style::size::LABEL, secondary)),
+        )
+        .children(crate::key_hints::hint(shortcut, placement))
         .into_any_element()
     }
 
@@ -659,6 +776,14 @@ impl Threadbear {
                 .hover(move |s| s.bg(hover)),
             tip
         )
+        // A press on the button with the popover up is the button's to
+        // close: put away by the popover's press-outside first, the click
+        // that followed opened it again. Capture runs before the popover's
+        // own, which is drawn later.
+        .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, _, _| {
+            // Only a left press clicks; any other still closes it as outside.
+            this.share_press_on_button = open && e.button == MouseButton::Left;
+        }))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.toggle_share_popover(id.clone(), window, cx)
@@ -713,7 +838,7 @@ impl Threadbear {
         let on = share_is_on(thread);
         let link = self.share_link(thread);
         let id = thread.id.clone();
-        let busy = self.share_busy;
+        let busy = self.share_busy.contains(&id);
         let (secondary, bg, border) = (
             style::secondary_text(cx),
             cx.theme().popover,
@@ -747,7 +872,7 @@ impl Threadbear {
                 .when(selected, |s| s.bg(style::primary_opacity(cx, 0.08)))
                 .text_size(px(style::size::LABEL))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if !this.share_busy {
+                    if !this.share_busy.contains(&id) {
                         this.set_share(id.clone(), access, false, cx);
                     }
                 }))
@@ -793,7 +918,7 @@ impl Threadbear {
                     "arrow.triangle.2.circlepath",
                     "Make a new link. The old one stops working.",
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if !this.share_busy {
+                        if !this.share_busy.contains(&id_for_new) {
                             this.set_share(id_for_new.clone(), "link", true, cx)
                         }
                     }),
@@ -825,62 +950,76 @@ impl Threadbear {
                     .child("Copy link"),
                 )
         });
-        deferred(
-            anchored().child(
-                div()
-                    .id("share-popover")
-                    .occlude()
-                    .w(px(380.))
-                    .p(px(16.))
-                    .rounded(px(12.))
-                    .bg(bg)
-                    .border_1()
-                    .border_color(border)
-                    .shadow_lg()
-                    .track_focus(&self.share_focus)
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if ev.keystroke.key == "escape" {
-                            this.close_share_popover(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                        this.close_share_popover(window, cx)
-                    }))
-                    .child(
-                        v_flex()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(style::size::LABEL))
-                                    .child("Share this thread"),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("share-who")
-                                    .test_support()
-                                    .role(Role::RadioGroup)
-                                    .aria_label("Who can read it")
-                                    .gap(px(4.))
-                                    .children(rows),
-                            )
-                            .when(busy, |s| {
-                                s.child(
-                                    div().size(px(14.)).child(
-                                        Spinner::new()
-                                            .icon(IconName::LoaderCircle)
-                                            .color(secondary)
-                                            .with_size(px(14.)),
-                                    ),
+        // Under the button, its right edge on the button's, kept in the
+        // window: anchored at the button's own top corner, it was drawn over
+        // the bar and covered the ... button beside it, so a click on More
+        // landed on the popover and did nothing (fuzzing, 10 Dec 2026).
+        let popover = deferred(
+            anchored()
+                .anchor(Anchor::TopRight)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    div()
+                        .id("share-popover")
+                        .occlude()
+                        .w(px(380.))
+                        .p(px(16.))
+                        .rounded(px(12.))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_lg()
+                        .track_focus(&self.share_focus)
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "escape" {
+                                this.close_share_popover(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            if !std::mem::take(&mut this.share_press_on_button) {
+                                this.close_share_popover(window, cx)
+                            }
+                        }))
+                        .child(
+                            v_flex()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(style::size::LABEL))
+                                        .child("Share this thread"),
                                 )
-                            })
-                            .when_some(link_row, |s, l| s.child(l)),
-                    ),
-            ),
+                                .child(
+                                    h_flex()
+                                        .id("share-who")
+                                        .test_support()
+                                        .role(Role::RadioGroup)
+                                        .aria_label("Who can read it")
+                                        .gap(px(4.))
+                                        .children(rows),
+                                )
+                                .when(busy, |s| {
+                                    s.child(
+                                        div().size(px(14.)).child(
+                                            Spinner::new()
+                                                .icon(IconName::LoaderCircle)
+                                                .color(secondary)
+                                                .with_size(px(14.)),
+                                        ),
+                                    )
+                                })
+                                .when_some(link_row, |s, l| s.child(l)),
+                        ),
+                ),
         )
-        .with_priority(2)
-        .into_any_element()
+        .with_priority(2);
+        div()
+            .absolute()
+            .right_0()
+            .top(px(30.))
+            .child(popover)
+            .into_any_element()
     }
 
     fn small_button(
@@ -927,30 +1066,46 @@ impl Threadbear {
         new_link: bool,
         cx: &mut Context<Self>,
     ) {
-        // One at a time: a second New link while the first is on its way
-        // made two, and the link shown first stopped working.
-        if self.share_busy {
+        // One at a time per thread: a second New link while the first is on its
+        // way made two, and the link shown first stopped working.
+        if !self.share_busy.insert(id.clone()) {
             return;
         }
-        let client = self.client.clone();
         let params = json!({ "threadId": id, "access": access, "newLink": new_link });
-        self.share_busy = true;
+        let going = crate::call_action(self.client.clone(), "threads.share", params);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = call(client, "threads.share", params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
-                this.share_busy = false;
+                this.share_busy.remove(&id);
                 match res {
                     Ok(v) => {
-                        // Another runner's thread stays that runner's,
-                        // shared (the relay answers for it; 23 Nov review).
-                        if let Ok(t) = serde_json::from_value::<ThreadSummary>(v["thread"].clone())
+                        // Apply ONLY the share field (shielded in Settling on
+                        // remote threads) so a slow reply can't overwrite an
+                        // already-settled archive/star/title.
+                        if let Ok(reply) =
+                            serde_json::from_value::<ThreadSummary>(v["thread"].clone())
                         {
-                            this.store_reply_summary(t);
+                            if let Some(current) = this.threads.get(&id).cloned() {
+                                if let Some(val) = this.pending_updates.confirm_untracked_share(
+                                    &current,
+                                    &reply,
+                                    crate::now_ms(),
+                                ) {
+                                    if let Some(t) =
+                                        this.threads.get_mut(&id).map(std::sync::Arc::make_mut)
+                                    {
+                                        threadbear_core::pending_updates::apply_fields(t, &[val]);
+                                    }
+                                    this.notify_panes_summary(&id, cx);
+                                }
+                            }
                         }
                     }
                     Err(e) => this.show_error(e.message, cx),
                 }
+                // A confirmed share settles on the sidebar's tick.
+                this.sidebar.wake_tick();
                 cx.notify();
             })
             .ok();
@@ -1004,11 +1159,14 @@ impl Threadbear {
         // the row's menu ends with that divider and item.
         rows.truncate(rows.len().saturating_sub(2));
         rows.push(MenuRow::separator());
-        rows.push(MenuRow::item(
-            "Copy transcript as Markdown",
-            "doc.plaintext",
-            MenuAction::CopyTranscript,
-        ));
+        rows.push(
+            MenuRow::item(
+                "Copy transcript as Markdown",
+                "doc.plaintext",
+                MenuAction::CopyTranscript,
+            )
+            .with_shortcut(self.shortcut_display(ShortcutCommand::CopyTranscript)),
+        );
         rows.push(MenuRow::item(
             "Copy thread id",
             "number",
@@ -1046,6 +1204,15 @@ impl Threadbear {
         }
         if let Some(error) = self.error_message.clone() {
             column = column.child(self.render_error_banner(error, cx));
+        }
+        let access_requests: Vec<_> = self
+            .artifact_access_requests
+            .iter()
+            .take(4)
+            .cloned()
+            .collect();
+        for req in access_requests {
+            column = column.child(self.render_artifact_access_banner(req, cx));
         }
         if let Some(thread) = &thread {
             // A thread at its limit says so in a box on its composer
@@ -1186,7 +1353,7 @@ impl Threadbear {
             };
             if update.state == "failed" {
                 let key = cli_failure_key(cli);
-                if self.dismissed_cli_failures.contains(&key) {
+                if self.new_thread.prefs.dismissed_cli_failures.contains(&key) {
                     continue;
                 }
                 return Some(Banner {
@@ -1285,7 +1452,14 @@ impl Threadbear {
                             "Hide this until it happens again"
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.dismissed_cli_failures.insert(key.clone());
+                            let dismissed = &mut this.new_thread.prefs.dismissed_cli_failures;
+                            if !dismissed.contains(&key) {
+                                // Keep one entry per provider so old failures don't pile up.
+                                let provider = key.split('|').next().unwrap_or_default();
+                                dismissed.retain(|k| k.split('|').next() != Some(provider));
+                                dismissed.push(key.clone());
+                                crate::prefs::save(&this.new_thread.prefs);
+                            }
                             cx.notify();
                         }))
                         .child("Dismiss"),
@@ -1346,6 +1520,98 @@ impl Threadbear {
                     }),
                 )
             })
+            .into_any_element()
+    }
+
+    fn render_artifact_access_banner(
+        &mut self,
+        req: crate::app::ArtifactAccessRequest,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let accent = style::accent(cx);
+        let fill = accent.opacity(0.11);
+        let text = req.headline();
+        let tip = text.clone();
+        let resolving = self.resolving_access_requests.get(&req.id).copied();
+        let busy = resolving.is_some();
+        let id_pub = req.id.clone();
+        let id_ign = req.id.clone();
+        let pub_btn = tipped!(
+            div()
+                .id(SharedString::from(format!("access-req-pub-{}", req.id)))
+                .flex_none()
+                .h(px(24.))
+                .px(px(11.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .bg(accent)
+                .text_size(px(13.))
+                .line_height(px(style::natural_line(13.)))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .text_color(gpui::white())
+                .when(busy, |s| s.opacity(0.65))
+                .when(!busy, |s| {
+                    s.cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.opacity(0.8))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.resolve_artifact_access_request(id_pub.clone(), "makePublic", cx);
+                        }))
+                })
+                .when(resolving == Some("makePublic"), |s| {
+                    s.child(
+                        Spinner::new()
+                            .icon(IconName::LoaderCircle)
+                            .color(gpui::white())
+                            .with_size(px(12.)),
+                    )
+                })
+                .child("Make public"),
+            "Switch this page to Anyone with link"
+        );
+        let ign_btn = crate::push_button::PushButton::new(
+            SharedString::from(format!("access-req-ign-{}", req.id)),
+            "Ignore",
+            "Dismiss this access request and keep the page private",
+        )
+        .busy(resolving == Some("ignore"))
+        .render(
+            cx,
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.resolving_access_requests.contains_key(&id_ign) {
+                    return;
+                }
+                this.resolve_artifact_access_request(id_ign.clone(), "ignore", cx);
+            }),
+        );
+        h_flex()
+            .flex_none()
+            .px(px(14.))
+            .py(px(7.))
+            .gap(px(8.))
+            .items_center()
+            .bg(fill)
+            .border_b(gpui_kit::px(0.5))
+            .border_color(style::hairline(cx))
+            .text_size(px(style::size::LABEL))
+            .child(icon("globe", 13., accent))
+            .child(
+                tipped!(
+                    div()
+                        .id(SharedString::from(format!("access-req-text-{}", req.id)))
+                        .flex_1()
+                        .min_w_0(),
+                    tip,
+                    gpui_kit::Role::GenericContainer
+                )
+                .child(div().truncate().child(text)),
+            )
+            .child(pub_btn)
+            .child(ign_btn)
             .into_any_element()
     }
 
@@ -1630,20 +1896,29 @@ impl Threadbear {
                 "No"
             }
         });
-        // The button and the login its menu has picked, the first unless
-        // another was chosen; then every login the menu offers.
-        let picked = self
-            .limit_pick
-            .get(&thread.id)
-            .filter(|id| advice.targets.iter().any(|(t, _)| t == *id))
-            .cloned();
-        let button = picked
-            .as_deref()
-            .and_then(|id| advice.targets.iter().find(|(t, _)| t == id))
-            .or(advice.targets.first())
-            .map(|(_, title)| format!("Continue now on {title}"));
+        // Continue now, when there's a login with room, and the one with
+        // most room, whose pool the picker it opens shows first; then
+        // every login with room.
+        let button = advice.targets.first().map(|_| "Continue now");
+        let best = advice.targets.first().map(|(_, title)| title);
         let menu: Vec<&String> = advice.targets.iter().map(|(_, title)| title).collect();
-        json!({ "text": advice.text, "button": button, "logins": menu, "carryOn": carry_on, "reset": advice.reset.as_ref().map(|(id, tip)| json!({ "accountId": id, "tip": tip, "busy": self.resetting.contains(id) })) })
+        json!({ "text": advice.text, "button": button, "best": best, "logins": menu, "carryOn": carry_on, "reset": advice.reset.as_ref().map(|(id, tip)| json!({ "accountId": id, "tip": tip, "busy": self.resetting.contains(id) })) })
+    }
+
+    pub(crate) fn take_reset_offer(
+        &mut self,
+        action: threadbear_core::reset_hint::ResetAction,
+        runner: Option<String>,
+        account: String,
+        cx: &mut Context<Self>,
+    ) {
+        use threadbear_core::reset_hint::{ResetAction, CLAUDE_USAGE_URL};
+        match action {
+            ResetAction::RedeemCodex => self.use_reset_on(runner, account, cx),
+            ResetAction::OpenClaudeUsage => {
+                crate::open_gate::open_web(CLAUDE_USAGE_URL, cx);
+            }
+        }
     }
 
     /// The limit box's Use a reset (`accounts.useReset`): spends one of the
@@ -1675,8 +1950,9 @@ impl Threadbear {
         if let Some(runner) = &runner {
             params["runnerId"] = json!(runner);
         }
+        let going = crate::call_action(client, "accounts.useReset", params);
         cx.spawn(async move |this, cx| {
-            let res = call(client, "accounts.useReset", params).await;
+            let res = going.await;
             this.update(cx, |t, cx| {
                 t.resetting.remove(&key);
                 let logins = match runner.as_deref() {
@@ -1744,9 +2020,13 @@ impl Threadbear {
             return;
         }
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "accounts.findWork",
+            json!({ "accountId": account }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "accounts.findWork", json!({ "accountId": account })).await;
+            let res = going.await;
             this.update(cx, |t, cx| {
                 t.usage.finding_work.remove(&account);
                 match res {
@@ -1795,36 +2075,6 @@ impl Threadbear {
 
     pub(crate) fn switch_account(&mut self, thread: &str, account: String, cx: &mut Context<Self>) {
         self.update_thread(thread, |_| {}, json!({ "accountId": account }), cx);
-    }
-
-    /// The limit box's Continue now on: pins the thread to that login and,
-    /// when its turn stopped at the limit on this Mac, carries on there at
-    /// once (`threads.update` `carryOn`) rather than waiting for a message.
-    pub(crate) fn continue_now_on(
-        &mut self,
-        thread: &str,
-        account: String,
-        carry_on: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let mut change = json!({ "accountId": account });
-        if carry_on {
-            change["carryOn"] = json!(true);
-        }
-        self.limit_pick.remove(thread);
-        // At once, so the box goes and can't be pressed twice: pinned to
-        // that login, and no longer waiting. A refusal puts it back.
-        let to = account;
-        self.update_thread(
-            thread,
-            move |t| {
-                t.account_id = to;
-                t.pool_id = None;
-                t.waiting_for_room = None;
-            },
-            change,
-            cx,
-        );
     }
 
     /// Whether the open thread's last turn failed with its login refused
@@ -2041,7 +2291,13 @@ impl Threadbear {
                 sign_in::file_safe(&account.id)
             ));
             let script = if year {
-                sign_in::sign_in_for_a_year_script(&account, &path, &command, &name)
+                sign_in::sign_in_for_a_year_script(
+                    &account,
+                    &path,
+                    &command,
+                    &name,
+                    &threadbear_client::config::RunnerConfig::from_env().home,
+                )
             } else {
                 sign_in::script_named(&account, &path, &command, &name)
             };
@@ -2058,7 +2314,7 @@ impl Threadbear {
 
     /// Year-long token… on a Claude login's Usage row: Terminal on
     /// `claude setup-token` for that login, through the app's own helper,
-    /// which keeps the token in the login's folder (sign_in::token_script).
+    /// which keeps the token in the runner's secrets folder (sign_in::token_script).
     /// The runner sees the new file on its next look at the logins.
     pub(crate) fn make_year_token(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(account) = self
@@ -2092,7 +2348,14 @@ impl Threadbear {
                 "threadbear-token-{}.command",
                 sign_in::file_safe(&account.id)
             ));
-            let written = write_script(&file, &sign_in::token_script(&account, &path));
+            let written = write_script(
+                &file,
+                &sign_in::token_script(
+                    &account,
+                    &path,
+                    &threadbear_client::config::RunnerConfig::from_env().home,
+                ),
+            );
             this.update(cx, |this, cx| match written {
                 Ok(()) => crate::open_gate::open_own(&file, cx),
                 Err(e) => {
@@ -2136,11 +2399,7 @@ impl Threadbear {
 
     /// `refusalTarget`: a Claude turn the safeguards refused, with a Codex
     /// login that can carry on.
-    pub(crate) fn refusal_target(
-        &self,
-        thread: &ThreadSummary,
-        cx: &App,
-    ) -> Option<(String, String)> {
+    pub(crate) fn refusal_target(&self, thread: &ThreadSummary, cx: &App) -> Option<RefusalTarget> {
         if thread.status != "error" || thread.provider != "claude" {
             return None;
         }
@@ -2155,19 +2414,7 @@ impl Threadbear {
         if !refused {
             return None;
         }
-        self.logins
-            .accounts
-            .iter()
-            .find(|a| {
-                a.provider == "codex"
-                    && a.models.iter().any(|m| m.id == REFUSAL_MODEL)
-                    && !a
-                        .usage
-                        .as_ref()
-                        .is_some_and(|u| u["blocked"].as_bool() == Some(true))
-                    && a.note.as_deref().unwrap_or("").is_empty()
-            })
-            .map(|a| (a.id.clone(), a.name()))
+        best_refusal_target(&self.logins.accounts)
     }
 
     /// `RefusalOffer`: "Claude couldn't continue with this message." with
@@ -2182,13 +2429,12 @@ impl Threadbear {
         let t = app.read(cx);
         // Any box's own thread, in the main panel or one of its own.
         let thread = t.threads.get(thread_id)?;
-        let (account, title) = t.refusal_target(thread, cx)?;
+        let target = t.refusal_target(thread, cx)?;
         let continuing = t.continuing_refusal.contains(thread_id);
         Some(Self::render_refusal_offer(
             app.downgrade(),
             thread_id.to_owned(),
-            account,
-            title,
+            target,
             continuing,
             cx,
         ))
@@ -2197,12 +2443,16 @@ impl Threadbear {
     fn render_refusal_offer(
         app: WeakEntity<Threadbear>,
         id: String,
-        account: String,
-        title: String,
+        target: RefusalTarget,
         continuing: bool,
         cx: &App,
     ) -> AnyElement {
-        let tip = format!("Move this thread to {title} on GPT-6.1-Sol and continue the task. Your draft stays in the box.");
+        let tip = format!(
+            "Move this thread to {} on {} and continue the task. Your draft stays in the box.",
+            target.account_name, target.model_title
+        );
+        let account = target.account_id;
+        let model = target.model_id;
         let (hairline, fill, secondary) = (
             style::hairline(cx),
             style::card_background(cx),
@@ -2242,7 +2492,12 @@ impl Threadbear {
                     s.cursor_pointer().on_click(move |_: &ClickEvent, _, cx| {
                         if let Some(app) = app.upgrade() {
                             app.update(cx, |this, cx| {
-                                this.continue_refusal(id.clone(), account.clone(), cx)
+                                this.continue_refusal(
+                                    id.clone(),
+                                    account.clone(),
+                                    model.clone(),
+                                    cx,
+                                )
                             });
                         }
                     })
@@ -2262,6 +2517,7 @@ impl Threadbear {
         &mut self,
         thread: String,
         account: String,
+        model: String,
         cx: &mut Context<Self>,
     ) {
         if !self.continuing_refusal.insert(thread.clone()) {
@@ -2271,11 +2527,12 @@ impl Threadbear {
         let client = self.client.clone();
         // The runner it's shown on, as every send says it (thread.rs, Daybreak 113).
         let runner_id = self.threads.get(&thread).and_then(|t| t.runner_id.clone());
-        let params = json!({ "threadId": thread, "accountId": account, "model": REFUSAL_MODEL });
+        let params = json!({ "threadId": thread, "accountId": account, "model": model });
+        let going = crate::call_action(client.clone(), "threads.update", params);
         cx.spawn(async move |this, cx| {
-            let moved = call(client.clone(), "threads.update", params).await;
+            let moved = going.await;
             let sent = match &moved {
-                Ok(v) if v["thread"]["provider"] == "codex" => call(client, "threads.send", json!({ "threadId": thread, "text": REFUSAL_CONTINUATION, "runnerId": runner_id })).await.map(|_| ()),
+                Ok(v) if v["thread"]["provider"] == "codex" => crate::call_action(client, "threads.send", json!({ "threadId": thread, "text": REFUSAL_CONTINUATION, "runnerId": runner_id })).await.map(|_| ()),
                 Ok(_) => Err(threadbear_client::runner::RpcError { code: -1, message: "Codex Sol is no longer available. Choose a model to carry on.".into(), data: None }),
                 Err(e) => Err(e.clone()),
             };
@@ -2397,8 +2654,9 @@ impl Threadbear {
         };
         let params = json!({ "cwd": checkout, "text": threadbear_core::investigate::prompt(&report), "title": threadbear_core::investigate::title(&report), "permissionMode": "full" });
         let reported = report.message;
+        let going = crate::call_action(client, "threads.create", params);
         cx.spawn_in(window, async move |this, cx| {
-            let res = call(client, "threads.create", params).await;
+            let res = going.await;
             this.update_in(cx, |this, window, cx| {
                 this.creating_investigation = false;
                 match res {
@@ -2493,33 +2751,86 @@ impl Threadbear {
             }))
     }
 
-    /// "Archived" and the thread's name with Undo; a click on it opens the
-    /// thread in the Archived section (`ArchivedToast`). An x, or a
-    /// sideways swipe on a trackpad, puts it away; it follows the fingers
-    /// and goes past `SWIPE_AWAY`, else springs back.
-    fn render_archived_toast(
+    /// A high-contrast elevated pill toast with an Undo pill button (and
+    /// optional inline keycap that lights up amber while ⌘ is held), swipe-to-
+    /// dismiss, and an × button. Shared by the Archived toast and any other
+    /// undoable sidebar-action toast (e.g. Hibernate).
+    pub(crate) fn render_undo_toast(
         &mut self,
-        note: shell::ArchivedNote,
+        spec: UndoToastSpec,
+        on_open: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_undo: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_dismiss: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         const SWIPE_AWAY: f32 = 60.;
-        let (secondary, separator, accent) = (
+        let dark = cx.theme().mode.is_dark();
+        let (fg, secondary, accent) = (
+            cx.theme().foreground,
             style::secondary_text(cx),
-            style::hairline(cx),
             style::accent(cx),
         );
-        let title = if note.title.is_empty() {
+        let bg: Hsla = if dark {
+            rgb(0x2d313b).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let border = if dark {
+            gpui_kit::white().opacity(0.22)
+        } else {
+            gpui_kit::black().opacity(0.16)
+        };
+        let dismiss_hover = if dark {
+            gpui_kit::white().opacity(0.1)
+        } else {
+            gpui_kit::black().opacity(0.07)
+        };
+        let shadows = vec![
+            BoxShadow::new(
+                gpui_kit::px(0.),
+                px(12.),
+                hsla(0., 0., 0., if dark { 0.68 } else { 0.16 }),
+            )
+            .blur_radius(px(32.)),
+            BoxShadow::new(gpui_kit::px(0.), gpui_kit::px(0.), accent.opacity(0.2))
+                .spread_radius(gpui_kit::px(1.)),
+        ];
+        let undo_bg = accent.opacity(if dark { 0.22 } else { 0.13 });
+        let undo_hover = accent.opacity(if dark { 0.34 } else { 0.22 });
+        let undo_border = accent.opacity(0.55);
+        let undo_fg: Hsla = if dark { fg } else { accent };
+        let title = if spec.title.is_empty() {
             "Untitled".to_string()
         } else {
-            note.title
+            spec.title
         };
+        let on_dismiss = std::rc::Rc::new(on_dismiss);
+        let swipe_dismiss = on_dismiss.clone();
         let shift = self.toast_swipe.x;
         let fade = (1. - (f32::from(shift).abs() / (SWIPE_AWAY * 2.))).clamp(0.3, 1.);
-        self.toast_capsule("archived-toast", cx)
+        div()
+            .id(spec.id)
+            .occlude()
             .relative()
             .left(shift)
             .opacity(fade)
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .pl(px(14.))
+            .pr(px(10.))
+            .py(px(6.))
+            .rounded_full()
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow(shadows)
+            .text_size(px(style::size::LABEL))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.toast_hovered = *hovered;
+                cx.notify();
+            }))
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
                 // A trackpad's own pixels only: a mouse wheel's lines have
                 // no end to the gesture to spring back on.
                 if !ev.delta.precise() {
@@ -2530,7 +2841,7 @@ impl Threadbear {
                         if f32::from(this.toast_swipe.x).abs() > SWIPE_AWAY
                             && ev.touch_phase == TouchPhase::Ended
                         {
-                            this.dismiss_archived_note(cx);
+                            swipe_dismiss(this, cx);
                         } else {
                             this.toast_swipe = Point::default();
                             cx.notify();
@@ -2551,47 +2862,118 @@ impl Threadbear {
             }))
             .child(
                 tipped!(
-                    h_flex().id("archived-open").gap(px(7.)).items_center(),
+                    h_flex()
+                        .id(spec.open_id)
+                        .gap(px(7.))
+                        .items_center()
+                        .cursor_pointer(),
                     "Open this thread"
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.open_archived_note(window, cx)
-                }))
-                .child(icon("archivebox", style::size::LABEL, secondary))
-                .child(div().text_color(secondary).child("Archived"))
-                .child(div().max_w(px(280.)).truncate().child(title)),
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| on_open(this, window, cx)),
+                )
+                .child(icon(spec.icon, style::size::LABEL, accent))
+                .child(div().text_color(secondary).child(spec.verb))
+                .child(
+                    div()
+                        .max_w(px(280.))
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(title),
+                ),
             )
-            .child(div().w(gpui_kit::px(1.)).h(px(14.)).bg(separator))
             .child(
                 tipped!(
-                    div()
-                        .id("archived-undo")
-                        .text_color(accent)
-                        .font_weight(FontWeight::MEDIUM),
-                    "Put it back in the inbox"
+                    h_flex()
+                        .id(spec.undo_id)
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(10.))
+                        .pr(px(9.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .bg(undo_bg)
+                        .border_1()
+                        .border_color(undo_border)
+                        .text_color(undo_fg)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(undo_hover)),
+                    spec.undo_tip
                 )
                 .on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.undo_archive(window, cx)),
+                    cx.listener(move |this, _: &ClickEvent, window, cx| on_undo(this, window, cx)),
                 )
-                .child("Undo"),
+                .child("Undo")
+                .when_some(spec.undo_key, |btn, key| {
+                    btn.child(undo_keycap(key, dark, accent))
+                }),
             )
             .child(
                 tipped!(
                     div()
-                        .id("archived-dismiss")
+                        .id(spec.dismiss_id)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(18.))
+                        .size(px(20.))
                         .rounded_full()
                         .cursor_pointer()
-                        .hover(|d| d.bg(separator)),
-                    "Dismiss (⌘Z still brings it back)"
+                        .hover(move |d| d.bg(dismiss_hover)),
+                    spec.dismiss_tip
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_archived_note(cx)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_dismiss(this, cx)))
                 .child(icon("xmark", style::size::LABEL - 2., secondary)),
             )
             .into_any_element()
+    }
+
+    /// "Archived" (or "Hibernated") and the thread's name with Undo; a click
+    /// on it opens the thread in its section (`ArchivedToast`). An x, or a
+    /// sideways swipe on a trackpad, puts it away; it follows the fingers
+    /// and goes past `SWIPE_AWAY`, else springs back.
+    fn render_archived_toast(
+        &mut self,
+        note: shell::ArchivedNote,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let undo_key = cfg!(target_os = "macos").then_some("⌘Z");
+        let undo_tip = match undo_key {
+            Some(key) => format!("Put it back in the inbox ({key})"),
+            None => "Put it back in the inbox".to_owned(),
+        };
+        let dismiss_tip = match undo_key {
+            Some(key) => format!("Dismiss ({key} still brings it back)"),
+            None => "Dismiss".to_owned(),
+        };
+        self.render_undo_toast(
+            UndoToastSpec {
+                id: "archived-toast",
+                open_id: "archived-open",
+                undo_id: "archived-undo",
+                dismiss_id: "archived-dismiss",
+                icon: if note.hibernated {
+                    "moon.zzz"
+                } else {
+                    "archivebox"
+                },
+                verb: if note.hibernated {
+                    "Hibernated"
+                } else {
+                    "Archived"
+                },
+                title: note.title,
+                undo_key,
+                undo_tip,
+                dismiss_tip,
+            },
+            |this, window, cx| this.open_archived_note(window, cx),
+            |this, window, cx| this.undo_archive(window, cx),
+            |this, cx| this.dismiss_archived_note(cx),
+            cx,
+        )
     }
 
     /// Next Inbox Thread with nowhere to go (`InboxEndToast`): a click takes
@@ -2699,14 +3081,69 @@ impl Threadbear {
     #[cfg(feature = "automation")]
     pub(crate) fn refusal_status(&self, cx: &App) -> String {
         match self.open_thread().and_then(|t| self.refusal_target(t, cx)) {
-            Some((account, _)) => format!("ok {account} {REFUSAL_MODEL}"),
+            Some(target) => format!("ok {} {}", target.account_id, target.model_id),
             None => "ok none".into(),
         }
     }
 }
 
-/// `RefusalRecovery.model` and `continuation`.
-const REFUSAL_MODEL: &str = "gpt-6.1-sol";
+/// The Codex login and latest Sol model that Continue with Codex Sol switches to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RefusalTarget {
+    pub(crate) account_id: String,
+    pub(crate) account_name: String,
+    pub(crate) model_id: String,
+    pub(crate) model_title: String,
+}
+
+fn best_refusal_target(accounts: &[threadbear_core::logins::Account]) -> Option<RefusalTarget> {
+    let mut best: Option<(
+        Vec<u64>,
+        &threadbear_core::logins::Account,
+        &threadbear_core::logins::ModelChoice,
+    )> = None;
+    for account in accounts {
+        if account.provider != "codex"
+            || account
+                .usage
+                .as_ref()
+                .is_some_and(|u| u["blocked"].as_bool() == Some(true))
+            || !account.note.as_deref().unwrap_or("").is_empty()
+        {
+            continue;
+        }
+        let Some(choice) = threadbear_core::logins::latest_codex_sol(&account.models) else {
+            continue;
+        };
+        let Some(version) = threadbear_core::logins::choice_sol_version(choice) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_ver, _, _)| {
+            threadbear_core::logins::cmp_model_version(&version, best_ver).is_gt()
+        }) {
+            best = Some((version, account, choice));
+        }
+    }
+    let (_, account, choice) = best?;
+    let model_id = if choice.id.is_empty() {
+        choice.model.clone()
+    } else {
+        choice.id.clone()
+    };
+    let model_title = if choice.title.is_empty() {
+        threadbear_core::composer::model_title(Some(&model_id))
+    } else {
+        choice.title.clone()
+    };
+    Some(RefusalTarget {
+        account_id: account.id.clone(),
+        account_name: account.name(),
+        model_id,
+        model_title,
+    })
+}
+
+/// `RefusalRecovery.continuation`.
 const REFUSAL_CONTINUATION: &str = "Please continue with the task from where it stopped.";
 
 fn share_is_on(thread: &ThreadSummary) -> bool {
@@ -2787,5 +3224,102 @@ mod send_failed_tests {
     #[test]
     fn a_lost_connection_says_it_wasnt_sent() {
         assert_eq!(send_failed_text("Couldn't reach the runner.", "  ", false), "Couldn't reach the runner. Your message to this thread wasn't sent. It's back in its box.");
+    }
+}
+
+#[cfg(test)]
+mod refusal_target_tests {
+    use super::{best_refusal_target, RefusalTarget};
+    use serde_json::json;
+    use threadbear_core::logins::{Account, ModelChoice};
+
+    fn codex(id: &str, email: &str, models: Vec<ModelChoice>) -> Account {
+        Account {
+            id: id.into(),
+            provider: "codex".into(),
+            email: Some(email.into()),
+            models,
+            ..Default::default()
+        }
+    }
+
+    fn choice(id: &str, title: &str) -> ModelChoice {
+        ModelChoice {
+            id: id.into(),
+            model: id.into(),
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn picks_eligible_codex_login_with_highest_sol_version() {
+        let mut blocked = codex(
+            "codex-blocked",
+            "blocked@example.com",
+            vec![choice("gpt-6.3-sol", "GPT-6.3-Sol")],
+        );
+        blocked.usage = Some(json!({ "blocked": true }));
+
+        let mut noted = codex(
+            "codex-noted",
+            "noted@example.com",
+            vec![choice("gpt-6.3-sol", "GPT-6.3-Sol")],
+        );
+        noted.note = Some("Hooks only".into());
+
+        let claude = Account {
+            id: "claude-main".into(),
+            provider: "claude".into(),
+            models: vec![choice("gpt-6.9-sol", "GPT-6.9-Sol")],
+            ..Default::default()
+        };
+        let older = codex(
+            "codex-old",
+            "old@example.com",
+            vec![choice("gpt-6.1-sol", "GPT-6.1-Sol")],
+        );
+        let newer = codex(
+            "codex-new",
+            "new@example.com",
+            vec![
+                choice("gpt-6.2-astra", "GPT-6.2-Astra"),
+                choice("gpt-6.2-sol", "GPT-6.2-Sol"),
+            ],
+        );
+        let tie = codex(
+            "codex-tie",
+            "tie@example.com",
+            vec![choice("gpt-6.2-sol", "GPT-6.2-Sol")],
+        );
+
+        let accounts = vec![claude, blocked, noted, older, newer, tie];
+        assert_eq!(
+            best_refusal_target(&accounts),
+            Some(RefusalTarget {
+                account_id: "codex-new".into(),
+                account_name: "new@example.com".into(),
+                model_id: "gpt-6.2-sol".into(),
+                model_title: "GPT-6.2-Sol".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn formats_model_title_when_choice_title_is_empty() {
+        let accounts = vec![codex(
+            "codex-main",
+            "sam@example.com",
+            vec![choice("gpt-6.2-sol", "")],
+        )];
+        assert_eq!(
+            best_refusal_target(&accounts),
+            Some(RefusalTarget {
+                account_id: "codex-main".into(),
+                account_name: "sam@example.com".into(),
+                model_id: "gpt-6.2-sol".into(),
+                model_title: "GPT-6.2-Sol".into(),
+            })
+        );
     }
 }

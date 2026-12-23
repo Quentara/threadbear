@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
+import { nullLogger } from '../../src/log.ts';
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { makePng } from '../helpers/png.ts';
-import { AGENT_MESSAGE_PREFIX, RpcError, type ModelChoice } from '../../src/protocol.ts';
-import { MODEL_LIST_TIMEOUT_MS } from '../../src/adapters/types.ts';
-import { askedLine, UNTIL_RESTART, WROTE_INSTEAD } from '../../src/runner.ts';
+import { AGENT_MESSAGE_PREFIX, CARRY_ON_MOVING, ErrorCode, RpcError, type ModelChoice } from '../../src/protocol.ts';
+import { MODEL_LIST_REFRESH_MS, MODEL_LIST_RETRY_MS, MODEL_LIST_TIMEOUT_MS, SessionNotFoundError } from '../../src/adapters/types.ts';
+import { askedLine, onMissingDisk, UNTIL_RESTART, WROTE_INSTEAD } from '../../src/runner.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
+import { Projects } from '../../src/projects.ts';
+import { FakeClock } from '../../src/clock.ts';
+import { ModelListsPending } from '../../src/runner/models.ts';
 
 const MIN = 60_000;
 
@@ -53,19 +57,21 @@ test('deltas are coalesced, carry the last seq, and inProgress shows the partial
   const { thread } = create(h);
   const s = h.adapter.last;
   s.init();
+  const deltas = () => h.events(thread.id).filter((e) => e.type === 'assistant.text.delta');
   s.delta('m1:0', 'Hel');
+  assert.deepEqual(deltas().map((d) => d.text), ['Hel'], 'the first delta goes at once');
   s.delta('m1:0', 'lo ');
   s.delta('m1:0', 'there');
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').length, 0, 'nothing sent before the flush interval');
+  assert.equal(deltas().length, 1, 'the next ones wait for the flush interval');
   const page = h.runner.events(thread.id);
   assert.deepEqual(page.inProgress, [{ itemId: 'm1:0', type: 'assistant.text', text: 'Hello there' }]);
-  const deltas = h.events(thread.id).filter((e) => e.type === 'assistant.text.delta');
-  assert.equal(deltas.length, 1, 'events() flushed one coalesced delta');
-  assert.equal(deltas[0].text, 'Hello there');
-  assert.equal(deltas[0].seq, 2);
+  assert.equal(deltas().length, 2, 'events() flushed one coalesced delta');
+  assert.equal(deltas()[1].text, 'lo there');
+  assert.equal(deltas()[1].seq, 2);
   s.delta('m1:0', '!');
+  assert.equal(deltas().length, 2, 'events() flushing counts as a send');
   h.clock.advance(40);
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').length, 2);
+  assert.equal(deltas().length, 3);
   s.text('m1:0', 'Hello there!');
   assert.deepEqual(h.runner.events(thread.id).inProgress, []);
   s.result('completed', 0.01);
@@ -84,6 +90,38 @@ test('deltas are coalesced, carry the last seq, and inProgress shows the partial
   assert.equal(t.needsYou, true);
   assert.equal(t.costUsd, 0.01);
   assert.equal(h.runner.markSeen(thread.id, t.lastSeq).thread.needsYou, false);
+});
+
+test('deltas are leading and trailing: at once after a quiet interval, then at most one flush per 33 ms', () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  const s = h.adapter.last;
+  s.init();
+  const sent = () => h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').map((e) => e.text);
+  s.delta('m1:0', 'a');
+  assert.deepEqual(sent(), ['a'], 'the first word is sent with no wait');
+  h.clock.advance(10);
+  s.delta('m1:0', 'b');
+  h.clock.advance(5);
+  s.delta('m1:0', 'c');
+  h.clock.advance(17);
+  assert.deepEqual(sent(), ['a'], 'inside the interval they wait');
+  h.clock.advance(1);
+  assert.deepEqual(sent(), ['a', 'bc'], '33 ms after the last send, not after the first wait');
+  h.clock.advance(5);
+  s.delta('m1:0', 'd');
+  h.clock.advance(27);
+  assert.deepEqual(sent(), ['a', 'bc']);
+  h.clock.advance(1);
+  assert.deepEqual(sent(), ['a', 'bc', 'd']);
+  // A quiet spell (a tool running): the next item's first delta goes at once.
+  s.text('m1:0', 'abcd');
+  h.clock.advance(500);
+  s.delta('m2:0', 'e');
+  assert.deepEqual(sent(), ['a', 'bc', 'd', 'e']);
+  s.text('m2:0', 'e');
+  s.result();
+  assert.deepEqual(checkSequence(h.events(thread.id)), []);
 });
 
 test('seq replay: events pages and subscribe backlog have no gaps', () => {
@@ -723,6 +761,226 @@ test('changing account or folder starts a new native session with a handoff note
   assert.equal(h.runner.get(thread.id).costUsd, 0.014);
 });
 
+// Yukihiro Shinoda's fork (29 Nov 2026): a thread whose folder was deleted
+// failed every turn with "Folder not found" until Mike picked another.
+// A thread whose folder is gone, with its CLI released.
+async function folderGone(h: ReturnType<typeof makeHarness>, extra: Record<string, unknown> = {}, adapter = h.adapter) {
+  const cwd = tmpDir();
+  const { thread } = create(h, { cwd, ...extra });
+  const s = adapter.last;
+  s.init();
+  s.text('m1:0', 'The tests pass now.');
+  s.result('completed', 0.01);
+  h.clock.advance(30 * MIN);
+  await tick();
+  assert.equal(h.runner.get(thread.id).live, false);
+  fs.rmSync(cwd, { recursive: true, force: true });
+  return { thread, cwd, s };
+}
+
+const escaped = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+test('a thread whose folder was deleted carries on in the default folder, and the agent is told it is a different one', async () => {
+  const h = makeHarness();
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const to = h.cfg.defaults.cwd;
+  assert.equal(h.runner.get(thread.id).cwd, to);
+  const s2 = h.adapter.last;
+  assert.equal(h.adapter.sessions.length, 2);
+  assert.equal(s2.opts.cwd, to);
+  const sent = s2.sent[0].text;
+  assert.match(sent, new RegExp(`Your folder ${escaped(cwd)} isn't there any more, so this thread now runs in ${escaped(to)}`));
+  assert.match(sent, /It's a different folder: nothing that was in .* is here, and it isn't that project or checkout\./);
+  assert.ok(sent.endsWith('Now commit it'));
+  const note = h.events(thread.id).find((e) => e.type === 'system.note' && e.folder === true);
+  assert.equal(note?.text, `Moved to the default folder, ${to}: this thread's folder ${cwd} wasn't there.`);
+  assert.equal(note?.turnId, undefined, 'between turns, so it never folds into the next one');
+  assert.ok(!h.events(thread.id).some((e) => e.type === 'error'));
+  s2.init();
+  s2.result();
+  assert.equal(h.events(thread.id).at(-1).outcome, 'completed');
+  // Told once.
+  h.runner.send(thread.id, 'And push');
+  await tick();
+  assert.ok(!h.adapter.last.sent.at(-1)!.text.includes("isn't there any more"));
+});
+
+test('a Codex thread whose folder was deleted resumes its session in the default folder', async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread, cwd, s } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'carry on');
+  await tick();
+  const s2 = h.codex.last;
+  assert.equal(s2.opts.resume, true);
+  assert.equal(s2.opts.sessionId, s.opts.sessionId);
+  assert.equal(s2.opts.cwd, h.cfg.defaults.cwd);
+  assert.match(s2.sent[0].text, new RegExp(`^\\[Threadbear\\] Your folder ${escaped(cwd)} isn't there any more`));
+});
+
+test("a thread whose folder was deleted stays put when the default folder is a git checkout, or it was the thread's own worktree", async () => {
+  // The default folder is someone's repo: the agent could take it for its own.
+  const h = makeHarness();
+  fs.mkdirSync(path.join(h.cfg.defaults.cwd, '.git'));
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h.runner.get(thread.id).cwd, cwd);
+  assert.match(h.events(thread.id).findLast((e) => e.type === 'turn.completed')?.error ?? '', /^Folder not found/);
+
+  // A link to a folder inside a checkout is in that checkout.
+  const h3 = makeHarness();
+  const repo = tmpDir();
+  fs.mkdirSync(path.join(repo, '.git'));
+  fs.mkdirSync(path.join(repo, 'src'));
+  h3.cfg.defaults.cwd = path.join(tmpDir(), 'default');
+  fs.symlinkSync(path.join(repo, 'src'), h3.cfg.defaults.cwd);
+  const linked = await folderGone(h3);
+  h3.runner.send(linked.thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h3.runner.get(linked.thread.id).cwd, linked.cwd);
+
+  // Its own worktree: the branch may still hold its work.
+  const h2 = makeHarness();
+  const gone = await folderGone(h2);
+  h2.runner.threads.get(gone.thread.id)!.rec.worktree = { repo: 'app', mainCheckout: tmpDir(), path: gone.cwd, branch: 'thread/x', base: 'abc' };
+  h2.runner.send(gone.thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h2.runner.get(gone.thread.id).cwd, gone.cwd);
+  assert.match(h2.events(gone.thread.id).findLast((e) => e.type === 'turn.completed')?.error ?? '', /^Folder not found/);
+});
+
+test('a command to a thread whose folder was deleted waits for a message to move it', async () => {
+  const h = makeHarness();
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, '/compact');
+  await tick();
+  assert.equal(h.runner.get(thread.id).cwd, cwd);
+  assert.equal(h.adapter.sessions.length, 1, 'no CLI started for it');
+  assert.ok(h.events(thread.id).some((e) => e.type === 'system.note' && e.text === `This thread's folder ${cwd} isn't there, so it moves to the default folder with your next message. Send one first, then /compact again.`));
+});
+
+test('a folder on a disk that is not plugged in is not taken for a deleted one', () => {
+  assert.equal(onMissingDisk('/Volumes/No Such Disk 7f3a/work/app'), true);
+  assert.equal(onMissingDisk('/mnt/nosuchdisk7f3a/app'), true);
+  assert.equal(onMissingDisk('/nosuchtop7f3a/app'), true);
+  assert.equal(onMissingDisk(path.join(tmpDir(), 'gone', 'app')), false);
+  // Codex's review, 1 Dec 2026: the mount point an unplugged disk leaves
+  // behind in the folders Linux mounts a user's disks in.
+  const root = fs.realpathSync(tmpDir());
+  for (const at of ['run/media/mike/workdrive', 'media/mike/workdrive']) {
+    fs.mkdirSync(path.join(root, at), { recursive: true });
+    assert.equal(onMissingDisk(path.join(root, at, 'project'), root), true, at);
+  }
+  // A link to a disk that isn't there, whose target has gone with it.
+  const home = path.join(root, 'home', 'mike');
+  fs.mkdirSync(home, { recursive: true });
+  fs.symlinkSync(path.join(root, 'mnt', 'gonedrive'), path.join(home, 'work'));
+  assert.equal(onMissingDisk(path.join(home, 'work', 'project'), root), true);
+  assert.equal(onMissingDisk(path.join(home, 'work'), root), true);
+  // Or to the mount point it left behind.
+  fs.mkdirSync(path.join(root, 'mnt', 'leftdrive'), { recursive: true });
+  fs.symlinkSync(path.join(root, 'mnt', 'leftdrive'), path.join(home, 'left'));
+  assert.equal(onMissingDisk(path.join(home, 'left', 'project'), root), true);
+  // A folder deleted from one that's there is still deleted.
+  assert.equal(onMissingDisk(path.join(home, 'project'), root), false);
+});
+
+// Codex's review, 1 Dec 2026: a session that couldn't be found is started
+// afresh with the turn's message, which must still say the folder moved.
+test("a fresh session put in for one that couldn't be found is told the folder moved too", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread, cwd } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.codex.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  s2.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  const s3 = h.codex.last;
+  assert.notEqual(s3, s2);
+  const sent = s3.sent.at(-1)!.text;
+  assert.match(sent, new RegExp(`Your folder ${escaped(cwd)} isn't there any more`));
+  assert.ok(sent.endsWith('Now commit it'));
+  assert.equal(sent.split("isn't there any more").length, 2, 'once');
+});
+
+// Codex's third review, 1 Dec 2026: a fresh session after Mike picked
+// another folder mustn't be told the old move, which names the wrong one.
+test("a fresh session after picking another folder isn't told the old move", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.codex.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  const picked = tmpDir();
+  h.runner.update({ threadId: thread.id, cwd: picked });
+  s2.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  assert.ok(!h.codex.sessions.slice(h.codex.sessions.indexOf(s2) + 1).some((s) => s.sent.some((m) => m.text.includes("isn't there any more"))));
+});
+
+// Codex's third review, 1 Dec 2026: Codex takes a message while it starts
+// and drops it unread on Stop, so the notice it carried goes with the next.
+test("Stop before the CLI read a moved thread's message keeps its notice for the next one", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.adapter.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  const id = s2.sent[0].id!;
+  h.runner.interrupt(thread.id);
+  s2.result('interrupted', 0, undefined, { unreceived: [id], answered: [id], usage: { inputTokens: 0, outputTokens: 0 } });
+  await tick();
+  h.runner.send(thread.id, 'Try again');
+  await tick();
+  const last = h.adapter.last.sent.at(-1)!.text;
+  assert.equal(last.split("isn't there any more").length, 2, 'told, once');
+  assert.match(last, /Try again/);
+});
+
+// Codex's fourth review, 1 Dec 2026: only the message that carried the
+// notice going unread brings it back, not a later one.
+test("Stop dropping a later message doesn't tell a moved thread's notice twice", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.adapter.last;
+  s2.init();
+  const first = s2.sent[0].id!;
+  s2.out({ kind: 'messageState', id: first, state: 'started' });
+  s2.text('w', 'Committing.');
+  h.runner.send(thread.id, 'and push');
+  const later = s2.sent.at(-1)!.id!;
+  h.runner.interrupt(thread.id);
+  s2.result('interrupted', 0, undefined, { unreceived: [later], answered: [later], usage: { inputTokens: 50 } });
+  await tick();
+  h.runner.send(thread.id, 'Try again');
+  await tick();
+  assert.ok(!h.adapter.last.sent.at(-1)!.text.includes("isn't there any more"));
+});
+
+// Codex's review, 1 Dec 2026: a notice still waiting for the agent names the
+// folder it was moved to; once Mike picks another it's wrong, so it goes.
+test("picking another folder drops a moved thread's notice that hasn't gone yet", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  const st = h.runner.threads.get(thread.id)!;
+  assert.ok(h.runner.leaveMissingFolder(st));
+  assert.equal(typeof st.rec.agentNotice, 'string');
+  const picked = tmpDir();
+  h.runner.update({ threadId: thread.id, cwd: picked });
+  assert.equal(st.rec.agentNotice, undefined);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h.adapter.last.opts.cwd, picked);
+  assert.ok(!h.adapter.last.sent.some((m) => m.text.includes("isn't there any more")));
+});
+
 test('a send while the CLI is shutting down waits for it, then starts the next one', async () => {
   for (const how of ['idle', 'folder'] as const) {
     const h = makeHarness();
@@ -869,6 +1127,98 @@ test('model probes run independently, release a hung login at the deadline, and 
   late.resolve([]);
   await tick();
   assert.deepEqual(h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models, [opus]);
+});
+
+test("a model list that couldn't be read is read again a while later, and again when the login's install changes", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts([{ id: 'claude-main', provider: 'claude', title: 'Claude', configDir: '/tmp/claude' }]) });
+  const opus = { id: 'opus', model: 'claude-opus-4-6', title: 'Opus' };
+  const sonnet = { id: 'sonnet', model: 'claude-sonnet-5-5', title: 'Sonnet' };
+  let calls = 0;
+  let fail = true;
+  let list = [opus];
+  let key = '/a/agy_acp_server.par';
+  Object.assign(h.adapter, { binaryKey: () => key });
+  h.adapter.models = async () => {
+    calls++;
+    if (fail) throw new Error('cold start');
+    return list;
+  };
+  const models = () => h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models;
+  await h.runner.probeModels();
+  assert.equal(calls, 1);
+  assert.equal(models(), undefined);
+  fail = false;
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 1, 'not straight away');
+  h.clock.advance(MODEL_LIST_RETRY_MS);
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 2);
+  assert.deepEqual(models(), [opus]);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 2, 'read once it has a list');
+  key = '/home/me/.local/bin/agy';
+  list = [opus, sonnet];
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 3, 'its install changed');
+  assert.deepEqual(models(), [opus, sonnet]);
+});
+
+test("Antigravity refusing its sign-in on a locked Mac isn't a warning; unlocked it still is", async () => {
+  const agy = new FakeAdapter('antigravity');
+  const warned: string[] = [];
+  const told: string[] = [];
+  let locked = true;
+  agy.models = async () => {
+    throw Object.assign(new Error('Authentication required'), { name: 'AcpRpcError' });
+  };
+  const h = makeHarness(undefined, {}, {
+    adapters: { antigravity: agy },
+    accounts: new FakeAccounts([{ id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy' }]),
+    log: { ...nullLogger, warn: (m) => warned.push(m), info: (m) => told.push(m) },
+    screenLocked: async () => locked,
+  });
+  await h.runner.probeModels();
+  assert.deepEqual(warned, []);
+  assert.ok(told.some((m) => /model list/.test(m)));
+  locked = false;
+  h.clock.advance(MODEL_LIST_RETRY_MS);
+  await h.runner.probeModels();
+  assert.deepEqual(warned, ['could not read the model list']);
+});
+
+test("a login's model list is read again an hour on, so a model the lab adds turns up without a restart", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts([{ id: 'claude-main', provider: 'claude', title: 'Claude', configDir: '/tmp/claude' }]) });
+  const opus = { id: 'opus', model: 'claude-opus-5-5', title: 'Opus' };
+  const newer = { id: 'fable', model: 'claude-fable-5-2', title: 'Fable' };
+  let calls = 0;
+  let list = [opus];
+  h.adapter.models = async () => {
+    calls++;
+    return list;
+  };
+  const models = () => h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models;
+  await h.runner.probeModels();
+  assert.deepEqual(models(), [opus]);
+  list = [newer, opus];
+  h.clock.advance(MODEL_LIST_REFRESH_MS - 1);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 1, 'not before the hour');
+  h.clock.advance(1);
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 2);
+  assert.deepEqual(models(), [newer, opus]);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 2, 'then not again until the next hour');
 });
 
 test('a CLI that dies mid-turn fails the turn with an error event', () => {
@@ -2718,3 +3068,440 @@ test('carry-on follow-ups survive non-Mike wakes unless replaced, cleared, switc
   assert.equal(lastDone(h2).next, undefined);
 });
 
+// The Done card's "Start it in a new thread" (threads.carryOn): a row the
+// card no longer has, by text or by place, makes nothing, so a stale click
+// from a slow app can't start the wrong follow-up.
+test("carrying a follow-up on in a new thread is refused when the row isn't on the card any more, and nothing is made", async () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: [{ text: 'Ship the iPhone build', why: 'Only the Mac has the fix' }, 'Check the website'] });
+  s.result('completed');
+  const count = h.runner.list().length;
+  const gone = (p: { threadId: string; index: number; text: string }) =>
+    assert.rejects(h.runner.startFollowUp(p), (e: unknown) => e instanceof RpcError && e.code === -32602 && e.message === "That follow-up isn't on the card any more.");
+  await gone({ threadId: thread.id, index: 0, text: 'Ship the Android build' });
+  await gone({ threadId: thread.id, index: 1, text: 'Ship the iPhone build' });
+  await gone({ threadId: thread.id, index: 2, text: 'Check the website' });
+  await gone({ threadId: thread.id, index: -1, text: 'Ship the iPhone build' });
+  await gone({ threadId: thread.id, index: 0.5, text: 'Ship the iPhone build' });
+  // Mike's message clears the card's follow-ups.
+  h.runner.send(thread.id, 'Something else first');
+  await gone({ threadId: thread.id, index: 0, text: 'Ship the iPhone build' });
+  assert.equal(h.runner.list().length, count);
+  assert.equal(h.events(thread.id).filter((e) => e.type === 'system.note' && e.startedThreadId).length, 0);
+});
+
+test("carrying a follow-up on: Mike's own thread in the source's main checkout, login, model, effort, mode and projects, with a line back and a note linking it", async () => {
+  const root = tmpDir();
+  const main = path.join(root, 'app');
+  const wt = path.join(root, 'slot-1');
+  for (const d of [path.join(main, 'runner'), path.join(wt, 'runner')]) fs.mkdirSync(d, { recursive: true });
+  const projects = new Projects({ home: tmpDir(), clock: new FakeClock(), log: nullLogger, userHome: root });
+  const h = makeHarness(undefined, {}, { projects, panelsRoot: root });
+  projects.start(h.runner);
+  const p = projects.create({ title: 'Pantry', folders: [main], by: 'mike' });
+  const { thread } = create(h, { cwd: path.join(wt, 'runner'), permissionMode: 'ask', effort: 'high', projectIds: [p.id] });
+  const src = h.runner.mustGet(thread.id);
+  // As a worktree of its own would be (worktrees.ts).
+  src.rec.worktree = { repo: 'app', mainCheckout: main, path: wt, branch: `thread/${thread.id.slice(0, 8)}`, base: 'abc' };
+  h.runner.update({ threadId: thread.id, title: 'Fix the jump' });
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: [{ text: 'Ship the iPhone build', why: 'Only the Mac has the fix.' }, 'Check the website'] });
+  s.result('completed');
+  const card = structuredClone(src.rec.needs);
+  assert.deepEqual(card?.next, ['Ship the iPhone build', 'Check the website']);
+
+  const { thread: made } = await h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship the iPhone build' });
+  assert.notEqual(made.id, thread.id);
+  const rec = h.runner.mustGet(made.id).rec;
+  assert.equal(rec.cwd, path.join(main, 'runner'), 'the main checkout, at the same subfolder');
+  assert.equal(rec.accountId, src.rec.accountId);
+  assert.equal(rec.model, src.rec.model);
+  assert.equal(rec.effort, 'high');
+  assert.equal(rec.permissionMode, 'ask');
+  assert.equal(rec.startedBy, undefined, "Mike's own: it neither nests nor goes in the quiet inbox");
+  assert.deepEqual(made.projects?.map((m) => m.title), ['Pantry']);
+  const first = h.adapter.last.sent.at(-1)!.text;
+  assert.equal(first, `Ship the iPhone build\n\n(Carried on from "Fix the jump", thread ${thread.id.slice(0, 8)}. Why: Only the Mac has the fix. Use read_thread on it for the context.)`);
+
+  // The source keeps its card, and gets a note naming the new thread.
+  const note = h.events(thread.id).at(-1);
+  assert.equal(note.type, 'system.note');
+  assert.equal(note.startedThreadId, made.id);
+  assert.equal(note.text, 'Started a new thread from a follow-up: "Ship the iPhone build".');
+  assert.equal(note.turnId, undefined);
+  assert.deepEqual([src.rec.needs?.seq, src.rec.needs?.next, src.rec.needs?.nextNotes], [card?.seq, card?.next, card?.nextNotes]);
+  assert.deepEqual(src.rec.needs?.carried, [{ index: 0, text: 'Ship the iPhone build', threadId: made.id }]);
+  assert.equal(h.runner.get(thread.id).needs, 'nothing');
+
+  // A second, from a row with no why: no "Why" line, and the card still has both rows.
+  await h.runner.startFollowUp({ threadId: thread.id, index: 1, text: 'Check the website' });
+  assert.equal(h.adapter.last.sent.at(-1)!.text, `Check the website\n\n(Carried on from "Fix the jump", thread ${thread.id.slice(0, 8)}. Use read_thread on it for the context.)`);
+  assert.deepEqual(src.rec.needs?.next, card?.next);
+  assert.equal(src.rec.needs?.carried?.length, 2);
+});
+
+// Cross-lab review of threads.carryOn (Codex, 21 Dec 2026): the source was
+// read once, before the model lists loaded, so a card cleared or a mode
+// lowered meanwhile still made a thread at the old reach; and its first
+// message had no ceiling, as a thread-started create's has.
+test('carrying a follow-up on reads the source again as the thread is made, and holds its first message to the mode the source had', async () => {
+  const h = makeHarness();
+  const { thread } = create(h, { permissionMode: 'full' });
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship it', 'Check it'] });
+  s.result('completed');
+  const src = h.runner.mustGet(thread.id);
+  // The model lists are still loading once: whatever happens meanwhile happens then.
+  let meanwhile: (() => void) | undefined;
+  const make = h.runner.create.bind(h.runner);
+  h.runner.create = ((p: Parameters<typeof make>[0], o?: Parameters<typeof make>[1]) => {
+    if (meanwhile) throw new ModelListsPending([h.runner.accounts.get('claude-3')!]);
+    return make(p, o);
+  }) as typeof make;
+  h.runner.probeModels = async () => {
+    meanwhile?.();
+    meanwhile = undefined;
+  };
+  // Lowered to Ask while it waited: the new thread starts on Ask, its first message held there.
+  meanwhile = () => h.runner.update({ threadId: thread.id, permissionMode: 'ask' });
+  const { thread: made } = await h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' });
+  const rec = h.runner.mustGet(made.id).rec;
+  assert.equal(rec.permissionMode, 'ask');
+  assert.equal(rec.scheduleStartCeiling, 'ask');
+  assert.equal(rec.startedBy, undefined);
+  // The card went while it waited (Mike wrote): nothing is made.
+  meanwhile = () => { delete src.rec.needs!.next; };
+  const count = h.runner.list().length;
+  await assert.rejects(h.runner.startFollowUp({ threadId: thread.id, index: 1, text: 'Check it' }), (e: unknown) => e instanceof RpcError && e.code === -32602);
+  assert.equal(h.runner.list().length, count);
+});
+
+// Both reviewers: an iPhone that timed out and was tapped again, or the
+// website's Stop waiting then Start again, made a second thread each time.
+test('carrying the same follow-up on again gives back the thread it made, at once or later, until the card changes', async () => {
+  const home = tmpDir();
+  const h = makeHarness(home);
+  const { thread } = create(h);
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship it', 'Check it'] });
+  s.result('completed');
+  const count = h.runner.list().length;
+  const [a, b] = await Promise.all([
+    h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' }),
+    h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' }),
+  ]);
+  assert.equal(a.thread.id, b.thread.id, 'two taps at once make one thread');
+  const again = await h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' });
+  assert.equal(again.thread.id, a.thread.id, 'a retry gives back the same thread');
+  assert.equal(h.runner.list().length, count + 1);
+  assert.equal(h.events(thread.id).filter((e) => e.type === 'system.note' && e.startedThreadId).length, 1, 'one note for one thread');
+  // Another row is another thread.
+  const other = await h.runner.startFollowUp({ threadId: thread.id, index: 1, text: 'Check it' });
+  assert.notEqual(other.thread.id, a.thread.id);
+  // Kept across a restart.
+  h.runner.flush?.();
+  const h2 = h.restart();
+  assert.equal((await h2.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' })).thread.id, a.thread.id);
+  assert.equal(h2.runner.list().length, count + 2);
+  // A new card with the same row is a new follow-up.
+  h2.runner.send(thread.id, 'Go on');
+  const s2 = h2.adapter.last;
+  s2.init();
+  endTurnCall(s2, 'e2', { needs: 'nothing', next: ['Ship it'] });
+  s2.result('completed');
+  const fresh = await h2.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' });
+  assert.notEqual(fresh.thread.id, a.thread.id);
+});
+
+// Gemini (round two): a Full thread held back by an email started its
+// follow-up at Full, its first message's ceiling the higher of the two, so
+// lifting the child's hold before that message went let the email's words
+// reach an agent at Full. It starts at the mode the source works at, as a
+// held thread's create_thread does (threadbear-mcp.ts, caller.mode).
+test('a follow-up from a Full thread held back by outside content starts held back, at the mode the source works at', async () => {
+  const h = makeHarness();
+  const { thread } = create(h, { permissionMode: 'full' });
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Reply to the email'] });
+  s.result('completed');
+  h.runner.mustGet(thread.id).rec.outside = { source: 'email', since: new Date(h.clock.now()).toISOString() };
+  const { thread: made } = await h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Reply to the email' });
+  const rec = h.runner.mustGet(made.id).rec;
+  assert.equal(rec.permissionMode, 'auto');
+  assert.equal(rec.scheduleStartCeiling, 'auto');
+  assert.equal(rec.outside?.source, 'email');
+});
+
+// Round two, both reviewers: the new release making the thread for a
+// draining runner left holes (a handover mid-create, no re-read across its
+// probe, the phone's origin lost). A thread on its way to the new release
+// refuses instead, with words the apps show; handovers are short.
+test('a draining runner refuses to carry a follow-up on until the thread has moved', async () => {
+  const h = makeHarness();
+  const { thread } = create(h, { permissionMode: 'auto' });
+  const s = h.adapter.last;
+  s.init();
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship it'] });
+  s.result('completed');
+  // Kept there (a job still running, say), not let go yet.
+  await h.runner.beginDrain([thread.id], { onHandedOver: () => {}, backgroundMs: 30 * MIN, ready: () => false });
+  const count = h.runner.list().length;
+  await assert.rejects(h.runner.startFollowUp({ threadId: thread.id, index: 0, text: 'Ship it' }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.busy && e.message === CARRY_ON_MOVING);
+  assert.equal(h.runner.list().length, count);
+  assert.equal(h.runner.mustGet(thread.id).rec.needs?.carried, undefined);
+  assert.ok(!h.events(thread.id).some((e: { startedThreadId?: string }) => e.startedThreadId));
+});
+
+test('quiet archived threads defer opening event logs until opened while threadIds and sharedSummaries avoid loading patches', async () => {
+  const root = tmpDir();
+  const project = path.join(root, 'app');
+  fs.mkdirSync(path.join(project, 'convex'), { recursive: true });
+  fs.writeFileSync(path.join(project, '.env.local'), 'CONVEX_DEPLOYMENT=dev:quick-fox-77\n');
+  fs.writeFileSync(path.join(project, 'package.json'), '{}');
+  const h = makeHarness(undefined, {}, { panelsRoot: root });
+  const { thread: active } = create(h, { cwd: project });
+  h.adapter.last.init();
+  h.adapter.last.result();
+  const { thread: archived } = create(h, { cwd: project });
+  h.adapter.last.init();
+  h.adapter.last.result();
+  h.runner.update({ threadId: archived.id, archived: true });
+  h.runner.flush();
+
+  const h2 = h.restart();
+  assert.equal(h2.store.hasLog(active.id), true, 'active thread opens its log on start');
+  assert.equal(h2.store.hasLog(archived.id), false, 'quiet archived thread skips opening its log on start');
+
+  // listedIds(), sharedSummaries() and list(['archived']) do not trigger patch loads on archived threads.
+  assert.ok(h2.runner.listedIds().includes(archived.id));
+  assert.deepEqual(h2.runner.sharedSummaries(), []);
+  assert.ok(h2.runner.list(['archived']).some((t) => t.id === archived.id));
+  assert.equal(h2.runner.threads.get(archived.id)?.rt.patches, undefined, 'listedIds/sharedSummaries/list do not load patches on archived threads');
+
+  // Opening the archived thread via warmPatches (as threads.subscribe does)
+  // loads panels and patches on demand and notifies clients.
+  const updates: string[] = [];
+  const off = h2.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === archived.id && n.params.thread.panels?.some((p) => p.id === 'convex.dashboard')) {
+      updates.push(n.params.thread.id);
+    }
+  });
+  h2.runner.warmPatches(h2.runner.threads.get(archived.id)!);
+  h2.runner.flush();
+  await h2.runner.patchesIdle();
+  off();
+  assert.ok(updates.includes(archived.id), 'warmPatches pushes panels for an archived thread opened via subscribe');
+  assert.ok(h2.runner.threads.get(archived.id)?.rt.patches?.loaded, 'warmPatches loads folder patches for archived threads');
+
+  // Once opened, invalidating patches (e.g. project or folder change) refreshes them.
+  const openedState = h2.runner.threads.get(archived.id)!;
+  openedState.rt.patches!.at = -Infinity;
+  h2.runner.summary(openedState);
+  await h2.runner.patchesIdle();
+  assert.ok(openedState.rt.patches!.at > 0, 'invalidated patches on an opened archived thread refresh on summary');
+
+  // Opening its event log and calling get() also work normally.
+  const ev = h2.runner.events(archived.id);
+  assert.equal(h2.store.hasLog(archived.id), true);
+  assert.equal(ev.lastSeq, h2.runner.threads.get(archived.id)?.rec.lastSeq);
+  const opened = h2.runner.get(archived.id);
+  assert.ok(opened.panels?.some((p) => p.id === 'convex.dashboard'), 'get() loads panels for archived threads');
+});
+
+test('markSeen on an already-seen thread is a no-op and does not emit thread.updated', () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.runner.flush();
+
+  const updates: string[] = [];
+  const off = h.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === thread.id) updates.push(thread.id);
+  });
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.runner.flush();
+  off();
+  assert.deepEqual(updates, []);
+});
+
+
+
+test('Persistent once follows one local Codex message, never a steering message or another provider', () => {
+  const accounts = new FakeAccounts(withCodex([{ id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] }]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = create(h, { accountId: 'codex-main', model: 'astra', effort: 'high', persistentOnce: true });
+  const s = h.codex.last;
+  assert.equal(s.sent[0].persistentOnce, true);
+  s.init();
+  assert.throws(() => h.runner.send(thread.id, 'steer', [], { persistentOnce: true }), /running/);
+  s.result('interrupted');
+  h.runner.send(thread.id, 'ordinary');
+  assert.equal(s.sent.at(-1)?.persistentOnce, undefined);
+  assert.equal(h.runner.get(thread.id).effort, 'high');
+  s.result();
+  h.runner.send(thread.id, 'one more', [], { persistentOnce: true });
+  assert.equal(s.sent.at(-1)?.persistentOnce, true);
+  const other = create(h, { persistentOnce: true });
+  assert.equal(h.adapter.last.sent[0].persistentOnce, undefined);
+  assert.ok(h.events(other.thread.id).some(e => e.type === 'system.note' && e.text.includes('Persistent')));
+});
+
+test('Persistent once checks the new default after clearing an explicit model', () => {
+  const accounts = new FakeAccounts(withCodex([
+    { id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] },
+    { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', title: 'Sol', effortLevels: ['high'] },
+  ]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = create(h, { accountId: 'codex-main', model: 'astra' });
+  const s = h.codex.last;
+  s.init(undefined, 'astra');
+  s.result();
+  h.runner.update({ threadId: thread.id, model: null });
+  h.runner.send(thread.id, 'ordinary', [], { persistentOnce: true });
+  assert.equal(s.sent.at(-1)?.persistentOnce, undefined);
+});
+
+test('Persistent once survives a fresh retry of the same message after a missing Codex session', async () => {
+  const accounts = new FakeAccounts(withCodex([{ id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] }]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = await folderGone(h, { accountId: 'codex-main', model: 'astra' }, h.codex);
+  h.runner.send(thread.id, 'keep checking', [], { persistentOnce: true });
+  await tick();
+  const resumed = h.codex.last;
+  assert.equal(resumed.sent[0].persistentOnce, true);
+  resumed.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  assert.notEqual(h.codex.last, resumed);
+  assert.equal(h.codex.last.sent[0].persistentOnce, true);
+});
+
+test('Send fast once follows only the requested turn and provider', () => {
+  const home = tmpDir();
+  const accounts = new FakeAccounts();
+  accounts.learn('claude-3', { models: [{ id: 'opus', model: 'claude-opus-5-5', title: 'Opus', supportsFastMode: true }] });
+  const h = makeHarness(home, {}, { accounts });
+  const { thread } = create(h, { model: 'opus', fastOnce: 'claude' });
+  const s = h.adapter.last;
+  assert.equal(s.sent[0].fastOnce, true);
+  s.init();
+  assert.throws(() => h.runner.send(thread.id, 'steer', [], { fastOnce: 'claude' }), /running/);
+  s.result('interrupted');
+  h.runner.send(thread.id, 'ordinary');
+  assert.equal(s.sent.at(-1)?.fastOnce, undefined);
+  s.result();
+  h.runner.send(thread.id, 'other billing', [], { fastOnce: 'codex' });
+  assert.equal(s.sent.at(-1)?.fastOnce, undefined);
+  assert.ok(h.events(thread.id).some(e => e.type === 'system.note' && e.text.includes('Fast')));
+  s.result();
+  h.runner.send(thread.id, 'fast again', [], { fastOnce: 'claude' });
+  assert.equal(s.sent.at(-1)?.fastOnce, true);
+});
+
+test('Send fast once cannot enable paid speed on a model without Fast', () => {
+  const accounts = new FakeAccounts();
+  accounts.learn('claude-3', { models: [{ id: 'opus', model: 'claude-opus-5-5', title: 'Opus' }] });
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  create(h, { model: 'opus', fastOnce: 'claude' });
+  assert.equal(h.adapter.last.sent[0].fastOnce, undefined);
+});
+
+test('opening the picker refreshes Claude and Codex in the background and shares recent reads', async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  let reads = 0;
+  const claude: string[] = [];
+  h.adapter.models = async (a) => (claude.push(a.id), [{ id: 'opus', model: 'opus', title: 'Opus' }]);
+  h.codex.models = async () => { reads++; return [{ id: 'new', title: 'New', model: 'new' }]; };
+  h.runner.refreshPickerModels();
+  h.runner.refreshPickerModels();
+  await tick();
+  await tick();
+  assert.equal(reads, 1);
+  assert.equal(h.runner.hello().accounts.find((a) => a.provider === 'codex')?.models?.[0].id, 'new');
+  h.clock.advance(MIN - 1);
+  h.runner.refreshPickerModels();
+  await tick();
+  assert.equal(reads, 1);
+  h.clock.advance(1);
+  h.runner.refreshPickerModels();
+  await tick();
+  assert.equal(reads, 2);
+  assert.deepEqual(claude, ['claude-main', 'claude-3', 'claude-main', 'claude-3']);
+  assert.equal(h.runner.hello().accounts.find((a) => a.id === 'claude-3')?.models?.[0].id, 'opus');
+});
+
+test('OpenCode choices reach the picker while the same probe is still reading effort levels', async () => {
+  const opencode = new FakeAdapter('opencode');
+  const h = makeHarness(undefined, {}, {
+    adapters: { opencode },
+    accounts: new FakeAccounts([{ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '/tmp/open' }]),
+  });
+  // Another account update just went out, as happens during startup.
+  h.runner.learnAccount('opencode-main', { defaultModel: 'open/new' });
+  h.notes.length = 0;
+  const choice = { id: 'open/new', model: 'open/new', title: 'New' };
+  const levels = Promise.withResolvers<ModelChoice[]>();
+  const unchecked = new Set([choice.id, 'later']);
+  const later: ModelChoice = { id: 'later', model: 'later', title: 'Later', effortLevels: ['low'] };
+  let reads = 0;
+  opencode.models = async (_a, _signal, publish) => {
+    reads++;
+    publish?.([choice, later], new Set(unchecked));
+    const result = await levels.promise;
+    publish?.(result, unchecked);
+    return result;
+  };
+  h.runner.refreshPickerModels();
+  await tick();
+  const login = () => h.runner.hello().accounts[0];
+  assert.deepEqual(login().models?.[0], choice);
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'high').effort, 'high');
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'persistent').effort, undefined);
+  const updates = () => h.notes.filter((n) => n.method === 'accounts.updated');
+  assert.equal(updates().length, 1);
+  const sameProbe = h.runner.probeModels();
+  unchecked.delete(choice.id);
+  levels.resolve([{ ...choice, effortLevels: ['high'] }, later]);
+  await sameProbe;
+  assert.equal(reads, 1);
+  assert.equal(updates().length, 2);
+  assert.deepEqual(login().models?.[0].effortLevels, ['high']);
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'low').effort, undefined);
+  // The probe ended before checking the other model's cached options.
+  assert.equal(h.runner.checkSettings(login(), later.id, 'high').effort, 'high');
+});
+
+// Project coordinators were removed on 16 Dec 2026. What they left in the
+// data dir still loads: a coordinator's own thread as an ordinary one, with
+// the fields only they wrote ignored, and a hidden helper's not at all.
+test("threads left by project coordinators: the coordinator's is an ordinary thread, a hidden helper's stays on disk unloaded", () => {
+  const h = makeHarness();
+  const coordinator = h.runner.create({ text: 'Keep the project moving', accountId: 'claude-3' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const helper = h.runner.create({ text: 'Check pantry stock', accountId: 'claude-3' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  h.runner.flush();
+  const file = (id: string) => path.join(h.store.threadDir(id), 'thread.json');
+  const edit = (id: string, extra: Record<string, unknown>) => fs.writeFileSync(file(id), JSON.stringify({ ...JSON.parse(fs.readFileSync(file(id), 'utf8')), ...extra }));
+  edit(coordinator.id, { carriedFrom: 3, queue: [], coordinatorProjectId: 'p_pantry' });
+  edit(helper.id, { coordinatorHelperFor: 'p_pantry' });
+  fs.writeFileSync(path.join(h.home, 'coordinators.json'), '{"coordinators":[]}');
+  const back = h.restart();
+  assert.deepEqual(back.runner.list(['inbox', 'snoozed', 'archived']).map((t) => t.id), [coordinator.id]);
+  assert.equal('coordinatorProjectId' in back.runner.get(coordinator.id), false);
+  back.runner.send(coordinator.id, 'still there?');
+  assert.equal(back.adapter.last.sent.at(-1)!.text.endsWith('still there?'), true, 'it takes a message like any thread');
+  assert.throws(() => back.runner.get(helper.id));
+  assert.equal(JSON.parse(fs.readFileSync(file(helper.id), 'utf8')).coordinatorHelperFor, 'p_pantry', 'left as it was');
+  assert.equal(fs.readFileSync(path.join(h.home, 'coordinators.json'), 'utf8'), '{"coordinators":[]}', 'nothing reads or clears it');
+});

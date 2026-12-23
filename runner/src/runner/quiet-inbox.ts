@@ -15,20 +15,34 @@ import type { Runner, ThreadState } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { LooseEnd } from '../protocol.ts';
 import { sentByAgent } from '../protocol.ts';
+import { turnVisualOrPinWhy } from './inbox-guess.ts';
 
-export const HELPER_ARCHIVED_NOTE = 'Archived: another thread started this one, and it finished with nothing left for you.';
+const HELPER_ARCHIVED_NOTE = 'Archived: another thread started this one, and it finished with nothing left for you.';
 
 export const quietInboxPart = {
   // After a turn that finished for good (completeTurn's `finished`, with no
   // review of it to come). `next`: whether it suggested follow-ups, which
-  // are Mike's to tick or leave.
+  // are Mike's to tick or leave. Its callers don't wait for it, so a throw
+  // (an archive refused, a write that failed) is logged here: uncaught, it
+  // would restart the runner.
   async settleQuietly(this: Runner, st: ThreadState, next: boolean): Promise<void> {
+    try {
+      await this.settleQuietlyNow(st, next);
+    } catch (e) {
+      this.log.warn("couldn't put a finished helper thread away", { threadId: st.rec.id, error: String(e) });
+    }
+  },
+
+  async settleQuietlyNow(this: Runner, st: ThreadState, next: boolean): Promise<void> {
     const { rec, rt } = st;
     // Cheap checks first, so a thread that can't be archived this way
     // never runs git.
     if (next || !this.helperNobodyTouched(st)) return;
     const seq = this.looseEndsCard(st);
     if (seq === undefined) return;
+    if (turnVisualOrPinWhy(this, st, seq, '')) return;
+    // One of Mike's tasks was finished here: his to tick off.
+    if (this.taskWaitWhy?.(rec.id)) return;
     let ends: LooseEnd[];
     try {
       // The done card's own check of this card, if it's going (looseEnds).
@@ -40,7 +54,7 @@ export const quietInboxPart = {
     }
     // Git took a moment. Anything since (a message, a new turn, Mike or a
     // schedule putting it away, the runner stopping) decides instead.
-    if (rt.deleted || this.stopping || rt.turn || rec.queue.length || this.looseEndsCard(st) !== seq || this.bucket(rec) !== 'inbox') return;
+    if (rt.deleted || this.stopping || rt.turn || rec.queue.length || this.looseEndsCard(st) !== seq || this.bucket(rec) !== 'inbox' || this.taskWaitWhy?.(rec.id)) return;
     // Anything left open, or a check-in it booked (that brings it back by
     // itself), keeps it in the inbox.
     delete rt.quietOnceChildrenDone;
@@ -52,7 +66,7 @@ export const quietInboxPart = {
       rt.quietOnceChildrenDone = seq;
       return;
     }
-    if (!this.helperNobodyTouched(st)) return;
+    if (!this.helperNobodyTouched(st) || rec.panelRequest) return;
     this.emit(st, { type: 'system.note', text: HELPER_ARCHIVED_NOTE });
     this.update({ threadId: rec.id, archived: true, archivedBy: 'threadbear', noted: true });
     this.log.info('quiet inbox: archived a finished helper thread', { threadId: rec.id, startedBy: rec.startedBy?.threadId });
@@ -68,14 +82,19 @@ export const quietInboxPart = {
   // spinach lookup was archived before he saw where to buy it.
   helperNobodyTouched(this: Runner, st: ThreadState): boolean {
     const { rec } = st;
-    if (rec.startedBy?.kind !== 'thread' || rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf) return false;
+    // One the main Mac started here, whose replies go back to its starter
+    // there (passedBack), is detached only as its starter isn't here: its
+    // result reaches that thread as a nested helper's does (13 Dec 2026).
+    // Moved to its starter's runner, nothing passes them back any more.
+    const far = Boolean(rec.startedBy?.passedBack && rec.startedBy.threadId && !this.threads.has(rec.startedBy.threadId));
+    if (rec.startedBy?.kind !== 'thread' || (rec.detached && !far) || rec.starredAt || rec.keptOut || rec.reviewOf) return false;
     // Its first message is its starter's brief, whatever it looks like (`tb
     // new` from an agent's shell has no "Sent by the agent" line, so
     // rec.asked can't be trusted for it). Anything of Mike's after that
     // makes it his.
     const log = this.store.log(rec.id);
     const said = log.read(1, log.lastSeq).filter((e) => e.type === 'user.message');
-    return !said.slice(1).some((m) => (!m.origin || m.origin === 'phone') && !sentByAgent(m.text));
+    return !said.slice(1).some((m) => (!m.origin || m.origin === 'phone') && !m.notOwner && !sentByAgent(m.text));
   },
 };
 

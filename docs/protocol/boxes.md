@@ -8,7 +8,7 @@ A box on a virtual runner (docs/virtual-runners.md, `convex/boxes.ts`) runs
 one thread as an ordinary runner, on a **box key** (`tbb_` and 64 hex
 characters): a third kind of key, beside the owner key and runner keys,
 for one `runnerId` *and* one thread. It isn't a `runnerKeys` row and
-doesn't count toward their three: the thread's `boxes` row keeps its
+doesn't count toward their four: the thread's `boxes` row keeps its
 SHA-256 (`boxKeyHash`).
 
 - **Getting one.** The provider starts the box with a boot token (`tbt_`
@@ -18,7 +18,7 @@ SHA-256 (`boxKeyHash`).
   repo, save, login }`: the box key, the login's cloud token, the thread's key
   for sealing its saves (base64, 32 bytes), the repo the owner fixed
   (`origin` without credentials, `subfolder`, `baseBranch`), the last
-  save's URL, or null, and the login the box runs on (as its cloud token
+  save (`{ url, at, bytes }`, or null), and the login the box runs on (as its cloud token
   is kept, an email), which a token login can't read from `.claude.json`.
   With `boxKeyHash` (the SHA-256, in hex, of a box key the box made itself,
   as the runner's box mode does) that hash is the box's key and no `boxKey`
@@ -104,17 +104,18 @@ SHA-256 (`boxKeyHash`).
   runner's commands for that thread or for no thread (another thread's are
   hidden from `pendingCommands` and refused); its thread's moves only.
   Everything else is refused as `forbidden`: everything owner-only,
-  schedules, Pocket, projects, logins and usage readings (the service sets
+  schedules, projects, logins and usage readings (the service sets
   a box's login), pools, shared memory, presence, `prune` and machine
   figures. A new thread from a box goes through `fileRequest`, which asks
   Mike with a card, as from any runner key. An upload URL it asks for
   dies when its key is replaced.
 - **When it stops working.** The box's state machine (`convex/boxMachine.ts`)
-  clears the hash when the box is lost (no heartbeat for 5 minutes, or the
-  provider says so, in any state, waking included), when the provider
+  clears the hash when the box is lost (the provider says so, in any state,
+  waking included; five minutes with no heartbeat only marks it unreachable
+  and asks the provider), when the provider
   makes a new box for the thread, and when it fails, is archived or
   deleted; a key whose row is
-  `destroying`, `gone` or `failed` is refused whatever the row holds. A
+  `destroying`, `gone`, `expired` or `failed` is refused whatever the row holds. A
   box that sleeps on a paused machine keeps its key, so it can resume.
 - **Heartbeats.** A box's `heartbeat` marks its `runners` row `box: {
   serviceId }`, renews the box's lease (`boxes.lastHeartbeatAt`) and
@@ -123,7 +124,7 @@ SHA-256 (`boxKeyHash`).
   save runs again on `awake`, Box mode).
 - **The Machines page** (`convex/viewer.ts`) leaves out a box's
   `bootTokenHash`, `boxKeyHash` and `sealedThreadKey`, and any `sealed`.
-- **Internal.** `boxes:authorize` (an action's gate), `storeCloudToken`,
+- **Internal.** `lib:authorize` (an action's gate), `storeCloudToken`,
   `newBox` and `insertBox` (a thread's box row), `storeBootToken`,
   `peekBoot` (the exchange's read), `claimBoot` (its one step) and `report` (what the service saw
   of the provider, as the machine's `server` events; `FAILED` names its
@@ -137,7 +138,7 @@ A box key may call:
 `replyImages`, `addReplyImage`, `shareImages`, `addShareImage`,
 `dropShareImages`, `addHeldPicture`, `iconUploadUrl`, `setThreadIndex`,
 `pendingCommands`, `takeCommand`, `finishCommand`, `fileRequest`,
-`runnerRequest`, `closeRequest`, `moves`, `moveInfo`, `moveReady`,
+`runnerRequest`, `closeRequest`, `moves`, `move`, `moveInfo`, `moveReady`,
 `moveFrozen`, `moveChunkUrl`, `movePacked`, `moveChunks`, `moveClaim`,
 `moveDone`, `moveFailed`, `boxSaved`, `tokenRefused`, `boxCloudToken`
 <!-- /box-calls -->
@@ -172,7 +173,7 @@ the machine stops.
   `box.json` (the box key, runner id, thread id, thread key, repo, login,
   machine id, the save's URL and the boot token's SHA-256, never the token)
   and `convex-key` (the box key, the sync key as any runner's is); the
-  login's token goes to claude-main's `threadbear-token.json` (0600), which
+  login's token goes to claude-main's token file under `secrets/` (0600), which
   the runner already passes to that login's CLI as a year-long token. A
   runner that starts again on the same machine under the same boot token
   uses `box.json` rather than exchange again.
@@ -244,7 +245,7 @@ the machine stops.
   30 seconds. Any token newer than the refused one lifts the hold: one the
   box already has (a box restored from a save whose exchange installed a
   newer token goes at once, telling nobody), or one set later, which is written over
-  claude-main's `threadbear-token.json` (0600) and into `box.json`, the
+  claude-main's token file under `secrets/` (0600) with the version saved in `box.json`. The
   thread's CLI is closed so the next turn starts on it, and the thread
   carries on by itself with the runner's carry-on message, as after a
   sign-in. A legacy saved wait without a refused version retries the installed token once, so a new boot token is never guessed to have failed. Boot secrets without a token version fetch an approved snapshot first. A message from Mike meanwhile waits behind it. A box report never marks the login-wide token dead: unrelated threads keep starting. `boxTokenGrants` holds each box key’s issued/refused state; setting a token as owner releases only refusals already recorded before that SET. Legacy live keys adopt one token grant from the canonical backend box row and the owner-set token, including older runners whose refusal was already marked reported. Later replacements require the same recorded-refusal and owner-SET checks as new boxes. Each issued grant retains its approved sealed token, so a later SET cannot overwrite an undelivered replacement. Boot-token replays obey the same grant and never hand out a later token on their own.
@@ -301,7 +302,7 @@ the machine stops.
   HEAD hasn't (force-added, so an ignored one comes too): what's saved is
   the files as they really are), in a move's
   archive (`move-pack.ts`) with a `box.json` naming the thread. At most
-  100,000 files and 128 MB unpacked, the limits a restore holds it to,
+  4,096 files and 128 MB unpacked, the limits a restore holds it to,
   checked from the sizes on disk before anything is read, and
   it's read back as a restore will read it before anything is uploaded:
   over a limit or unreadable, the command fails and the thread carries on. Sealed
@@ -333,3 +334,22 @@ the machine stops.
   says so in the thread, and the turns go ahead. That it has run is kept
   apart (`box.json`'s `setUp`): a runner that stops before it has runs it
   again, holding the turns again, on its next start.
+
+## Sandboxed threads (taken out)
+
+An experiment from 6 Nov 2026 ran a thread's Claude Code in a Docker
+container when its folder was under one of `runner.json`'s `sandbox:
+{ folders }`. It was taken out on 16 Nov 2026, unfinished and before
+anyone relied on it. What's left fails closed for a copy that had it on:
+a thread in a folder `sandbox.folders` still names, or one whose record
+says it ran shut in one (`confined`), isn't started (`threads.create`
+refuses, and a message to an old one gets a note saying why) rather than
+running on the machine instead; taking `sandbox` out of runner.json says
+that's fine. Such a thread counts as the least access there is, below
+even Ask, so its title and words reach no other thread without a card
+(a quiet-inbox wait), and it gets no lab review (which would run its
+tests on the machine). `threads.create` with `confined: true` (an older runner
+handing over a sandboxed agent's call) is refused. A thread's move still
+says `unconfine: false` for an agent's to an older runner across a
+handover (the phone's path too), and the runner reads `unconfine: false`
+from one as `byAgent`.

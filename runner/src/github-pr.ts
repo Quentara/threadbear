@@ -4,22 +4,33 @@
 // for it on 18 Nov after trying Capy, which opens PRs beside the chat rather
 // than sending you to the browser.
 //
-// Every gh call names the repo with -R and runs from the temp folder, never a
-// checkout, so no repo's own git config or hooks run under it (as
-// loose-ends.ts's githubPr). What's sent to GitHub is only what the person
+// Every gh call names the repo (with -R, or as a GraphQL variable) and runs
+// from the temp folder, never a checkout, so no repo's own git config or
+// hooks run under it (as loose-ends.ts's githubPr). What's sent to GitHub is only what the person
 // clicked: a merge, a close, a review, or the comment they typed.
 import os from 'node:os';
 import { gh as realGh, type Gh } from './land-gate.ts';
+import { untrustedGitRunSync } from './safe-git.ts';
 import { parseHunks } from './adapters/codex/normalize.ts';
 import type { Hunk } from './protocol.ts';
 
 export type PrRef = { owner: string; repo: string; number: number };
 export type PrState = 'open' | 'draft' | 'merged' | 'closed';
-export type CheckState = 'passed' | 'failed' | 'running' | 'pending' | 'skipped';
-export type MergeMethod = 'rebase' | 'squash' | 'merge';
+type CheckState = 'passed' | 'failed' | 'running' | 'pending' | 'skipped';
+type MergeMethod = 'rebase' | 'squash' | 'merge';
 export type PrFile = { path: string; from?: string; additions: number; deletions: number; hunks: Hunk[]; binary?: boolean };
-export type PrCheck = { name: string; state: CheckState; url?: string; seconds?: number };
-export type PrActivity = { kind: 'comment' | 'review'; author: string; body: string; at: string; review?: 'approved' | 'changes' | 'commented' | 'dismissed' };
+type PrCheck = { name: string; state: CheckState; url?: string; seconds?: number };
+type PrActivity = {
+  kind: 'comment' | 'review';
+  author: string;
+  body: string;
+  at: string;
+  review?: 'approved' | 'changes' | 'commented' | 'dismissed';
+  /** Written by a GitHub App or bot account, so the app folds it to a line. */
+  bot?: boolean;
+  /** The author's picture on avatars.githubusercontent.com. */
+  avatar?: string;
+};
 export type PrView = {
   url: string;
   owner: string;
@@ -175,6 +186,60 @@ function prState(v: any): PrState {
   return v.isDraft ? 'draft' : 'open';
 }
 
+// What `gh pr view` doesn't say about a comment's author (only its login):
+// its picture and whether it's a bot, from one GraphQL read that also has
+// the repo's merge settings (as `gh repo view` gave them). The first and
+// last 100 of each, as a long PR's middle is mostly the same few authors.
+const AUTHOR = 'author{login avatarUrl(size:64) __typename}';
+const REPO_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){viewerPermission rebaseMergeAllowed squashMergeAllowed mergeCommitAllowed pullRequest(number:$number){comments(last:100){nodes{${AUTHOR}}} firstComments:comments(first:100){nodes{${AUTHOR}}} reviews(last:100){nodes{${AUTHOR}}} firstReviews:reviews(first:100){nodes{${AUTHOR}}}}}}`;
+type GhAuthorNode = { author?: { login?: string; avatarUrl?: string; __typename?: string } | null } | null;
+type GhAuthors = { nodes?: GhAuthorNode[] } | null;
+type GhRepo = {
+  viewerPermission?: string;
+  rebaseMergeAllowed?: boolean;
+  squashMergeAllowed?: boolean;
+  mergeCommitAllowed?: boolean;
+  pullRequest?: { comments?: GhAuthors; firstComments?: GhAuthors; reviews?: GhAuthors; firstReviews?: GhAuthors } | null;
+};
+type Author = { bot: boolean; avatar?: string };
+
+/** The repo part of the GraphQL answer, or nothing when it can't be read.
+ *  A part GitHub couldn't give (the PR, say) makes gh exit non-zero with
+ *  the rest still there, so what's there is used. */
+function readRepo(out: { stdout: string }): GhRepo | undefined {
+  try {
+    const repo = (JSON.parse(out.stdout) as { data?: { repository?: GhRepo | null } })?.data?.repository;
+    return repo && typeof repo === 'object' ? repo : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Each author login the read saw, with its picture and whether it's a bot. */
+function authorsOf(repo: GhRepo | undefined): Map<string, Author> {
+  const out = new Map<string, Author>();
+  const pr = repo?.pullRequest;
+  for (const list of [pr?.comments, pr?.firstComments, pr?.reviews, pr?.firstReviews])
+    for (const n of Array.isArray(list?.nodes) ? list.nodes : []) {
+      const a = n?.author;
+      if (!a || typeof a.login !== 'string' || !a.login) continue;
+      const author: Author = { bot: a.__typename === 'Bot' };
+      if (typeof a.avatarUrl === 'string' && a.avatarUrl.startsWith('https://')) author.avatar = a.avatarUrl;
+      out.set(a.login, author);
+    }
+  return out;
+}
+
+/** The entries with their author's picture and bot mark, by login: the two
+ *  reads can differ by a comment made between them, so never by position. */
+function withAuthors(list: PrActivity[], authors: Map<string, Author>): PrActivity[] {
+  return list.map((a) => {
+    const who = authors.get(a.author);
+    if (!who) return a;
+    return { ...a, bot: who.bot, ...(who.avatar ? { avatar: who.avatar } : {}) };
+  });
+}
+
 const VIEW_FIELDS = 'number,title,url,state,isDraft,author,headRefName,baseRefName,additions,deletions,changedFiles,body,createdAt,mergedAt,closedAt,mergedBy,reviewDecision,mergeable,statusCheckRollup,comments,reviews';
 
 /** A PR's files, from its whole diff. A big PR's diff is the slowest of
@@ -197,21 +262,19 @@ export async function fetchPr(ref: PrRef, gh: Gh = realGh, opts: { files?: boole
   const withFiles = opts.files !== false;
   const [viewOut, repoOut, files] = await Promise.all([
     run(gh, ['pr', 'view', n, '-R', R, '--json', VIEW_FIELDS]),
-    run(gh, ['repo', 'view', R, '--json', 'viewerPermission,rebaseMergeAllowed,squashMergeAllowed,mergeCommitAllowed']),
+    // Variables rather than names in the query's text: parsePrUrl allows
+    // only GitHub's name characters anyway.
+    run(gh, ['api', 'graphql', '-f', `query=${REPO_QUERY}`, '-f', `owner=${ref.owner}`, '-f', `name=${ref.repo}`, '-F', `number=${n}`]),
     withFiles ? fetchPrFiles(ref, gh) : undefined,
   ]);
   if (!viewOut.ok) throw new Error(failed(viewOut.stderr));
   const v = JSON.parse(viewOut.stdout);
-  let repo: any = {};
-  try {
-    if (repoOut.ok) repo = JSON.parse(repoOut.stdout);
-  } catch {
-    // Left out: no merge methods and no Merge, the rest still shows.
-  }
+  // Unreadable: no merge methods and no Merge, the rest still shows.
+  const repo = readRepo(repoOut);
   const methods: MergeMethod[] = [];
-  if (repo.rebaseMergeAllowed) methods.push('rebase');
-  if (repo.squashMergeAllowed) methods.push('squash');
-  if (repo.mergeCommitAllowed) methods.push('merge');
+  if (repo?.rebaseMergeAllowed) methods.push('rebase');
+  if (repo?.squashMergeAllowed) methods.push('squash');
+  if (repo?.mergeCommitAllowed) methods.push('merge');
   const state = prState(v);
   const pr: PrView = {
     url: String(v.url || `https://github.com/${R}/pull/${n}`),
@@ -230,10 +293,10 @@ export async function fetchPr(ref: PrRef, gh: Gh = realGh, opts: { files?: boole
     createdAt: String(v.createdAt ?? ''),
     review: ({ APPROVED: 'approved', CHANGES_REQUESTED: 'changes', REVIEW_REQUIRED: 'required' } as Record<string, string>)[String(v.reviewDecision ?? '')] ?? '',
     mergeable: v.mergeable === 'MERGEABLE' ? 'yes' : v.mergeable === 'CONFLICTING' ? 'conflicts' : 'unknown',
-    canMerge: ['ADMIN', 'MAINTAIN', 'WRITE'].includes(String(repo.viewerPermission ?? '')) && (state === 'open' || state === 'draft'),
+    canMerge: ['ADMIN', 'MAINTAIN', 'WRITE'].includes(String(repo?.viewerPermission ?? '')) && (state === 'open' || state === 'draft'),
     mergeMethods: methods,
     checks: checks(Array.isArray(v.statusCheckRollup) ? v.statusCheckRollup : []),
-    activity: activity(v.comments, v.reviews),
+    activity: withAuthors(activity(v.comments, v.reviews), authorsOf(repo)),
     ...(files ?? { files: [], filesLater: true }),
   };
   if (v.mergedAt) pr.mergedAt = String(v.mergedAt);
@@ -248,7 +311,8 @@ export type PrAction =
   | { action: 'reopen' }
   | { action: 'comment'; body: string }
   | { action: 'approve'; body?: string }
-  | { action: 'requestChanges'; body?: string };
+  | { action: 'requestChanges'; body?: string }
+  | { action: 'ready' };
 
 /** Does what was clicked, and throws gh's own words when GitHub says no. */
 export async function prAct(ref: PrRef, a: PrAction, gh: Gh = realGh): Promise<void> {
@@ -265,6 +329,10 @@ export async function prAct(ref: PrRef, a: PrAction, gh: Gh = realGh): Promise<v
       break;
     case 'reopen':
       args = ['pr', 'reopen', ...base];
+      break;
+    // A draft marked ready for review, as it can't be merged until it is.
+    case 'ready':
+      args = ['pr', 'ready', ...base];
       break;
     case 'comment':
       if (!body) throw new Error('the comment is empty');
@@ -329,5 +397,259 @@ export async function prStates(urls: string[], gh: Gh = realGh, now = Date.now()
 
 /** After a merge or close, the next read of that repo's states asks again. */
 export function forgetStates(ref: PrRef): void {
-  stateCache.delete(repoArg(ref).toLowerCase());
+  const key = repoArg(ref).toLowerCase();
+  stateCache.delete(key);
+  statusCache.delete(`${key}#${ref.number}`);
+  repoPrsCache.delete(`${key}:open`);
+  repoPrsCache.delete(`${key}:all`);
+}
+
+// ---- Status for Highlights' Pull requests ----
+// Each PR a thread has linked, made or pinned, with what decides whether it
+// can merge: CI, the review decision, a merge conflict and review threads
+// still open. One `gh api graphql` call asks for every PR at once, and an
+// answer is kept 30 seconds, so the app can ask each time Highlights draws.
+
+type PrCi = 'passed' | 'failed' | 'pending' | '';
+/** A pull request as `gh api graphql` gives it (PR_FIELDS here, pr-watch.ts's
+ *  FIELDS): GitHub can leave any field out. */
+type GhAuthor = { login?: string; __typename?: string } | null;
+export type GhGraphPr = {
+  title?: string;
+  state?: string;
+  isDraft?: boolean;
+  mergeable?: string;
+  reviewDecision?: string;
+  updatedAt?: string;
+  headRefOid?: string;
+  commits?: { nodes?: ({ commit?: { statusCheckRollup?: { state?: string } | null } } | null)[] };
+  // `comments` and each `authorAssociation` only where pr-watch.ts asks.
+  reviewThreads?: { nodes?: ({ id?: string; isResolved?: boolean; comments?: { nodes?: ({ author?: GhAuthor; authorAssociation?: string } | null)[] } } | null)[] };
+  reviews?: { nodes?: ({ id?: string; state?: string; body?: string; author?: GhAuthor; authorAssociation?: string } | null)[] };
+  comments?: { nodes?: ({ id?: string; author?: GhAuthor; authorAssociation?: string } | null)[] };
+};
+/** `gh api graphql`'s data, with the PRs asked for as `p<i>` parts. */
+export type GhGraphData = { viewer?: { login?: string }; [part: string]: { pullRequest?: GhGraphPr | null } | { login?: string } | null | undefined };
+/** The PR in part `p<i>` of an answer, if GitHub gave it. */
+export function graphPr(data: GhGraphData, i: number): GhGraphPr | undefined {
+  const part = data[`p${i}`];
+  return (part && 'pullRequest' in part && part.pullRequest) || undefined;
+}
+export type PrStatus = {
+  title: string;
+  state: PrState;
+  ci: PrCi;
+  review: '' | 'approved' | 'changes' | 'required';
+  mergeable: 'yes' | 'conflicts' | 'unknown';
+  unresolved: number; // review threads not resolved
+  updatedAt: string;
+};
+
+const STATUS_TTL_MS = 30_000;
+// Highlights keeps 80 items; a thread rarely has more than a few PRs.
+const STATUS_MAX = 40;
+const statusCache = new Map<string, { at: number; status: PrStatus }>();
+
+const PR_FIELDS = 'title state isDraft mergeable reviewDecision updatedAt commits(last:1){nodes{commit{statusCheckRollup{state}}}} reviewThreads(first:100){nodes{isResolved}}';
+
+const CI: Record<string, PrCi> = { SUCCESS: 'passed', FAILURE: 'failed', ERROR: 'failed', PENDING: 'pending', EXPECTED: 'pending' };
+
+function prStatusOf(v: GhGraphPr | null | undefined): PrStatus {
+  const threads = Array.isArray(v?.reviewThreads?.nodes) ? v.reviewThreads.nodes : [];
+  return {
+    title: String(v?.title ?? ''),
+    state: prState(v ?? {}),
+    ci: CI[String(v?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? '')] ?? '',
+    review: (({ APPROVED: 'approved', CHANGES_REQUESTED: 'changes', REVIEW_REQUIRED: 'required' }) as Record<string, PrStatus['review']>)[String(v?.reviewDecision ?? '')] ?? '',
+    mergeable: v?.mergeable === 'MERGEABLE' ? 'yes' : v?.mergeable === 'CONFLICTING' ? 'conflicts' : 'unknown',
+    unresolved: threads.filter((t) => t && t.isResolved === false).length,
+    updatedAt: String(v?.updatedAt ?? ''),
+  };
+}
+
+/**
+ * Each PR's status by its URL as asked. A PR GitHub doesn't give is left out.
+ * `fresh` asks GitHub even for one read lately: end_turn's open-PR check
+ * mustn't see a PR the agent has just merged as open (loose-ends.ts, openPrsOf).
+ */
+export async function prStatus(urls: string[], gh: Gh = realGh, now = Date.now(), fresh = false): Promise<Record<string, PrStatus>> {
+  const out: Record<string, PrStatus> = {};
+  const ask: { url: string; ref: PrRef; key: string }[] = [];
+  const seen = new Set<string>();
+  for (const url of urls.slice(0, 500)) {
+    const ref = parsePrUrl(url);
+    if (!ref) continue;
+    const key = `${repoArg(ref).toLowerCase()}#${ref.number}`;
+    const hit = statusCache.get(key);
+    if (hit && !fresh && now - hit.at < STATUS_TTL_MS) out[url] = hit.status;
+    else if (!seen.has(key) && ask.length < STATUS_MAX) {
+      seen.add(key);
+      ask.push({ url, ref, key });
+    }
+  }
+  if (!ask.length) return out;
+  // parsePrUrl allows only GitHub's name characters, and JSON quoting is
+  // GraphQL's string syntax, so nothing from a link reaches the query raw.
+  const parts = ask.map(({ ref }, i) => `p${i}:repository(owner:${JSON.stringify(ref.owner)},name:${JSON.stringify(ref.repo)}){pullRequest(number:${ref.number}){${PR_FIELDS}}}`);
+  const r = await run(gh, ['api', 'graphql', '-f', `query={${parts.join(' ')}}`]);
+  let data: GhGraphData | undefined;
+  try {
+    data = (JSON.parse(r.stdout) as { data?: GhGraphData })?.data;
+  } catch {
+    data = undefined;
+  }
+  // A repo it can't see makes GraphQL say so for that one and still answer
+  // the rest, with gh exiting non-zero: so only nothing at all is a failure.
+  if (!data) throw new Error(failed(r.stderr));
+  ask.forEach(({ url, key }, i) => {
+    const pr = graphPr(data, i);
+    if (!pr) return;
+    const status = prStatusOf(pr);
+    statusCache.set(key, { at: now, status });
+    out[url] = status;
+  });
+  // The same PR linked two ways (".../pull/12" and ".../pull/12/files").
+  for (const u of urls.slice(0, 500)) {
+    const ref = out[u] ? undefined : parsePrUrl(u);
+    const hit = ref && statusCache.get(`${repoArg(ref).toLowerCase()}#${ref.number}`);
+    if (hit) out[u] = hit.status;
+  }
+  return out;
+}
+
+// ---- Project Pull Requests (`github.repoPrs`) ----
+
+export type RepoPr = {
+  url: string;
+  owner: string;
+  repo: string;
+  number: number;
+  title: string;
+  author: string;
+  state: PrState;
+  head: string;
+  base: string;
+  additions: number;
+  deletions: number;
+  review: '' | 'approved' | 'changes' | 'required';
+  ci: PrCi;
+  updatedAt: string;
+};
+
+const REPO_PRS_TTL_MS = 45_000;
+const REPO_PRS_MAX_REPOS = 10;
+const repoPrsCache = new Map<string, { at: number; prs: RepoPr[] }>();
+
+/** Parses a GitHub owner/repo from an origin remote URL (https, ssh, git@). */
+export function parseGithubRepoUrl(remote: string): { owner: string; repo: string } | undefined {
+  const s = remote.trim();
+  const m =
+    /^(?:https?:\/\/(?:[^@\s/]+@)?(?:www\.)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([^/\s?#]+)\/([^/\s?#]+?)(?:\.git)?\/?$/i.exec(
+      s,
+    );
+  if (!m || !NAME.test(m[1]) || !NAME.test(m[2])) return undefined;
+  return { owner: m[1], repo: m[2] };
+}
+
+/** Resolves a local folder's origin remote to its GitHub owner/repo safely. */
+function repoFromFolder(folder: string): { owner: string; repo: string } | undefined {
+  const r = untrustedGitRunSync(folder, ['remote', 'get-url', 'origin']);
+  if (!r.ok || !r.stdout.trim()) return undefined;
+  return parseGithubRepoUrl(r.stdout.trim());
+}
+
+function rollupCi(rollup: unknown): PrCi {
+  if (!Array.isArray(rollup) || !rollup.length) return '';
+  const list = checks(rollup);
+  if (list.some((c) => c.state === 'failed')) return 'failed';
+  if (list.some((c) => c.state === 'running' || c.state === 'pending')) return 'pending';
+  if (list.some((c) => c.state === 'passed')) return 'passed';
+  return '';
+}
+
+const REVIEW_MAP: Record<string, RepoPr['review']> = {
+  APPROVED: 'approved',
+  CHANGES_REQUESTED: 'changes',
+  REVIEW_REQUIRED: 'required',
+};
+
+/** Lists open (or all) PRs across the GitHub repos resolved from `folders`. */
+export async function listRepoPrs(
+  folders: string[],
+  opts: { state?: 'open' | 'all'; force?: boolean; resolveRepo?: (folder: string) => { owner: string; repo: string } | undefined } = {},
+  gh: Gh = realGh,
+  now = Date.now(),
+): Promise<{ prs: RepoPr[]; repos: string[]; error?: string }> {
+  const state: 'open' | 'all' = opts.state === 'all' ? 'all' : 'open';
+  const resolve = opts.resolveRepo ?? repoFromFolder;
+  const uniqueRepos = new Map<string, { owner: string; repo: string }>();
+  for (const f of folders) {
+    if (typeof f !== 'string' || !f.trim()) continue;
+    const found = resolve(f);
+    if (!found) continue;
+    const key = repoArg(found).toLowerCase();
+    if (!uniqueRepos.has(key) && uniqueRepos.size < REPO_PRS_MAX_REPOS) uniqueRepos.set(key, found);
+  }
+  const repos = [...uniqueRepos.values()].map(repoArg);
+  if (!uniqueRepos.size) return { prs: [], repos };
+
+  const allPrs: RepoPr[] = [];
+  let firstError: string | undefined;
+  await Promise.all(
+    [...uniqueRepos.entries()].map(async ([key, repo]) => {
+      const cacheKey = `${key}:${state}`;
+      const hit = !opts.force ? repoPrsCache.get(cacheKey) : undefined;
+      if (hit && now - hit.at < REPO_PRS_TTL_MS) {
+        allPrs.push(...hit.prs);
+        return;
+      }
+      const r = await run(gh, [
+        'pr',
+        'list',
+        '-R',
+        repoArg(repo),
+        '--state',
+        state,
+        '--limit',
+        '30',
+        '--json',
+        'number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,reviewDecision,statusCheckRollup,updatedAt',
+      ]);
+      if (!r.ok) {
+        firstError ??= failed(r.stderr);
+        return;
+      }
+      try {
+        const raw = JSON.parse(r.stdout) as Record<string, unknown>[];
+        const parsed: RepoPr[] = [];
+        for (const item of Array.isArray(raw) ? raw : []) {
+          const num = Number(item.number);
+          if (!Number.isSafeInteger(num) || num <= 0) continue;
+          const url = typeof item.url === 'string' && parsePrUrl(item.url) ? item.url : `https://github.com/${repoArg(repo)}/pull/${num}`;
+          parsed.push({
+            url,
+            owner: repo.owner,
+            repo: repo.repo,
+            number: num,
+            title: String(item.title ?? ''),
+            author: String((item.author as { login?: unknown } | null)?.login ?? 'ghost'),
+            state: prState(item as { state?: string; isDraft?: boolean }),
+            head: String(item.headRefName ?? ''),
+            base: String(item.baseRefName ?? ''),
+            additions: Number(item.additions) || 0,
+            deletions: Number(item.deletions) || 0,
+            review: REVIEW_MAP[String(item.reviewDecision ?? '')] ?? '',
+            ci: rollupCi(item.statusCheckRollup),
+            updatedAt: String(item.updatedAt ?? ''),
+          });
+        }
+        repoPrsCache.set(cacheKey, { at: now, prs: parsed });
+        allPrs.push(...parsed);
+      } catch {
+        firstError ??= 'Could not parse gh pr list output';
+      }
+    }),
+  );
+  allPrs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.number - a.number);
+  return { prs: allPrs, repos, ...(firstError && !allPrs.length ? { error: firstError } : {}) };
 }

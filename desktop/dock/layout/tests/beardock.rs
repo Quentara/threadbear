@@ -1017,3 +1017,197 @@ fn restoring_after_a_divider_drag_keeps_the_dragged_size() {
     c.close("transcript");
     assert!(!c.restore_width(&w));
 }
+
+#[test]
+fn widening_with_per_panel_minimums_shrinks_a_narrow_threads_sidebar() {
+    // 1426pt laptop dock (356 | 712 | 356, less two 1pt gaps): with a single
+    // 400pt floor the threads sidebar couldn't budge; with its own 200pt floor
+    // both threads and transcript share the give and highlights reaches 700pt.
+    let mut c = drawn(threeColumns(), 1426.);
+    let keep = |p: &str| if p == "threads" { 200. } else { 400. };
+    let w = c
+        .widen_with("highlights", 700., &keep, &|_| true, 1.)
+        .expect("widened");
+    let now = widths(&c, &|_| true);
+    assert!((now["hl"] - 700.).abs() < 1e-6, "{now:?}");
+    assert!(
+        now["left"] < 300. && now["left"] >= 200. - 1e-6,
+        "threads should shrink cleanly above its 200pt floor: {now:?}"
+    );
+    assert!(
+        now["mid"] > 450.,
+        "transcript should keep room when threads shares the give: {now:?}"
+    );
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+}
+
+#[test]
+fn widening_with_stacked_sidebar_uses_its_children_minimums() {
+    // Left column stacks threads over usage; both use the 200pt sidebar floor.
+    let root = h(
+        "root",
+        vec![
+            v(
+                "side",
+                vec![g("threads", &["threads"]), g("usage", &["usage"])],
+                &[0.7, 0.3],
+            ),
+            g("mid", &["transcript"]),
+            g("right", &["highlights"]),
+        ],
+        &[0.25, 0.5, 0.25],
+    );
+    let mut c = drawn(layout(root), 1202.);
+    let keep = |p: &str| {
+        if matches!(p, "threads" | "usage") {
+            200.
+        } else {
+            400.
+        }
+    };
+    let w = c
+        .widen_with("highlights", 600., &keep, &|_| true, 1.)
+        .expect("widened");
+    let now = widths(&c, &|_| true);
+    assert!((now["right"] - 600.).abs() < 1e-6, "{now:?}");
+    assert!(
+        (now["threads"] - 200.).abs() < 1e-6 && (now["mid"] - 400.).abs() < 1e-6,
+        "{now:?}"
+    );
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+}
+
+#[test]
+fn restoring_after_closing_a_solo_widened_panel_restores_siblings_ratio() {
+    // No right pane open beforehand: 30% threads | 70% transcript.
+    let root = h(
+        "root",
+        vec![g("left", &["threads"]), g("mid", &["transcript"])],
+        &[0.3, 0.7],
+    );
+    let mut c = drawn(layout(root), 1201.);
+    c.open("review", DockDrop::window(DockEdge::Right));
+    let keep = |p: &str| if p == "threads" { 200. } else { 400. };
+    let w = c
+        .widen_with("review", 600., &keep, &|_| true, 1.)
+        .expect("widened");
+    // Closing the solo review removes its group from the split, leaving
+    // threads and transcript with their widened (unequal-give) ratio.
+    c.close("review");
+    assert!(!near(&fractions(&c, "root"), &[0.3, 0.7]));
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.3, 0.7]));
+    // A manual drag between threads and transcript before closing keeps the dragged ratio.
+    c.open("review", DockDrop::window(DockEdge::Right));
+    let w = c
+        .widen_with("review", 600., &keep, &|_| true, 1.)
+        .expect("widened");
+    c.layout.set_fractions("root", &[0.15, 0.45, 0.4]);
+    c.close("review");
+    let dragged = fractions(&c, "root");
+    assert!(!c.restore_width(&w));
+    assert_eq!(fractions(&c, "root"), dragged);
+}
+
+#[test]
+fn chaining_a_second_widening_preserves_original_restore_widths() {
+    let mut c = drawn(threeColumns(), 1426.);
+    let keep = |p: &str| if p == "threads" { 200. } else { 400. };
+    let first = c
+        .widen_with("highlights", 700., &keep, &|_| true, 1.)
+        .expect("first widen");
+    // Simulate the window growing to a wide monitor and widening further to 50%.
+    c.bounds = Rect::new(0., 0., 2422., 900.);
+    let second = c
+        .widen_with("highlights", 1211., &keep, &|_| true, 1.)
+        .expect("second widen");
+    let combined = first.chain(second);
+    assert!(c.restore_width(&combined));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+
+    // If the user dragged a divider in between, chaining keeps the dragged layout on restore.
+    let first = c
+        .widen_with("highlights", 700., &keep, &|_| true, 1.)
+        .expect("first widen");
+    c.layout.set_fractions("root", &[0.20, 0.45, 0.35]);
+    let second = c
+        .widen_with("highlights", 1211., &keep, &|_| true, 1.)
+        .expect("second widen");
+    let combined = first.chain(second);
+    assert!(c.restore_width(&combined));
+    assert!(near(&fractions(&c, "root"), &[0.20, 0.45, 0.35]));
+}
+
+#[test]
+fn widening_to_half_window_works_on_wide_and_ultrawide_docks() {
+    let keep = |p: &str| if p == "threads" { 200. } else { 400. };
+
+    // 2422pt wide desktop dock (2420pt room): 50% target = 1210pt.
+    let mut c = drawn(threeColumns(), 2422.);
+    let w = c
+        .widen_with("highlights", 1210., &keep, &|_| true, 1.)
+        .expect("widened on wide dock");
+    let now = widths(&c, &|_| true);
+    assert!((now["hl"] - 1210.).abs() < 1e-6, "{now:?}");
+    assert!(now["left"] < 605. && now["left"] > 200., "{now:?}");
+    assert!(now["mid"] < 1210. && now["mid"] > 400., "{now:?}");
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+
+    // 3552pt ultrawide dock: 50% would be 1776pt, capped at 1400pt.
+    let mut c = drawn(threeColumns(), 3552.);
+    let w = c
+        .widen_with("highlights", 1400., &keep, &|_| true, 1.)
+        .expect("widened on ultrawide dock");
+    let now = widths(&c, &|_| true);
+    assert!((now["hl"] - 1400.).abs() < 1e-6, "{now:?}");
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+}
+
+#[test]
+fn close_group_tabs_keeps_the_target_and_ignores_changes_since_the_menu_opened() {
+    let mut dock = layout(h(
+        "root",
+        vec![
+            g("other", &["main", "elsewhere"]),
+            gs("side", &["pin", "file", "pr", "hidden", "moved"], "pr"),
+        ],
+        &[],
+    ));
+    let menu = dock.group_containing("file").unwrap();
+    dock.move_panel("moved", DockDrop::tab("other"));
+    dock.add("new", DockDrop::tab("side"));
+    dock.close_group_tabs(&menu, "file", CloseTabs::Others, |p| {
+        !matches!(p, "pin" | "hidden")
+    });
+    let side = dock.group("side").unwrap();
+    assert_eq!(side.panels, ["pin", "file", "hidden", "new"]);
+    assert_eq!(side.selected, "file");
+    assert_eq!(
+        dock.group("other").unwrap().panels,
+        ["main", "elsewhere", "moved"]
+    );
+
+    dock.close_group_tabs(&side, "file", CloseTabs::All, |p| {
+        !matches!(p, "pin" | "hidden")
+    });
+    assert_eq!(dock.group("side").unwrap().panels, ["pin", "hidden"]);
+    // An old menu can't close what is left after its own tab goes away.
+    dock.close_group_tabs(&side, "file", CloseTabs::All, |_| true);
+    assert_eq!(dock.group("side").unwrap().panels, ["pin", "hidden"]);
+}
+
+#[test]
+fn close_all_tabs_can_remove_a_whole_group() {
+    let mut dock = layout(h(
+        "root",
+        vec![g("keep", &["main"]), g("side", &["one", "two"])],
+        &[],
+    ));
+    let menu = dock.group("side").unwrap();
+    dock.close_group_tabs(&menu, "one", CloseTabs::All, |_| true);
+    assert_eq!(dock.root, g("keep", &["main"]));
+}

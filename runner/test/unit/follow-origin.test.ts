@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { NO_LINKS_ON_WINDOWS } from '../helpers/platform.ts';
 import { cleanGitError, followOrigin, ORIGIN_MAIN, oldestMissingAt, followOriginOn, landRefusal } from '../../src/follow-origin.ts';
 import { syncClone } from '../../src/update.ts';
@@ -206,6 +206,8 @@ test('followOriginOn reads runner.json each time, and only true counts', () => {
   const home = tmpDir('tb-origin-home-');
   assert.equal(followOriginOn(home), false);
   fs.writeFileSync(path.join(home, 'runner.json'), '{"followOrigin":true}');
+  assert.equal(followOriginOn(home), true);
+  fs.writeFileSync(path.join(home, 'runner.json'), '\uFEFF{"followOrigin":true}');
   assert.equal(followOriginOn(home), true);
   fs.writeFileSync(path.join(home, 'runner.json'), '{"followOrigin":"yes"}');
   assert.equal(followOriginOn(home), false);

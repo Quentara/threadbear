@@ -26,6 +26,10 @@ export type RunnerState = {
   // deploy-runner.sh's: when current was last activated. launch.mjs only
   // counts that release's boots since then.
   activated?: { release: string; at: string };
+  // Written before an automatic deploy switches current, once the checks,
+  // smoke test and backend deploy passed. The updater can finish the
+  // activation if the deploy process stopped after switching the link.
+  stagedUpdate?: { release: string; from: string; at: string };
   // reportedAt is the runner's own: set once the notice has gone out, so a
   // rollback is announced by the first runner after it and no other.
   rolledBack?: { from: string; to: string; at: string; reportedAt?: string };
@@ -181,7 +185,7 @@ export function takeRollbackNotice(home: string, log: Logger, now = Date.now()):
 // A release counts as good once it has been listening this long: launch.mjs
 // rolls back one that boots 3 times in 2 minutes without getting here.
 // THREADBEAR_GOOD_AFTER_MS shortens it for tests.
-export const GOOD_AFTER_MS = 60_000;
+const GOOD_AFTER_MS = 60_000;
 
 // Returns a cancel for main.ts's shutdown: a runner that is stopping (one
 // whose shutdown hangs, say) hasn't shown it stays up. then runs once it

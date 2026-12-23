@@ -10,13 +10,13 @@
 // tried again until something it builds or checks changes on main (a fix
 // to a test counts, though it changes nothing that runs), and a tree whose
 // release crashed at startup isn't tried again until main changes.
-import { execFile, spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
-import { currentLink, readRelease, readState, type ReleaseJson } from './release.ts';
+import { currentLink, readRelease, readState, releaseExists, statePath, type ReleaseJson } from './release.ts';
 import type { RestartResult } from './restart.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { APP_STAGED_REASON, launcherKey, RUNS_NODE_REASON, stagedAppPath } from './reinstall.ts';
@@ -27,6 +27,9 @@ import { machineTrouble } from './machine-trouble.ts';
 import { cleanGitError, followOrigin as fetchAndFollowOrigin, oldestMissingAt, type OriginResult } from './follow-origin.ts';
 import { LAND_TIMES_FILE } from './land-queue.ts';
 import { FETCH_TIMEOUT_MS, fetchableUrl, gitAsync as gitWithin, repoKey, UPLOAD_PACK } from './upstream.ts';
+import { NEUTRAL_ATTRIBUTES, untrustedGit, untrustedGitRunSync, verifyGitObjects, verifyGitCheckout } from './safe-git.ts';
+import { clearHeldUnvouched, isHeldUnvouched, isMainVouched, lastTrustedMainAt, mainRefChangedInWindow, markHeldUnvouched, markTrustedMain, recordLandedMain } from './main-vouch.ts';
+import { pidExists } from './proc.ts';
 
 export const CHECK_INTERVAL_MS = 5 * 60_000;
 // After main's ref changes in the checkout (a commit or merge landing), the
@@ -63,17 +66,23 @@ export const MAX_MACHINE_TRIES = 3;
 // someone to look at it by then regardless.
 export const MACHINE_WAIT_MS = 6 * 60 * 60_000;
 // deploy.mjs's exit when its checks went to a check host and no check step
-// failed there (the host too full, or busy past check-remote.sh's limit):
-// the host's trouble, so tried again like a sleep, with the same limit
-// (deploy-steps.mjs, ChecksUnavailable).
+// failed there (the host too full, busy past check-remote.sh's limit, or out
+// of reach): the host's trouble, so tried again like a sleep, and for as
+// long as a sick machine is (MACHINE_WAIT_MS), not just a few tries: since
+// 21 Dec an update waits for an unreachable host rather than run its checks
+// here, and a host off for a quarter of an hour mustn't fail the commit and
+// start a fix thread (deploy-steps.mjs, ChecksUnavailable).
 const UNAVAILABLE_EXIT = 69;
+// deploy-backend.mjs could not read migrations:done before deploying.
+const BACKFILL_STATUS_EXIT = 74;
+type BackendResult = { ok: boolean; error?: string; retryable?: boolean };
 // A followOrigin machine (follow-origin.ts): how long GitHub can be out of
 // reach before it's worth saying (a laptop asleep, a phone off the wifi), and
 // how long something that runs can have been on GitHub's main and not here. A
 // restart waits for busy threads, so an hour or two is normal; bruce's three
 // days wasn't.
-export const FETCH_WARN_MS = 60 * 60_000;
-export const BEHIND_WARN_MS = 6 * 60 * 60_000;
+const FETCH_WARN_MS = 60 * 60_000;
+const BEHIND_WARN_MS = 6 * 60 * 60_000;
 
 export type UpdateState = 'off' | 'idle' | 'checking' | 'building' | 'waiting' | 'failed';
 
@@ -103,7 +112,19 @@ export type UpdateStatus = {
   // can't follow GitHub's, GitHub's been out of reach for a while, or the
   // runner has been hours behind. Goes in the heartbeat too (sync.ts).
   followProblem?: string;
+  // idle, while main's build waits for a check host (docs/protocol/updates.md,
+  // "Runner updates"): since when, when it stops waiting and fails, and the
+  // hosts runner.json names, as deploy.mjs reads them (checkHostsFrom).
+  hostWait?: { since: string; until: string; hosts: string[] };
 };
+
+// The check hosts runner.json names, as deploy-steps.mjs's checkHostsFrom
+// reads them for the update's checks.
+function checkHostNames(home: string): string[] {
+  const json = readJsonSync<{ checkHost?: unknown; checkHosts?: unknown }>(path.join(home, 'runner.json'));
+  const h = Array.isArray(json?.checkHosts) ? json.checkHosts : [json?.checkHost];
+  return h.filter((x): x is string => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(x));
+}
 
 // tree is what a release of main would hold (RELEASE_PATHS); buildTree is
 // the whole of runner/ (tests, scripts, configs too), everything a build
@@ -136,7 +157,7 @@ export type UpdateDeps = {
   onThrough?: (commit: string) => void;
   // Restarter.request with when: 'idle'.
   restart: (p: { release: string; reason: string; backgroundWaitMs: number }) => RestartResult;
-  pendingRestart: () => boolean;
+  pendingRestart: () => { release?: string } | undefined;
   // followOrigin in runner.json (read every check, so setting it on a
   // machine needs no restart).
   followsOrigin?: () => boolean;
@@ -146,13 +167,13 @@ export type UpdateDeps = {
   fetchOrigin?: (checkout: string) => Promise<OriginResult>;
   oldestMissing?: (checkout: string, prefix: string, since: string, ref: string) => Promise<number | undefined>;
   treeOf?: (dir: string, prefix: string, commit: string) => string | undefined;
-  deploy?: (runnerDir: string, home: string, logFile: string, follow: string, opts?: { skipChecks?: boolean }) => Promise<DeployResult>;
+  deploy?: (runnerDir: string, home: string, logFile: string, follow: string, opts?: { skipChecks?: boolean; from?: string }) => Promise<DeployResult>;
   // Whether a landing's check already passed what the build would check
   // (landChecked above), and where.
   landChecked?: (checkout: string, prefix: string, commit: string) => Promise<string | undefined>;
   // Deploys the Convex backend and website at main before the runner is
   // built (scripts/deploy-backend.mjs): a no-op when they haven't changed.
-  deployBackend?: (repoDir: string, runnerDir: string, home: string, commit: string, logFile: string) => Promise<{ ok: boolean; error?: string }>;
+  deployBackend?: (repoDir: string, runnerDir: string, home: string, commit: string, logFile: string) => Promise<BackendResult>;
   watch?: (checkout: string, onChange: () => void) => () => void;
   // What's wrong with this machine, if anything (machine-trouble.ts).
   machineTrouble?: () => string | undefined;
@@ -165,6 +186,15 @@ export type UpdateDeps = {
   findLauncherApp?: () => string | undefined;
   // process.platform: only macOS has a launcher app (tests replace it).
   platform?: NodeJS.Platform;
+  // Whether a ctime falls inside a restricted-thread (below Full access) window
+  // (`main-vouch.ts`). When provided, unvouched `refs/heads/main` (or failed-fetch
+  // `refs/remotes/origin/main`) moves during a restricted window pause self-update
+  // before syncClone/deployBackend.
+  restrictedExposed?: (ctimeMs: number) => boolean;
+  restrictedOverlaps?: (fromMs: number, toMs: number) => boolean;
+  restrictedSince?: (sinceMs: number) => boolean;
+  // Tests: override resolving refs/heads/main (or origin.ref) before syncClone.
+  readMainHead?: (checkout: string, ref?: string) => Promise<string | undefined>;
   // Whenever status() may have changed (runner.updates, main.ts).
   onChange?: () => void;
 };
@@ -242,7 +272,7 @@ export function updateFilePath(home: string): string {
   return path.join(home, 'runner', 'update.json');
 }
 
-export function updateLogPath(home: string): string {
+function updateLogPath(home: string): string {
   return path.join(home, 'runner', 'update.log');
 }
 
@@ -258,8 +288,8 @@ function sameDir(a: string, b: string): boolean {
 }
 
 function git(cwd: string, args: string[]): string {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${String(r.stderr).trim()}`);
+  const r = untrustedGitRunSync(cwd, args);
+  if (!r.ok) throw new Error(`git ${args.join(' ')} failed: ${r.stderr.trim()}`);
   return r.stdout.trim();
 }
 
@@ -267,25 +297,50 @@ function git(cwd: string, args: string[]): string {
 // moves, and its fetch, checkout and clean take many seconds while the
 // disk is busy (a render, a backup): run synchronously they froze every
 // thread and the app's requests for that long.
-function gitAsync(cwd: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) reject(new Error(`git ${args.join(' ')} failed: ${String(stderr).trim() || err.message}`));
-      else resolve(stdout.trim());
-    });
-  });
+async function gitAsync(cwd: string, args: string[]): Promise<string> {
+  const network = args[0] === 'clone' || args[0] === 'fetch' ? 'bundle' : undefined;
+  const r = await untrustedGit(cwd, args, { network });
+  if (!r.ok) throw new Error(`git ${args.join(' ')} failed: ${r.stderr.trim()}`);
+  return r.stdout.trim();
+}
+
+function hasMainCheckoutCommondir(cwd: string): boolean {
+  try {
+    const dotGit = path.join(cwd, '.git');
+    return fs.lstatSync(dotGit).isDirectory() && fs.existsSync(path.join(dotGit, 'commondir'));
+  } catch {
+    return false;
+  }
+}
+
+// A build may not interpret replacement refs, grafts or a planted main-checkout
+// `.git/commondir` as the requested commit, nor execute checkout scripts whose
+// object bytes were substituted.
+function refuseSubstitutes(cwd: string): void {
+  if (hasMainCheckoutCommondir(cwd)) throw new Error('This update checkout has an unexpected .git/commondir file; remove it before updating.');
+  const refs = git(cwd, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/']);
+  const common = git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (refs || fs.existsSync(path.join(common, 'info/grafts'))) throw new Error('This update checkout has replacement refs or grafts; remove them before updating.');
+}
+
+async function refuseUpdateSubstitutes(cwd: string): Promise<void> {
+  if (hasMainCheckoutCommondir(cwd)) throw new Error('This update checkout has an unexpected .git/commondir file; remove it before updating.');
+  const refs = await gitAsync(cwd, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/']);
+  const common = await gitAsync(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (refs || fs.existsSync(path.join(common, 'info/grafts'))) throw new Error('This update checkout has replacement refs or grafts; remove them before updating.');
 }
 
 // The object hashes of the release paths at `rev`, joined: the same formula
 // deploy.mjs writes as `tree` in release.json. Undefined when `rev` isn't
 // in the repo or holds none of them.
 export function releaseTreeAt(repo: string, prefix: string, rev: string): string | undefined {
-  const r = spawnSync('git', ['-C', repo, 'ls-tree', rev, '--', ...RELEASE_PATHS.map((p) => prefix + p)], { encoding: 'utf8' });
-  if (r.status !== 0) return undefined;
-  return joinTreeHashes(r.stdout);
+  try {
+    refuseSubstitutes(repo);
+    return joinTreeHashes(git(repo, ['ls-tree', rev, '--', ...RELEASE_PATHS.map((p) => prefix + p)]));
+  } catch { return undefined; }
 }
 
-async function releaseTreeAtAsync(repo: string, prefix: string, rev: string): Promise<string | undefined> {
+export async function releaseTreeAtAsync(repo: string, prefix: string, rev: string): Promise<string | undefined> {
   try {
     return joinTreeHashes(await gitAsync(repo, ['ls-tree', rev, '--', ...RELEASE_PATHS.map((p) => prefix + p)]));
   } catch {
@@ -305,7 +360,7 @@ function joinTreeHashes(lsTree: string): string | undefined {
 // line endings on checkout (core.autocrlf) and stops at 260-character paths
 // (core.longpaths), and a build must see main's files as they are committed.
 // Nowhere else changes anything.
-export function cloneArgs(checkout: string, dir: string): string[] {
+function cloneArgs(checkout: string, dir: string): string[] {
   return IS_WINDOWS ? ['clone', '-q', '--no-checkout', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true', checkout, dir] : ['clone', '-q', '--no-checkout', checkout, dir];
 }
 
@@ -319,13 +374,26 @@ export function cloneArgs(checkout: string, dir: string): string[] {
 // is the checkout's own main unless the machine follows GitHub's
 // (follow-origin.ts).
 export async function syncClone(checkout: string, prefix: string, dir: string, ref = 'refs/heads/main'): Promise<MainInfo> {
+  await refuseUpdateSubstitutes(checkout);
+  await verifyGitObjects(checkout, [ref]);
   if (!fs.existsSync(path.join(dir, '.git'))) {
     await fs.promises.rm(dir, { recursive: true, force: true });
     await fs.promises.mkdir(path.dirname(dir), { recursive: true });
     await gitAsync(path.dirname(dir), cloneArgs(checkout, dir));
   }
+  await refuseUpdateSubstitutes(dir);
   await gitAsync(dir, ['fetch', '-q', checkout, ref]);
-  await gitAsync(dir, ['checkout', '-q', '-B', 'main', 'FETCH_HEAD']);
+  // Hash the snapshot that will actually be checked out and executed.
+  // Periodic identity reads need no full snapshot scan when nothing changes.
+  await verifyGitObjects(dir, ['FETCH_HEAD']);
+  // main's files exactly as committed, whatever its .gitattributes says:
+  // the clone's own info/attributes unsets every attribute that changes the
+  // bytes written (it outranks a tracked .gitattributes). Not --attr-source,
+  // which git before 2.40 (an older Mac's) doesn't have (Gemini's eighth review).
+  const gitDir = (await gitAsync(dir, ['rev-parse', '--absolute-git-dir'])).trim();
+  await fs.promises.mkdir(path.join(gitDir, 'info'), { recursive: true });
+  await fs.promises.writeFile(path.join(gitDir, 'info', 'attributes'), NEUTRAL_ATTRIBUTES);
+  await gitAsync(dir, ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'checkout', '-q', '-f', '-B', 'main', 'FETCH_HEAD']);
   // [folder in the clone, stamp file name]. The stamps are beside the
   // clone, not in it: git clean would take them out each time.
   const installs: [string, string][] = [[prefix, 'installed-lock']];
@@ -333,6 +401,13 @@ export async function syncClone(checkout: string, prefix: string, dir: string, r
   // The root's node_modules is only /node_modules: an exclude without the
   // slash would keep every node_modules in the clone.
   await gitAsync(dir, ['clean', '-qfdx', ...installs.flatMap(([p]) => ['-e', `/${p}node_modules`])]);
+  try {
+    await verifyGitCheckout(dir, 'FETCH_HEAD');
+  } catch {
+    await fs.promises.rm(path.join(gitDir, 'index'), { force: true });
+    await gitAsync(dir, ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'checkout', '-q', '-f', '-B', 'main', 'FETCH_HEAD']);
+    await verifyGitCheckout(dir, 'FETCH_HEAD');
+  }
   for (const [p, name] of installs) {
     const modules = path.join(dir, p, 'node_modules');
     const lockFile = path.join(dir, p, 'package-lock.json');
@@ -357,6 +432,9 @@ export async function syncClone(checkout: string, prefix: string, dir: string, r
     gitAsync(dir, ['rev-parse', '--short', 'HEAD']),
     gitAsync(dir, ['log', '-1', '--format=%s']),
   ]);
+  // A cut-short read can give no ID with git still exiting 0. Cached or
+  // deployed, it fails every build after, even once git reads fine again.
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) throw new Error(`git gave no commit ID for main in ${checkout}; the next update check reads it again.`);
   return { commit, short, subject, tree, buildTree };
 }
 
@@ -494,6 +572,7 @@ const MIKES_REPO = 'github.com/mikecann/threadbear';
 export async function onMikesMain(checkout: string, commit: string, opts: { files?: boolean } = {}): Promise<string | undefined> {
   let remotes: string[];
   try {
+    await refuseUpdateSubstitutes(checkout);
     remotes = (await gitWithin(checkout, ['remote'])).split('\n').filter(Boolean);
   } catch {
     return undefined;
@@ -501,11 +580,11 @@ export async function onMikesMain(checkout: string, commit: string, opts: { file
   for (const remote of remotes) {
     let url: string;
     try {
-      url = await gitWithin(checkout, ['config', '--get', `remote.${remote}.url`]);
+      url = await gitWithin(checkout, ['config', '--get-all', `remote.${remote}.url`]);
     } catch {
       continue;
     }
-    if (repoKey(url) !== MIKES_REPO) continue;
+    if (url.split('\n').filter(Boolean).length !== 1 || repoKey(url) !== MIKES_REPO) continue;
     const main = `refs/remotes/${remote}/main`;
     // By its URL, as the release check fetches (upstream.ts, release git):
     // nothing this checkout's config names runs, and one that redirects a
@@ -514,6 +593,7 @@ export async function onMikesMain(checkout: string, commit: string, opts: { file
     if (!from) continue;
     try {
       await gitWithin(checkout, ['fetch', '--quiet', '--no-tags', '--no-prune', '--no-prune-tags', '--no-write-fetch-head', '--no-recurse-submodules', UPLOAD_PACK, from, `+refs/heads/main:${main}`], { timeoutMs: FETCH_TIMEOUT_MS, network: 'remote', ...(opts.files ? { files: true } : {}) });
+      await verifyGitObjects(checkout, [commit, main], true);
       await gitWithin(checkout, ['merge-base', '--is-ancestor', commit, main]);
       return `${remote}/main has this commit, and a landing's check passed them there`;
     } catch {
@@ -530,7 +610,7 @@ export async function onMikesMain(checkout: string, commit: string, opts: { file
 // it as the new release's checkout, so the release after this one still
 // follows Mike's checkout rather than this clone (which would only ever
 // fetch itself and report "up to date" for good).
-export function backendLogPath(home: string): string {
+function backendLogPath(home: string): string {
   return path.join(updateDir(home), 'backend.log');
 }
 
@@ -538,7 +618,7 @@ export function backendLogPath(home: string): string {
 // backend it writes to (docs/setup-and-updates.md section 2.3). The script
 // compares what changed itself, so running it for every new commit of main
 // is cheap when convex/ and web/ are as they were.
-export function runBackendDeploy(repoDir: string, runnerDir: string, home: string, commit: string, logFile: string): Promise<{ ok: boolean; error?: string }> {
+function runBackendDeploy(repoDir: string, runnerDir: string, home: string, commit: string, logFile: string): Promise<BackendResult> {
   return new Promise((resolve) => {
     const script = path.join(runnerDir, 'scripts', 'deploy-backend.mjs');
     // A main from before the script existed has nothing to deploy this way.
@@ -571,15 +651,17 @@ export function runBackendDeploy(repoDir: string, runnerDir: string, home: strin
         // nothing written
       }
       const last = text.trim().split('\n').filter(Boolean).at(-1) ?? (signal ? `stopped by ${signal}` : `exit ${code}`);
-      resolve({ ok: false, error: last.slice(0, 300) });
+      resolve({ ok: false, error: last.slice(0, 300), retryable: code === BACKFILL_STATUS_EXIT });
     });
   });
 }
 
-export function runDeploy(runnerDir: string, home: string, logFile: string, follow: string, opts: { skipChecks?: boolean } = {}): Promise<DeployResult> {
+export function runDeploy(runnerDir: string, home: string, logFile: string, follow: string, opts: { skipChecks?: boolean; from?: string } = {}): Promise<DeployResult> {
   return new Promise((resolve) => {
     const env: Record<string, string | undefined> = {};
     for (const [k, v] of Object.entries(process.env)) if (!/^THREADB(EAR|ARE)_/.test(k)) env[k] = v;
+    env.THREADBEAR_DEPLOY_UPDATER = '1';
+    if (opts.from) env.THREADBEAR_DEPLOY_FROM = opts.from;
     let fd: number;
     try {
       fd = fs.openSync(logFile, 'w');
@@ -621,6 +703,7 @@ export class RunnerUpdater {
   // tried once per commit, and why it failed.
   private backendTried?: string;
   private backendFailed?: string;
+  private backfillReads?: { commit: string; tries: number };
   private deps: UpdateDeps;
   private timer?: TimerHandle;
   private state: UpdateState = 'off';
@@ -644,12 +727,16 @@ export class RunnerUpdater {
   private releaseBuilt?: string;
   // The tree whose builds the Mac slept through (or no check host could
   // check), and how many in a row.
-  private slept?: { tree: string; tries: number };
+  // hostsSince: when a try at this tree first found no check host to run
+  // its checks; from then on, sleeps included, it waits as long as a sick
+  // machine would (MACHINE_WAIT_MS), as a host can be away for a while.
+  private slept?: { tree: string; tries: number; hostsSince?: number };
   private busy = false;
   private stopped = false;
   private unwatch?: () => void;
   private soonTimer?: TimerHandle;
   private again = false;
+  private heldUnvouched?: string;
 
   constructor(deps: UpdateDeps) {
     this.deps = deps;
@@ -723,6 +810,10 @@ export class RunnerUpdater {
     if (this.launcherKey) out.launcherKey = this.launcherKey;
     if (this.followsOrigin) out.followsOrigin = true;
     if (this.followProblem) out.followProblem = this.followProblem;
+    const since = this.slept?.hostsSince;
+    if (this.state === 'idle' && since !== undefined) {
+      out.hostWait = { since: new Date(since).toISOString(), until: new Date(since + MACHINE_WAIT_MS).toISOString(), hosts: checkHostNames(this.deps.home) };
+    }
     if (this.state !== 'off') out.logFile = updateLogPath(this.deps.home);
     return out;
   }
@@ -766,6 +857,9 @@ export class RunnerUpdater {
     const wasFailed = this.state === 'failed';
     this.state = 'checking';
     try {
+      // The staged release has already passed its checks. Asking for its
+      // restart needn't wait for Git or a newer backend deploy to succeed.
+      if (this.recoverActivation(release.id) === 'requested') return { action: 'nothing', why: 'restart requested for an already staged release' };
       const dir = path.join(updateDir(home), 'src');
       this.followsOrigin = this.deps.followsOrigin?.() ?? false;
       const origin = this.followsOrigin ? await (this.deps.fetchOrigin ?? fetchAndFollowOrigin)(release.checkout) : undefined;
@@ -781,7 +875,75 @@ export class RunnerUpdater {
         this.state = wasFailed ? 'failed' : 'idle';
         return { action: 'nothing', why: 'no origin/main to build yet' };
       }
-      const main = await (this.deps.sync ?? syncClone)(release.checkout, release.prefix, dir, origin?.ref);
+      // Provenance gate (main-vouch.ts): when following local main, or when a
+      // followOrigin fetch failed and fell back to the local remote-tracking ref,
+      // stop BEFORE syncClone, backend deploy or runner build if the ref moved to
+      // an unvouched commit during a restricted-thread window. Pin syncClone to
+      // the exact verified commit SHA so a concurrent ref flip cannot slip past.
+      const needsGate = this.deps.restrictedExposed && (!origin || origin.problem?.kind === 'fetch');
+      let pinnedRef: string | undefined = origin?.ref;
+      let expectedCommit: string | undefined;
+      if (needsGate) {
+        if (hasMainCheckoutCommondir(release.checkout)) {
+          throw new Error('This update checkout has an unexpected .git/commondir file; remove it before updating.');
+        }
+        const targetRef = origin?.ref ?? 'refs/heads/main';
+        const readHead = this.deps.readMainHead ?? (async (c: string, ref = targetRef) => {
+          const r = await untrustedGit(c, ['rev-parse', '--verify', ref]);
+          return r.ok ? r.stdout.trim() : undefined;
+        });
+        const headCommit = await readHead(release.checkout, targetRef);
+        if (this.stopped) return undefined;
+        if (!headCommit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headCommit)) {
+          this.state = 'failed';
+          this.reason = `couldn't read ${targetRef} in ${release.checkout} to check update provenance`;
+          this.deps.onChange?.();
+          return { action: 'nothing', why: `could not read ${targetRef}` };
+        }
+        const nowMs = this.deps.clock.now();
+        const trusted = headCommit === release.commit || isMainVouched(home, release.checkout, headCommit);
+        if (!trusted) {
+          const lastAt = lastTrustedMainAt(home, release.checkout);
+          const exposed =
+            isHeldUnvouched(home, release.checkout, headCommit) ||
+            mainRefChangedInWindow(release.checkout, this.deps.restrictedExposed!, {
+              platform: this.deps.platform,
+              ref: targetRef,
+              hasAnyWindow: () => (lastAt !== undefined ? (this.deps.restrictedOverlaps?.(lastAt, nowMs) ?? this.deps.restrictedSince?.(lastAt) ?? true) : (this.deps.restrictedSince?.(0) ?? true)),
+            }) ||
+            (lastAt !== undefined && Boolean(this.deps.restrictedOverlaps?.(lastAt, nowMs)));
+          if (exposed) {
+            markHeldUnvouched(home, release.checkout, headCommit);
+            const short = headCommit.slice(0, 9);
+            this.checkedAt = new Date(nowMs).toISOString();
+            this.commit = headCommit;
+            this.state = 'failed';
+            this.reason = `main moved to ${short} while a thread below Full access was running, without tb land. Run "tb updates approve ${short}" from a terminal if you moved main yourself.`;
+            if (this.heldUnvouched !== headCommit) {
+              this.heldUnvouched = headCommit;
+              log.warn('paused automatic self-update: main moved during a restricted thread window without tb land', { commit: short, ref: targetRef });
+              this.deps.notice('warning', `Paused automatic self-update at ${short}: main moved while a thread below Full access was running, without tb land. If you moved main yourself, run \`tb updates approve ${short}\` from a terminal.`);
+            }
+            this.deps.onChange?.();
+            return { action: 'nothing', why: 'main moved while a thread below Full access was running' };
+          }
+        }
+        this.heldUnvouched = undefined;
+        clearHeldUnvouched(home, release.checkout);
+        markTrustedMain(home, release.checkout, nowMs);
+        pinnedRef = headCommit;
+        expectedCommit = headCommit;
+      }
+      const main = await (this.deps.sync ?? syncClone)(release.checkout, release.prefix, dir, pinnedRef);
+      if (expectedCommit && main.commit !== expectedCommit) {
+        this.state = 'failed';
+        this.reason = `main changed from ${expectedCommit.slice(0, 9)} to ${main.commit.slice(0, 9)} while syncing; waiting for the next check`;
+        this.deps.onChange?.();
+        return { action: 'nothing', why: 'main changed during syncClone' };
+      }
+      if (origin && origin.problem?.kind !== 'fetch') {
+        recordLandedMain(home, release.checkout, main.commit, 'land');
+      }
       this.syncFailingSince = undefined;
       this.checkedAt = new Date(this.deps.clock.now()).toISOString();
       this.commit = main.commit;
@@ -796,6 +958,15 @@ export class RunnerUpdater {
         this.backendTried = main.commit;
         const b = await (this.deps.deployBackend ?? runBackendDeploy)(dir, path.join(dir, release.prefix), home, main.commit, backendLogPath(home));
         if (this.stopped) return undefined;
+        const tries = b.retryable ? (this.backfillReads?.commit === main.commit ? this.backfillReads.tries : 0) + 1 : 0;
+        this.backfillReads = tries ? { commit: main.commit, tries } : undefined;
+        if (tries && tries < 3) {
+          log.warn('could not check backfills, trying again at the next update', { commit: main.short, error: b.error, tries });
+          this.backendTried = undefined;
+          this.state = 'failed';
+          this.reason = `${b.error ?? 'Could not check backfills.'} Retrying at the next check.`;
+          return { action: 'nothing', why: 'retrying the backfill check later' };
+        }
         this.backendFailed = b.ok ? undefined : (b.error ?? 'unknown error');
         if (!b.ok) {
           // A stepping-stone deploy left live (deploy-backend.mjs: its backfill
@@ -825,12 +996,14 @@ export class RunnerUpdater {
       // The machine's fault, and the machine has recovered: not a failure of
       // this tree any more. The same tree only, as a new one is built anyway.
       const recovered = Boolean(file?.failed?.machine && failedAlready(file.failed, main) && !this.troubleNow());
+      const current = currentLink(home);
+      const pending = this.deps.pendingRestart();
       const decision = decideUpdate({
         mainTree: main.tree,
         mainBuildTree: main.buildTree,
         running,
-        current: currentLink(home),
-        pendingRestart: this.deps.pendingRestart(),
+        current,
+        pendingRestart: Boolean(pending),
         failed: recovered ? undefined : file?.failed,
         crashedTrees: this.crashedTrees(dir, release.prefix, treeOf),
       });
@@ -839,6 +1012,10 @@ export class RunnerUpdater {
         if (decision.why === 'up to date with main') this.through(main.commit);
         // A failure stays on show until main moves on from it.
         this.state = wasFailed && failedAlready(file?.failed, main) ? 'failed' : 'idle';
+        if (this.releaseBuilt && current === this.releaseBuilt && pending?.release === current) {
+          this.state = 'waiting';
+          this.reason = undefined;
+        }
         if (!recovered && file?.failed?.machine && failedAlready(file.failed, main) && this.deps.clock.now() - Date.parse(file.failed.at) >= MACHINE_WAIT_MS) this.machineWaitOver(file.failed, main);
         return decision;
       }
@@ -854,16 +1031,29 @@ export class RunnerUpdater {
       log.info('building a release of main', { commit: main.short, subject: main.subject, ...(passed ? { checksLeftOut: passed } : {}) });
       await Promise.resolve().then(() => this.deps.beforeBuild?.()).catch((e: unknown) => log.warn('could not free disk before the build', { error: String(e) }));
       if (this.stopped) return decision;
-      let result = await (this.deps.deploy ?? runDeploy)(path.join(dir, release.prefix), home, updateLogPath(home), release.checkout, { skipChecks: Boolean(passed) });
+      let result = await (this.deps.deploy ?? runDeploy)(path.join(dir, release.prefix), home, updateLogPath(home), release.checkout, { skipChecks: Boolean(passed), from: release.id });
       if (this.stopped) return decision;
       // Counted per build tree, as failedAlready keys a failure, so a commit
       // that only fixes a test starts its own count (Codex, 9 Nov).
       const builds = main.buildTree ?? main.tree;
-      const tries = !result.ok && (result.slept || result.unavailable) ? (this.slept?.tree === builds ? this.slept.tries : 0) + 1 : 0;
-      this.slept = tries ? { tree: builds, tries } : undefined;
+      const now = this.deps.clock.now();
+      const before = this.slept?.tree === builds ? this.slept : undefined;
+      const tries = !result.ok && (result.slept || result.unavailable) ? (before?.tries ?? 0) + 1 : 0;
+      const hostsSince = !result.ok && result.unavailable ? (before?.hostsSince ?? now) : before?.hostsSince;
+      // Another transient failure (a deploy already running) says nothing
+      // either way, so the count and the wait carry on past it (Gemini's
+      // review, 21 Dec 2026). Anything else starts afresh.
+      const neither = !result.ok && result.transient && !result.slept && !result.unavailable;
+      if (!neither) this.slept = tries ? { tree: builds, tries, ...(hostsSince !== undefined ? { hostsSince } : {}) } : undefined;
+      const hostsAway = tries > 0 && hostsSince !== undefined && now - hostsSince < MACHINE_WAIT_MS;
       if (!result.ok) {
-        if (result.transient && tries < MAX_SLEPT_TRIES) {
-          log.info('could not build main now; trying again later', { error: result.error, ...(tries ? { sleptTries: tries } : {}) });
+        const activation = this.recoverActivation(release.id);
+        if (activation) {
+          if (activation === 'staged') this.state = this.deps.pendingRestart() ? 'waiting' : 'idle';
+          return decision;
+        }
+        if (result.transient && (tries < MAX_SLEPT_TRIES || hostsAway)) {
+          log.info('could not build main now; trying again later', { error: result.error, ...(tries ? { sleptTries: tries } : {}), ...(hostsSince !== undefined ? { noCheckHostSince: new Date(hostsSince).toISOString() } : {}) });
           this.state = 'idle';
           return decision;
         }
@@ -889,8 +1079,8 @@ export class RunnerUpdater {
           ? `${result.error} (this machine ${trouble} in all ${machineTries} tries at this commit, so this may be a real failure)`
           : !tries
           ? result.error
-          : !result.ok && result.unavailable
-            ? `${result.error} (no check host could run the checks in all ${tries} tries at this commit)`
+          : hostsSince !== undefined
+            ? `${result.error} (no check host could run the checks in ${tries} tries over ${hours(now - (hostsSince ?? now))} at this commit)`
             : `${result.error} (the Mac slept through all ${tries} tries at this commit, so this may be a real failure)`;
         result = { ...result, error };
         this.state = 'failed';
@@ -903,11 +1093,7 @@ export class RunnerUpdater {
         );
         return decision;
       }
-      this.releaseBuilt = result.id;
-      this.state = 'waiting';
-      this.through(main.commit);
-      const res = this.deps.restart({ release: result.id, reason: `Updating to main at ${main.short}: ${main.subject}`, backgroundWaitMs: BACKGROUND_WAIT_MS });
-      log.info('release of main built; restart asked for', { release: result.id, commit: main.short, waitingFor: res.waitingFor });
+      this.restartOnto(result.id, main.commit, `Updating to main at ${main.short}: ${main.subject}`);
       return decision;
     } catch (e) {
       // Git trouble in the clone, say: logged, and tried again next time.
@@ -925,6 +1111,64 @@ export class RunnerUpdater {
       this.busy = false;
       this.deps.onChange?.();
     }
+  }
+
+  // A switched link alone can be a manual deploy with --no-restart. The
+  // deploy script records the automatic activation before changing the
+  // link, so even a kill between the link and state writes is recoverable.
+  private recoverActivation(running: string): 'staged' | 'requested' | undefined {
+    const { home } = this.deps;
+    const current = currentLink(home);
+    if (!current) return undefined;
+    const state = readState(home);
+    const staged = state?.stagedUpdate;
+    if (!state || staged?.release !== current || state.rolledBack?.from === current) return undefined;
+    const deployPid = readJsonSync<number>(path.join(home, 'runner', 'deploy.lock', 'pid'));
+    const deployAlive = Boolean(deployPid && Number.isInteger(deployPid) && deployPid > 0 && pidExists(deployPid));
+
+    // If the supervisor already booted the switched release before the old
+    // runner finished recording activation (launch.mjs sets state.current =
+    // current, leaving previous and activated stale), repair the bookkeeping
+    // here so a later rollback still goes back to staged.from.
+    if (current === running) {
+      if (deployAlive || state.activated?.release === running || !staged.from || staged.from === running) return undefined;
+      const next = { ...state, current: running, previous: staged.from, activated: { release: running, at: staged.at } };
+      atomicWriteFileSync(statePath(home), JSON.stringify(next, null, 2) + '\n');
+      return undefined;
+    }
+
+    if (staged.from !== running) return undefined;
+    const release = readRelease(path.join(home, 'runner', 'releases', current));
+    if (release?.id !== current || typeof release.commit !== 'string' || !releaseExists(home, current)) return undefined;
+
+    // A pending restart may have been explicitly cancelled. If the link
+    // could not be reverted, still honour the cancellation.
+    if (this.releaseBuilt === current) return 'staged';
+    if (deployAlive) return 'staged';
+    if (state.current !== current || state.activated?.release !== current) {
+      // The deploy reached the link swap but not the state write. Keep the
+      // running release as the one to go back to, as activate would have.
+      const next = { ...state, current, previous: running, activated: { release: current, at: staged.at } };
+      atomicWriteFileSync(statePath(home), JSON.stringify(next, null, 2) + '\n');
+    }
+    const pending = this.deps.pendingRestart();
+    if (pending?.release) {
+      if (pending.release === current) this.releaseBuilt = current;
+      return 'staged';
+    }
+    this.restartOnto(current, release.commit, `Finishing an interrupted update to ${current}`);
+    return 'requested';
+  }
+
+  private restartOnto(release: string, commit: string, reason: string): void {
+    this.state = 'waiting';
+    this.reason = undefined;
+    this.through(commit);
+    // The restarter merges a request made while the build was running.
+    // It needs the release to restore current if that restart is cancelled.
+    const res = this.deps.restart({ release, reason, backgroundWaitMs: BACKGROUND_WAIT_MS });
+    if (res.scheduled) this.releaseBuilt = release;
+    this.deps.log.info('release of main built; restart asked for', { release, commit, waitingFor: res.waitingFor });
   }
 
   // Still sick after MACHINE_WAIT_MS: a failure like any other from here on.
@@ -1087,7 +1331,7 @@ export function launchAgentBehind(
 // The launcher app this runner runs under, from the process tree: the
 // runner's parent is launch.mjs and launch.mjs's parent is the app's
 // executable. Undefined when it's anything else (node, a test, a shell).
-export function launcherAppAbove(): string | undefined {
+function launcherAppAbove(): string | undefined {
   const ps = (field: string, pid: number) => spawnSync('ps', ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim() ?? '';
   const grandparent = Number(ps('ppid', process.ppid));
   if (!grandparent || grandparent <= 1) return undefined;

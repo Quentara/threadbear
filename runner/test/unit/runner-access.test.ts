@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { convexPoster, forbiddenText } from '../../src/sync.ts';
-import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, isIsoTime, mayCall, mayClaim, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, ownsCard, sameKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
+import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, isIsoTime, mayCall, mayClaim, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, sameKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
 
 const OWNER_KEY = 'owner-key-of-the-deployment';
 const LAPTOP = 'laptop000001';
@@ -36,6 +36,11 @@ test('while RUNNER_KEY is rotated, RUNNER_KEY_NEXT is the owner too', () => {
 
 test('a revoked runner key fails', () => {
   assert.equal(callerFrom('tbr_mac-mini', OWNER_KEY, { runnerId: MINI, revokedAt: 1 }), null);
+});
+
+test('only the deployment owner can manage a hosted artifact', () => {
+  assert.equal(mayCall(owner, 'manageArtifact'), true);
+  assert.equal(mayCall(mini, 'manageArtifact'), false);
 });
 
 test('keys are compared whole', () => {
@@ -114,13 +119,6 @@ test("Mac mini's key can't pair a phone, manage keys or read the other runners' 
   assert.equal(mayCall(mini, 'somethingNew'), false);
 });
 
-test('pocket cards: a runner key has only the ones its runner filed', () => {
-  assert.equal(ownsCard(mini, { runnerId: MINI }), true);
-  assert.equal(ownsCard(mini, { runnerId: LAPTOP }), false);
-  assert.equal(ownsCard(mini, {}), false);
-  assert.equal(ownsCard(owner, {}), true);
-});
-
 test('the owner key can do everything', () => {
   for (const fn of Object.keys(ACCESS)) assert.equal(mayCall(owner, fn), true, fn);
   assert.equal(actsAs(owner, LAPTOP), true);
@@ -134,8 +132,8 @@ test('the owner key can do everything', () => {
 // boxes:exchange is a box's first call: it has a boot token, not a key.
 const KEYLESS = ['exchange'];
 
-test('every function in convex/sync.ts, relay.ts, moves.ts, boxes.ts and boxService.ts is sorted, and asks the gate under its own name', () => {
-  const src = ['sync.ts', 'relay.ts', 'moves.ts', 'boxes.ts', 'boxService.ts'].map((f) => fs.readFileSync(path.join(import.meta.dirname, '../../../convex', f), 'utf8')).join('\n');
+test('every function in convex/sync.ts, relay.ts, moves.ts, boxes.ts, boxService.ts and archive.ts is sorted, and asks the gate under its own name', () => {
+  const src = ['sync.ts', 'relay.ts', 'moves.ts', 'boxes.ts', 'boxService.ts', 'archive.ts'].map((f) => fs.readFileSync(path.join(import.meta.dirname, '../../../convex', f), 'utf8')).join('\n');
   const exported = [...src.matchAll(/^export const (\w+) = (?:mutation|query|action)\(/gm)].map((m) => m[1]!);
   assert.ok(exported.length > 40, 'found the functions');
   assert.deepEqual([...exported].sort(), [...Object.keys(ACCESS), ...KEYLESS].sort());
@@ -144,7 +142,7 @@ test('every function in convex/sync.ts, relay.ts, moves.ts, boxes.ts and boxServ
   for (const name of exported) {
     if (KEYLESS.includes(name)) continue;
     const body = parts.find((p) => p.startsWith(`export const ${name} =`))!;
-    // An action has no database, so it asks the gate through a query (boxes.ts actionAuth).
+    // An action has no database, so it asks the gate through a query (lib.ts actionAuth).
     // An options argument may follow (a box's housekeeping, lib.ts runnerAuth).
     assert.match(body, new RegExp(`(runnerAuth|actionAuth)\\(ctx, key, '${name}'(, \\{[^}]*\\})?\\)`), `${name} asks runnerAuth as '${name}'`);
     assert.doesNotMatch(body, /checkRunnerKey/, `${name} doesn't use the old check`);
@@ -229,7 +227,7 @@ test('a box key calls only what running its one thread needs', () => {
     assert.equal(mayCall(box, fn), true, fn);
   }
   for (const fn of Object.keys(ACCESS).filter((f) => !BOX_CALLS.has(f))) assert.equal(mayCall(box, fn), false, fn);
-  for (const fn of ['saveSchedule', 'savePocketCard', 'setAccounts', 'sharedUsage', 'pools', 'memorySince', 'offerMemory', 'setPresence', 'prune', 'setProjects', 'issueToken', 'queueCommand', 'startMove', 'setCloudToken', 'mintBootToken']) assert.equal(mayCall(box, fn), false, fn);
+  for (const fn of ['saveSchedule', 'setAccounts', 'sharedUsage', 'pools', 'memorySince', 'offerMemory', 'setPresence', 'prune', 'setProjects', 'issueToken', 'queueCommand', 'startMove', 'setCloudToken', 'mintBootToken']) assert.equal(mayCall(box, fn), false, fn);
   assert.equal(mayCall(box, 'somethingNew'), false);
 });
 
@@ -264,10 +262,9 @@ test("a box key takes its own thread's commands and its runner's, never another 
   assert.equal(mayFinish(box, { runnerId: BOX_RUNNER, threadId: 'T2' }), false);
   assert.equal(actsAs(box, BOX_RUNNER), true);
   assert.equal(actsAs(box, MINI), false);
-  // Its own uploads only; no Pocket cards at all.
+  // Its own uploads only.
   assert.equal(mayUseStorage(box, BOX_RUNNER), true);
   assert.equal(mayUseStorage(box, MINI), false);
-  assert.equal(ownsCard(box, { runnerId: BOX_RUNNER }), false);
 });
 
 test("the protocol lists what a box key may call", () => {

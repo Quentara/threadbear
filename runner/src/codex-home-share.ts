@@ -57,20 +57,83 @@ export function sameHome(a: string, b: string): boolean {
   return realOr(a) === realOr(b);
 }
 
+// Windows needs 'junction' for directory links so unprivileged accounts
+// without Developer Mode can still share ~/.codex/skills/.
+export function symlinkTypeFor(target: string, platform: NodeJS.Platform = process.platform): fs.symlink.Type | undefined {
+  if (platform !== 'win32') return undefined;
+  try {
+    return fs.statSync(target).isDirectory() ? 'junction' : 'file';
+  } catch {
+    return undefined;
+  }
+}
+
+// What a Windows link target names, written plainly: a verbatim prefix
+// (\\?\ or \??\, any case) taken off a drive path or a UNC share, or
+// undefined for anything else, which is inside nothing. Taking the prefix off
+// \\?\Volume{...}\x, \\?\GLOBALROOT\..., \\?\C:x or a lower-case
+// \\?\unc\ left a relative path that resolved under the link's own folder,
+// and a UNC path with no share ("\\?\UNC\C:\", "//C:/", "\\/foo",
+// "\\host\") resolves onto the drive or share it's read from, so they'd
+// all have been inside it (cross-lab review, 4 Dec). A verbatim path isn't
+// tidied by Windows ("..", "." and "/" are names there), so one holding them
+// is refused rather than resolved as if it were; and "\\host\\share" has
+// an empty share, though Node reads it as "\\host\share".
+function plainWinPath(s: string): string | undefined {
+  const verbatim = /^(?:\\\\\?|\\\?\?)\\/.exec(s);
+  if (verbatim) {
+    const rest = s.slice(verbatim[0].length);
+    if (/\/|\\\\|(?:^|\\)\.{1,2}(?:\\|$)/.test(rest)) return undefined;
+    if (/^unc\\/i.test(rest)) s = `\\\\${rest.slice(4)}`;
+    else if (/^[a-z]:\\/i.test(rest)) return rest;
+    else return undefined;
+  }
+  if (/^[\\/]{2}/.test(s) && !/^[\\/]{2}[^\\/]+[\\/][^\\/]/.test(s)) return undefined;
+  // "C:foo" is from that drive's own working folder, which this process
+  // can't know: not from the link's folder (cross-lab review, 4 Dec).
+  if (/^[a-z]:(?![\\/])/i.test(s)) return undefined;
+  return s;
+}
+
+function canonicalLinkPath(value: string, base: string | undefined, p: typeof path): string | undefined {
+  if (p !== path.win32) return base === undefined ? p.resolve(value) : p.resolve(base, value);
+  const clean = plainWinPath(value);
+  // The link's own folder can be verbatim too (cross-lab review, 4 Dec).
+  const from = base === undefined ? undefined : plainWinPath(base);
+  if (clean === undefined || (base !== undefined && from === undefined)) return undefined;
+  return (from === undefined ? p.resolve(clean) : p.resolve(from, clean)).toLowerCase();
+}
+
+// Normalizes link targets before comparing: on Windows, fs.readlinkSync on a
+// directory junction can carry a \\?\ or \??\ prefix and a trailing backslash.
+export function sameLinkTarget(linkPath: string, got: string, want: string, p: typeof path = path): boolean {
+  const target = canonicalLinkPath(got, p.dirname(linkPath), p);
+  return target !== undefined && target === canonicalLinkPath(want, undefined, p);
+}
+
+// Strictly under `dir`. A root ("/", "C:\\") already ends in a separator, so
+// adding one more matched nothing (path-inside-property.test.ts).
+export function linkTargetInside(linkPath: string, got: string, dir: string, p: typeof path = path): boolean {
+  const target = canonicalLinkPath(got, p.dirname(linkPath), p);
+  const top = canonicalLinkPath(dir, undefined, p);
+  if (target === undefined || top === undefined) return false;
+  return target !== top && target.startsWith(top.endsWith(p.sep) ? top : top + p.sep);
+}
+
 // Points `link` at `target`, never over a real file someone made. A link
 // that leads nowhere (its target moved) is repointed.
 function linkTo(target: string, link: string, report: ShareReport): void {
   if (!exists(target)) {
     // Gone from the main home: so is the login's link to it, rather than
     // left leading nowhere (memory-sync.ts would keep it for good).
-    if (isLink(link) && fs.readlinkSync(link) === target) {
+    if (isLink(link) && sameLinkTarget(link, fs.readlinkSync(link), target)) {
       fs.unlinkSync(link);
       report.changes.push(`removed ${link} (${target} is gone)`);
     }
     return;
   }
   if (isLink(link)) {
-    if (fs.readlinkSync(link) === target) return;
+    if (sameLinkTarget(link, fs.readlinkSync(link), target)) return;
     if (exists(link)) {
       report.skipped.push(`${link} points somewhere else`);
       return;
@@ -81,7 +144,7 @@ function linkTo(target: string, link: string, report: ShareReport): void {
     return;
   }
   try {
-    fs.symlinkSync(target, link);
+    fs.symlinkSync(target, link, symlinkTypeFor(target));
     report.changes.push(`linked ${link} -> ${target}`);
   } catch (e) {
     // Windows without the right to make links, say.
@@ -107,7 +170,7 @@ function shareConfig(mainDir: string, loginDir: string, report: ShareReport, sta
   // The main home keeping its tokens in the Keychain would send the login
   // there too, away from its own auth.json.
   if (store !== 'file') {
-    if (isLink(link) && fs.readlinkSync(link) === target) {
+    if (isLink(link) && sameLinkTarget(link, fs.readlinkSync(link), target)) {
       fs.unlinkSync(link);
       report.changes.push(`removed ${link}: ${target} now keeps its sign-in in the ${store} store`);
       return;
@@ -191,7 +254,7 @@ function shareSkills(mainDir: string, loginDir: string, report: ShareReport): vo
   for (const name of names.sort()) if (!name.startsWith('.')) linkTo(path.join(from, name), path.join(to, name), report);
   for (const name of fs.readdirSync(to)) {
     const p = path.join(to, name);
-    if (isLink(p) && !exists(p) && fs.readlinkSync(p).startsWith(from + path.sep)) {
+    if (isLink(p) && !exists(p) && linkTargetInside(p, fs.readlinkSync(p), from)) {
       fs.unlinkSync(p);
       report.changes.push(`removed ${p} (its skill was deleted)`);
     }
@@ -247,4 +310,36 @@ export function hookTrust(hooks: MainHook[], mainDir: string, loginDir: string):
     state[`${loginKey}:${h.key.slice(prefix.length)}`] = h.enabled === false ? { trusted_hash: h.currentHash, enabled: false } : { trusted_hash: h.currentHash };
   }
   return Object.keys(state).length ? { 'hooks.state': state } : {};
+}
+
+// A plugin's own CODEX_HOME holding a second copy of the login. An old Codex
+// Security plugin made <home>/state/plugins/codex-security/codex-home with
+// auth.json hard-linked or copied from the login's (in ~/.codex on 10 Nov
+// 2026 and in codex-1 on 30 Nov). A refresh token works once: when either
+// copy refreshes, the other is left holding a used one, and Codex 0.178+
+// won't save over a hard-linked file at all. ~/.codex got "refresh token was
+// already used" on 30 Nov and couldn't save a sign-in on 17 Dec. Today's
+// plugin doesn't use that file, so any such name is removed (the login's own
+// auth.json keeps its data). Only names are looked at, never the contents.
+export function dropPluginLoginCopies(home: string): string[] {
+  const removed: string[] = [];
+  const plugins = path.join(home, 'state', 'plugins');
+  let names: string[];
+  try {
+    names = fs.readdirSync(plugins);
+  } catch {
+    return removed;
+  }
+  for (const name of names) {
+    const copy = path.join(plugins, name, 'codex-home', 'auth.json');
+    const st = fs.lstatSync(copy, { throwIfNoEntry: false });
+    if (!st || st.isDirectory()) continue;
+    try {
+      fs.unlinkSync(copy);
+      removed.push(copy);
+    } catch {
+      // Gone already (another process), or not ours to remove: left.
+    }
+  }
+  return removed;
 }

@@ -12,8 +12,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Account } from '../../src/protocol.ts';
 import type { Logger } from '../../src/log.ts';
-import { TOKEN_FILE, onYearToken } from '../../src/year-token.ts';
+import { TOKEN_FILE, onYearToken, useYearTokenHome } from '../../src/year-token.ts';
 import { boxOrigin, repoOf, runTokenHelper, VirtualRunners, type VirtualRunnerDeps } from '../../src/virtual-runners.ts';
+
+useYearTokenHome({ home: tmp('tb-virtual-home-') });
 
 const TOKEN = `sk-ant-oat01-${'Ab1_-'.repeat(19)}xyz`;
 
@@ -117,6 +119,13 @@ test("a folder that isn't a repo, or has no origin, is refused saying why", asyn
   const dir = tmp('tb-vr-noorigin-');
   execFileSync('git', ['init', '-q', dir]);
   await assert.rejects(repoOf(dir), /has no origin/);
+});
+
+test('a repo git refuses says git\'s own reason instead of claiming it is not a repo', async () => {
+  const dir = tmp('tb-vr-refused-');
+  execFileSync('git', ['init', '-q', dir]);
+  execFileSync('git', ['-C', dir, 'config', 'pager.log', 'less']);
+  await assert.rejects(repoOf(dir), (e: Error) => /pager\.log/.test(e.message) && !/isn't in a git repo/.test(e.message));
 });
 
 test('starting a thread: boxes:startThread with the repo, the login by email and the first message; listed at once as starting', async () => {

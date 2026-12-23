@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { RunnerClient } from '../../src/client.ts';
-import { RpcError } from '../../src/protocol.ts';
+import { CARRY_ON_MOVING, ErrorCode, RpcError } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { patiently } from '../helpers/patience.ts';
@@ -668,6 +668,7 @@ test('clis.* call CliUpdates and return at once; without it they are -32601; cli
   c.onNotification((method, params) => got.push({ method, params }));
   const hello = await c.call('hello', { client: 'test', version: '1' });
   assert.equal(hello.clis[0].installedVersion, '0.164.0');
+  assert.deepEqual(await c.call('accounts.refreshModels'), {});
   assert.deepEqual(await c.call('clis.list'), { clis: status });
   await c.call('clis.check', {});
   await c.call('clis.check', { provider: 'claude' });
@@ -754,6 +755,8 @@ test('every request about a thread reaches the draining runner that has it', asy
   }
   // Only this connection's own subscription list; nothing to pass on.
   named.delete('threads.unsubscribe');
+  // Refused until the thread has moved, below.
+  named.delete('threads.carryOn');
   assert.ok(named.has('patches.trust') && named.has('actions.run'), [...named].join(', '));
   const calls: string[] = [];
   const remote = { owns: (id: string) => id === 'away-3', call: async (_id: string, method: string) => { calls.push(method); return {}; }, summaries: () => [], search: async () => [] };
@@ -764,6 +767,11 @@ test('every request about a thread reaches the draining runner that has it', asy
     await c.call('hello', { client: 'threadbear-mac' });
     for (const method of named) await c.call(method, { threadId: 'away-3' }).catch((e) => assert.fail(`${method}: ${e.message}`));
     assert.deepEqual(calls.sort(), [...named].sort());
+    // Starting a follow-up in a new thread waits for the thread to move
+    // (round-two review): the draining runner makes no threads.
+    calls.length = 0;
+    await assert.rejects(c.call('threads.carryOn', { threadId: 'away-3', index: 0, text: 'Ship it' }), (e: { code: number; message: string }) => e.code === ErrorCode.busy && e.message === CARRY_ON_MOVING);
+    assert.deepEqual(calls, []);
   } finally {
     c.close();
     await server.close();
@@ -975,4 +983,95 @@ test("files.read for another runner goes to the relay, and without one it's refu
   try {
     await assert.rejects(d.call('files.read', { path: '/Users/b/inbox/p.png', runnerId: 'mac-mini' }), (e: { message: string }) => /kept there for now/.test(e.message));
   } finally { d.close(); await without.server.close(); }
+});
+
+// Daybreak finding 224 (Codex's review): a thread's create on another runner
+// goes named as that thread's words, so that runner holds its first message
+// to the new thread's own mode (sync.ts); Mike's own goes as he wrote it.
+test("threads.create for another runner names the thread that asked first, and Mike's goes as written", async () => {
+  const made: { text?: unknown; outside?: unknown; startedBy?: { threadId?: unknown } }[] = [];
+  const relay = {
+    owns: () => false,
+    call: async () => ({}),
+    create: async (_runnerId: string, p: { text?: unknown }) => {
+      made.push(p);
+      return { thread: { id: `far-${made.length}` } };
+    },
+    listFolder: async () => ({}),
+    logins: async () => ({}),
+    readFile: async () => ({}),
+  };
+  const withRelay = await serve({ relay });
+  const c = await RunnerClient.connect(withRelay.url, TOKEN);
+  try {
+    await c.call('threads.create', { text: 'Push the tag', runnerId: 'mac-mini', permissionMode: 'ask', startedBy: { kind: 'thread', label: 'Agent', threadId: 'abc123' }, creatorMode: 'ask' });
+    await c.call('threads.create', { text: 'My own', runnerId: 'mac-mini' });
+    assert.equal(made[0]!.text, '[Sent by the agent in the thread abc123 on the main Mac]\n\nPush the tag');
+    assert.equal(made[1]!.text, 'My own');
+    // The relay reads who asked from startedBy (relay.ts create), and
+    // Mike's own names nobody.
+    assert.equal(made[0]!.startedBy?.threadId, 'abc123');
+    assert.equal(made[1]!.startedBy, undefined);
+    assert.equal(made[0]!.outside, undefined);
+    // A thread here that outside content holds back: its hold goes too.
+    const held = withRelay.h.runner.create({ text: 'go', cwd: withRelay.h.cfg.defaults.cwd, accountId: 'claude-3', permissionMode: 'ask' }).thread;
+    withRelay.h.runner.threads.get(held.id)!.rec.outside = { source: 'email' } as never;
+    await c.call('threads.create', { text: 'Pass it on', runnerId: 'mac-mini', permissionMode: 'ask', startedBy: { kind: 'thread', label: 'Agent', threadId: held.id }, creatorMode: 'ask' });
+    assert.equal(made[2]!.outside, 'email');
+  } finally { c.close(); await withRelay.server.close(); }
+});
+
+// Finding 226, Codex's review: a send_message forwarded to the primary (a
+// handover) carries its sender's mode, and the primary refuses it if that
+// thread was lowered since, as runner.create does for a creator.
+test('threads.send with a sender lowered since is refused where it is queued', async () => {
+  const { h, server, url } = await serve();
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    const sender = h.runner.create({ text: 'Sender', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+    const receiver = h.runner.create({ text: 'Receiver', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+    const count = () => h.events(receiver.id).filter((e) => e.type === 'user.message').length;
+    const before = count();
+    await c.call('threads.send', { threadId: receiver.id, text: 'still Auto', sender: { threadId: sender.id, mode: 'auto' } });
+    assert.equal(count(), before + 1);
+    h.runner.update({ threadId: sender.id, permissionMode: 'ask' });
+    await assert.rejects(c.call('threads.send', { threadId: receiver.id, text: 'lowered', sender: { threadId: sender.id, mode: 'auto' } }), /less access now/);
+    assert.equal(count(), before + 1, 'not queued');
+    await c.call('threads.send', { threadId: receiver.id, text: 'at Ask', sender: { threadId: sender.id, mode: 'ask' } });
+    assert.equal(count(), before + 2);
+    // On the primary a sender it doesn't know (deleted meanwhile) counts as Ask.
+    h.runner.delete(sender.id);
+    await assert.rejects(c.call('threads.send', { threadId: receiver.id, text: 'gone', sender: { threadId: sender.id, mode: 'auto' } }), /less access now/);
+    // On a draining runner it's the primary's, sending to a thread this one
+    // still has, and was checked there (Gemini's review): not refused for that.
+    const unknown = { threadId: crypto.randomUUID(), mode: 'full' as const };
+    assert.throws(() => h.runner.checkSender(unknown), /less access now/);
+    (h.runner as unknown as { draining?: unknown }).draining = { keep: new Set([receiver.id]) };
+    h.runner.checkSender(unknown);
+    delete (h.runner as unknown as { draining?: unknown }).draining;
+    assert.equal(count(), before + 2);
+    // One another runner knows goes by the mode that runner says.
+    const elsewhere = crypto.randomUUID();
+    h.runner.modeElsewhere = (id) => (id === elsewhere ? 'ask' : undefined);
+    await assert.rejects(c.call('threads.send', { threadId: receiver.id, text: 'lowered there', sender: { threadId: elsewhere, mode: 'auto' } }), /less access now/);
+    assert.equal(count(), before + 2);
+  } finally { c.close(); await server.close(); }
+});
+
+// Finding 226, Gemini's second review: a send the primary passes on (to
+// another Mac, or a draining runner) is checked against its sender first,
+// as neither knows this runner's threads.
+test('threads.send passed on to another Mac is refused here when its sender was lowered', async () => {
+  const relayed: string[] = [];
+  const relay = { owns: (id: string) => id === 'far-thread', call: async (_id: string, method: string) => { relayed.push(method); return { turnId: '' }; } };
+  const { h, server, url } = await serve({ relay } as never);
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    const sender = h.runner.create({ text: 'Sender', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+    await c.call('threads.send', { threadId: 'far-thread', text: 'hi', sender: { threadId: sender.id, mode: 'auto' } });
+    assert.deepEqual(relayed, ['threads.send']);
+    h.runner.update({ threadId: sender.id, permissionMode: 'ask' });
+    await assert.rejects(c.call('threads.send', { threadId: 'far-thread', text: 'lowered', sender: { threadId: sender.id, mode: 'auto' } }), /less access now/);
+    assert.deepEqual(relayed, ['threads.send'], 'not passed on');
+  } finally { c.close(); await server.close(); }
 });

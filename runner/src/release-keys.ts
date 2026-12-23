@@ -103,7 +103,7 @@ export function signerKey(armor: string): string | undefined {
 // those days, never newer than one made after it ran out. A leaked one is
 // revoked the usual way (its own public key in release-keys-revoked), and
 // revoking the authority's key stops every certificate it made.
-export const CERT_TYPE = 'ssh-ed25519-cert-v01@openssh.com';
+const CERT_TYPE = 'ssh-ed25519-cert-v01@openssh.com';
 export const DELEGATE_DAYS = 8;
 
 export type ReleaseCert = { key: string; ca: string; principals: string[]; validAfter: number; validBefore: number; keys?: string };
@@ -238,7 +238,7 @@ export function certVerifyArgs(name: string, date: string | undefined, now = Dat
   if (`${day[1]}-${day[2]}-${day[3]}` > new Date(now).toISOString().slice(0, 10)) return undefined;
   // The UTC day, exactly: with time zones' slack a key could name
   // tomorrow's release today and shut out today's (Codex's review). Mike's
-  // runner signs with the weekly key only when its local day is UTC's.
+  // runner names its releases by UTC's day (tagFor).
   if (new Date(t).toISOString().slice(0, 10) !== `${day[1]}-${day[2]}-${day[3]}`) return undefined;
   const d = new Date(t);
   const p = (n: number) => String(n).padStart(2, '0');

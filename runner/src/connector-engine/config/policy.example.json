@@ -1,0 +1,18 @@
+{
+  "default": "allow",
+  "rules": [
+    { "tool": "*__slack_send_message_draft", "action": "allow" },
+    { "tool": "*__update_label", "action": "allow" },
+    { "tool": "*__*send*", "action": "deny" },
+    { "tool": "*__*schedule_message*", "action": "deny" },
+    { "tool": "*__*reply*", "action": "deny" },
+    { "tool": "*__*forward*", "action": "deny" },
+    { "tool": "*__*post_message*", "action": "deny" },
+    { "tool": "*__*delete*", "action": "deny" },
+    { "tool": "*__*trash*", "action": "deny" },
+    { "tool": "*__*share*", "action": "deny" },
+    { "tool": "*__*permission*", "action": "deny" },
+    { "tool": "*__*invite*", "action": "deny" },
+    { "tool": "gcal__*event*", "ifArgs": ["attendees"], "action": "deny" }
+  ]
+}

@@ -78,18 +78,7 @@ fn testOneItemWithThreePathsKeepsThreeDiffs() {
         "the repeated path replaced its diff"
     );
     assert_eq!(model.item("t:p1").map(|r| r.kind()), Some(RowKind::Diff));
-    // The Edited files card lists and counts all three.
-    let Some(RowContent::Changes(card)) = model.row("cf:t1").map(|r| &r.content) else {
-        panic!("no card")
-    };
-    assert_eq!(card.title(), "Edited 3 files");
-    assert_eq!(
-        card.files.iter().map(|f| f.name()).collect::<Vec<_>>(),
-        ["events.json", "events.html", "styles.css"]
-    );
-    assert_eq!(card.files.last().map(|f| f.added), Some(2));
-    assert_eq!(card.added(), 4);
-    assert_eq!(card.removed(), 1);
+    assert!(model.row("cf:t1").is_none());
 }
 
 #[test]
@@ -1028,13 +1017,6 @@ fn testFileRowsAndTheChangesCardUseTheThreadsFolder() {
         ToolPresentation::file_title(tool).map(|t| t.folder),
         Some("scripts".to_owned())
     );
-    let Some(RowContent::Changes(card)) = model.row("cf:t1").map(|r| &r.content) else {
-        panic!("a card")
-    };
-    assert_eq!(
-        card.files.first().map(|f| f.folder()),
-        Some("scripts".to_owned())
-    );
 }
 
 #[test]
@@ -1736,4 +1718,216 @@ fn testAnUnreadablePayloadIsUnknownWithItsSeq() {
         seq_as_text.payload,
         EventPayload::Error("Something went wrong".to_owned())
     );
+}
+
+#[test]
+fn testApprovalAskReason() {
+    // What made it ask comes from the event's `reason`, trimmed, under the title.
+    let auto = ApprovalRequest::decode(&json!({
+        "approvalId": "ap1", "name": "Bash", "title": "git push --tags",
+        "input": {"command": "git push --tags"}, "options": ["allow", "deny"],
+        "reason": "  Auto mode's safety check couldn't clear this: pushes tags.  "
+    }))
+    .unwrap();
+    assert_eq!(
+        ApprovalText::ask_reason(&auto).as_deref(),
+        Some("Auto mode's safety check couldn't clear this: pushes tags.")
+    );
+    // None said, an empty one, or one that only repeats the title: nothing.
+    let plain = approval_request("Bash", json!({"command": "ls"}));
+    assert_eq!(ApprovalText::ask_reason(&plain), None);
+    let blank = ApprovalRequest::decode(
+        &json!({"approvalId": "a", "name": "Bash", "title": "t", "reason": "  "}),
+    )
+    .unwrap();
+    assert_eq!(blank.reason, None);
+    let same = ApprovalRequest::decode(
+        &json!({"approvalId": "a", "name": "Bash", "title": "Run it", "reason": "Run it"}),
+    )
+    .unwrap();
+    assert_eq!(ApprovalText::ask_reason(&same), None);
+    // A threadbear tool's card says why in its title already (runner_reason).
+    let tb = ApprovalRequest::decode(&json!({"approvalId": "a", "name": "mcp__threadbear__delete_thread", "title": "Delete a thread", "reason": "Threadbear always asks."})).unwrap();
+    assert_eq!(ApprovalText::ask_reason(&tb), None);
+}
+
+#[test]
+fn testApprovalRemoteOnlyNote() {
+    let decode = |v: Value| ApprovalRequest::decode(&v).unwrap();
+    // Named runner notice on a Deny-only Bash card surfaces which Mac can allow it.
+    let named = decode(json!({
+        "approvalId": "ap1",
+        "name": "Bash",
+        "title": "cd /repo && long... It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "cd /repo && long…"},
+        "options": ["deny"],
+        "reason": "Command name is runtime-determined (placeholder argv[0])"
+    }));
+    assert_eq!(
+        ApprovalText::remote_only_note(&named).as_deref(),
+        Some("It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.")
+    );
+    // Generic fallback when the runner had no name.
+    let generic = decode(json!({
+        "approvalId": "ap2",
+        "name": "Edit",
+        "title": "Edit foo.rs. It can't be shown in full here, so it can only be allowed in the Mac app connected straight to its runner.",
+        "input": {"file_path": "foo.rs"},
+        "options": ["deny"]
+    }));
+    assert_eq!(
+        ApprovalText::remote_only_note(&generic).as_deref(),
+        Some("It can't be shown in full here, so it can only be allowed in the Mac app connected straight to its runner.")
+    );
+    // Never shown when Allow or Always allow is offered (cannot be spoofed on approvable cards).
+    let approvable = decode(json!({
+        "approvalId": "ap3",
+        "name": "Bash",
+        "title": "echo hi. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "echo hi"},
+        "options": ["allow", "deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&approvable), None);
+    let always = decode(json!({
+        "approvalId": "ap3b",
+        "name": "Bash",
+        "title": "echo hi. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "echo hi"},
+        "options": ["allowAlways", "deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&always), None);
+    // Threadbear's own tools already display request.title via runner_reason.
+    let tb = decode(json!({
+        "approvalId": "ap4",
+        "name": "mcp__threadbear__update_thread",
+        "title": "Switch this thread to Full access. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&tb), None);
+    // Deny-only card without the runner's remote-only notice stays clean.
+    let plain_deny = decode(json!({
+        "approvalId": "ap5",
+        "name": "Bash",
+        "title": "ls",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&plain_deny), None);
+    // Blank or multiline runner names are rejected.
+    let blank_runner = decode(json!({
+        "approvalId": "ap5b",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on    can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&blank_runner), None);
+    let multiline_runner = decode(json!({
+        "approvalId": "ap5c",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on my\nmac can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&multiline_runner), None);
+    // Hidden characters in a runner name are still sanitized by ApprovalText::shown.
+    let hidden = decode(json!({
+        "approvalId": "ap6",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on my\u{2028}mac can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert!(!ApprovalText::remote_only_note(&hidden)
+        .unwrap()
+        .contains('\u{2028}'));
+}
+
+#[test]
+fn testSchedulesAndOtherThreadsFoldToTheirGist() {
+    let scheduled = |text: &str| UserMessage {
+        origin: Some("schedule".into()),
+        ..UserMessage::new(text)
+    };
+    let check = scheduled(
+        "[Scheduled: \"Email doorbell\", Every 5 minutes]\nThe live runner now runs it. Delete this schedule first.\n\nIts check found this:\n\n```\n\nThe live runner (5ce84b969) now has the doorbell.\nMore output\n```",
+    );
+    assert!(check.folds());
+    assert_eq!(
+        check.gist(),
+        "The live runner (5ce84b969) now has the doorbell."
+    );
+    let inline =
+        scheduled("[Scheduled: \"T\", Every hour]\nBrief.\n\nIts check found this: the news");
+    assert_eq!(inline.gist(), "the news", "a check's words on its own line");
+    // 18 Dec 2026: a PR watch printed its fields tab-separated, and the
+    // folded line drew them as wide gaps ending in a commit's whole hash.
+    let fields = scheduled(
+        "[Scheduled: \"Watch docs PR\", Every 30 minutes]\nLook again.\n\nIts check found this:\n\n```\nPR #65178 changed: OPEN\t2\t2\t893d05f92c81ec8bd996c5aa\n```",
+    );
+    assert_eq!(fields.gist(), "PR #65178 changed: OPEN");
+    let plain =
+        scheduled("[Scheduled: \"T\", Every hour]\n**Check** the `doorbell` is live. Then report.");
+    assert_eq!(plain.gist(), "Check the doorbell is live.");
+
+    let agent = UserMessage::new(
+        "[Sent by the agent in the thread \"Email inbox\" (a5be0d95)]\n\nFrom thread a5be0d95, replying to your note. Thanks!\n\n1. One\n2. Two",
+    );
+    assert!(agent.folds());
+    assert_eq!(agent.gist(), "From thread a5be0d95, replying to your note.");
+    let one_line =
+        UserMessage::new("[Sent by the agent in the thread \"T\" (12345678)]\n\nNo full stop here");
+    assert_eq!(one_line.gist(), "No full stop here");
+    let long = UserMessage::new(&format!(
+        "[Sent by the agent in the thread \"T\" (12345678)]\n\n{}",
+        "word ".repeat(100)
+    ));
+    assert_eq!(
+        long.gist().chars().count(),
+        301,
+        "cut at 300 with an ellipsis"
+    );
+
+    assert!(
+        !UserMessage::new("[Sent by the agent before moving to /tmp]\n\nGo.").folds(),
+        "a move's note stays a card"
+    );
+    let runner = UserMessage {
+        origin: Some("runner".into()),
+        ..UserMessage::new("Woke for mail")
+    };
+    assert!(!runner.folds());
+    assert!(!UserMessage::new("Mike's own words").folds());
+}
+
+/// The folded line's words against the cases the phones and the website run
+/// too (shared/cases/folded-gist.json).
+#[test]
+fn folded_gists_match_the_shared_cases() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../shared/cases/folded-gist.json"
+    );
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = file["cases"].as_array().unwrap();
+    assert!(cases.len() >= 5);
+    for case in cases
+        .iter()
+        .filter(|c| c["differs"].get("desktop").is_none())
+    {
+        let input = &case["input"];
+        let message = UserMessage {
+            origin: input["origin"].as_str().map(str::to_owned),
+            ..UserMessage::new(input["text"].as_str().unwrap())
+        };
+        assert!(message.folds(), "{}", case["name"]);
+        assert_eq!(
+            message.gist(),
+            case["expect"].as_str().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
 }

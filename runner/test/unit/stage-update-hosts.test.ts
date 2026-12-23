@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const SCRIPT = path.join(import.meta.dirname, '..', '..', '..', 'desktop', 'scripts', 'stage-update.sh');
 
@@ -161,10 +161,16 @@ test('a host that went away after a busy one neither resets the busy clock nor s
 test("the app's SIGTERM at quit stops remote.sh too, not just the script", async () => {
   const { child, marks } = setup({ updateBuildHosts: ['builder.invalid'] }, 'slow').start();
   const pidFile = path.join(marks, 'remote-pid');
-  for (let i = 0; i < 200 && !fs.existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
+  // Staging the clone and checking the host can exceed 10s on a loaded Mac;
+  // wait up to 60s, stopping early if the script exits on its own.
+  for (let i = 0; i < 1200 && !fs.existsSync(pidFile) && child.exitCode === null; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(
+    fs.existsSync(pidFile),
+    `remote.sh never ran (the script ${child.exitCode === null ? 'was still running after 60s' : `exited with ${child.exitCode}`})`,
+  );
   const pid = Number(fs.readFileSync(pidFile, 'utf8'));
   child.kill('SIGTERM');
-  const code = await new Promise<number | null>((r) => child.on('exit', (c) => r(c)));
+  const code = child.exitCode ?? (await new Promise<number | null>((r) => child.on('exit', (c) => r(c))));
   assert.equal(code, 143);
   assert.match(fs.readFileSync(path.join(marks, 'remote'), 'utf8'), /stopped/);
   assert.throws(() => process.kill(pid, 0), 'remote.sh is gone when the script has exited');
@@ -340,4 +346,50 @@ test("an older updater's binaries from a check host are never made into a bundle
   for (const bin of ['threadbear-gpui', 'threadbear-web-helper']) write(path.join(bins, bin), 'from somewhere named', 0o755);
   r = make({ THREADBEAR_BUILT_ON: 'builder' });
   assert.notEqual(r.status, 6, r.stderr);
+});
+
+test('make-bundle.sh public release clears checkout/origin and writes the tag version', () => {
+  if (process.platform !== 'darwin') return;
+  const dir = tmpDir();
+  const bins = path.join(dir, 'bins');
+  const bundle = path.join(dir, 'Threadbear.app');
+  for (const bin of ['threadbear-gpui', 'threadbear-web-helper']) write(path.join(bins, bin), '#!/bin/sh\nexit 0\n', 0o755);
+  const r = spawnSync('bash', [MAKE_BUNDLE, bins, bundle], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      THREADBEAR_BUILT_ON: 'github-macos',
+      THREADBEAR_PUBLIC_RELEASE: '1',
+      THREADBEAR_BUNDLE_VERSION: '2026.11.27',
+      THREADBEAR_BUNDLE_BUILD: '20261127',
+    },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const plist = fs.readFileSync(path.join(bundle, 'Contents', 'Info.plist'), 'utf8');
+  assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>2026\.11\.27<\/string>/);
+  assert.match(plist, /<key>CFBundleVersion<\/key>\s*<string>20261127<\/string>/);
+  const build = JSON.parse(fs.readFileSync(path.join(bundle, 'Contents', 'Resources', 'build.json'), 'utf8')) as {
+    checkout: string;
+    origin: string;
+    builtOn?: string;
+  };
+  assert.equal(build.checkout, '');
+  assert.equal(build.origin, '');
+  assert.equal(build.builtOn, 'github-macos');
+});
+
+// The update clones and fetches the checkout's main; git starts
+// git-upload-pack there with none of the command's settings, so the script
+// names that server itself, with Threadbear's (no hooks, no alternate-refs
+// program, no transport of its own), as untrustedGit does (Gemini's eighth
+// break-it review of 187/188, 28 Nov 2026). Trace2 shows the server's own
+// command line.
+test("the update's clone and fetch of the checkout run upload-pack with Threadbear's settings", () => {
+  const run = setup({});
+  const trace = path.join(tmpDir(), 'trace');
+  const r = run({ GIT_TRACE2_EVENT: trace });
+  assert.equal(r.status, 0, r.out);
+  const server = fs.readFileSync(trace, 'utf8').split('\n').filter((l) => /"event":"start"/.test(l) && /"upload-pack"/.test(l));
+  assert.ok(server.length >= 2, `clone and fetch both start one: ${server.length}`);
+  for (const l of server) assert.match(l, /core\.alternateRefsCommand=true[\s\S]*core\.hooksPath=\/dev\/null/, l);
 });

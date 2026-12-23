@@ -1,6 +1,11 @@
 package com.mikerosoft.threadbear.android
 
 import android.content.Context
+import com.mikerosoft.threadbear.kit.StartDelivery
+import com.mikerosoft.threadbear.kit.TransportError
+import java.util.UUID
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CommandKey
 import com.mikerosoft.threadbear.kit.CommandStatus
@@ -12,17 +17,12 @@ import com.mikerosoft.threadbear.kit.NotifyMode
 import com.mikerosoft.threadbear.kit.PhoneBackend
 import com.mikerosoft.threadbear.kit.PhoneRunner
 import com.mikerosoft.threadbear.kit.PhoneThread
-import com.mikerosoft.threadbear.kit.PocketCard
-import com.mikerosoft.threadbear.kit.PocketDeck
-import com.mikerosoft.threadbear.kit.PocketStore
 import com.mikerosoft.threadbear.kit.RunnerOrder
 import com.mikerosoft.threadbear.kit.ScheduleWake
 import com.mikerosoft.threadbear.kit.StartingThread
 import com.mikerosoft.threadbear.kit.ThreadChange
 import com.mikerosoft.threadbear.kit.ThreadsView
-import com.mikerosoft.threadbear.kit.TransportError
 import com.mikerosoft.threadbear.kit.Tucks
-import java.io.File
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,12 +33,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -48,8 +46,8 @@ import kotlinx.coroutines.launch
  * The inbox's and the app shell's own state, beside AppModel (the iPhone's
  * AppModel keeps these in one class; here they're apart so the screens other
  * work adds to AppModel merge cleanly): archives and hibernates that show at
- * once, the Pocket, the new threads on their way, the runner order and when
- * this phone is notified.
+ * once, the new threads on their way, the runner order and when this phone is
+ * notified.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ShellModel(private val app: AppModel, context: Context, private val scope: CoroutineScope) {
@@ -167,71 +165,16 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     }
 
     /** The put-away lists a search looks through too, only while one's on. */
-    private fun putAwayForSearch(view: ThreadsView): StateFlow<List<PhoneThread>> = app.backend.flatMapLatest { b ->
-        b?.threads(view)?.retryWhen { _, _ -> delay(2000); true }?.catch { } ?: flowOf(emptyList())
-    }.stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private fun putAwayForSearch(view: ThreadsView): StateFlow<List<PhoneThread>> {
+        val from = RowsFrom()
+        return app.backend.flatMapLatest { b ->
+            b?.let { from.fresh(it.threads(view).retryWhen { _, _ -> delay(2000); true }.catch { }, app.currentPairingEpoch, emptyList()) }
+                ?: flowOf(emptyList())
+        }.stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
 
     val searchHibernating = putAwayForSearch(ThreadsView.HIBERNATING)
     val searchArchived = putAwayForSearch(ThreadsView.DEN)
-
-    // The Pocket
-
-    private val pocketStore = PocketStore(File(context.noBackupFilesDir, "pocket.json"))
-    /** Swiped away here, hidden until the backend's list agrees (or back if it refused). */
-    private val removing = MutableStateFlow<Set<String>>(emptySet())
-
-    /**
-     * The Pocket's cards: from the file until the backend answers, so they
-     * show with no signal, and saved each time they change.
-     */
-    private val pocketCards: StateFlow<List<PocketCard>> = app.identity.flatMapLatest { me ->
-        val b = app.backend.value
-        when {
-            // Unpaired: nothing of the last server's stays on show.
-            b == null -> flowOf(emptyList<PocketCard>())
-            // Not known yet (offline at launch), or an older backend: the cards from the file.
-            me == null || (me.apiVersion ?: 0) < BackendApi.POCKET -> emptyFlow<List<PocketCard>>()
-            else -> b.pocket().retryWhen { cause, _ -> if (cause is TransportError.Unauthorized) false else { delay(2000); true } }.catch { }
-        }
-    }.onEach { cards ->
-        pocketStore.save(cards)
-        val ids = cards.map { it.id }.toSet()
-        removing.update { it intersect ids }
-    }.stateIn(scope, SharingStarted.WhileSubscribed(5000), pocketStore.load())
-
-    val pocket: StateFlow<List<PocketCard>> = combine(pocketCards, removing) { cards, gone -> cards.filter { it.id !in gone } }
-        .stateIn(scope, SharingStarted.WhileSubscribed(5000), pocketStore.load())
-
-    /**
-     * The newest card's time when the Pocket was last open, for the badge on
-     * its button. Kept on this phone only: it's about what this phone has shown.
-     */
-    val pocketSeenUpTo = MutableStateFlow(prefs.getString("pocketSeenUpTo", null))
-
-    fun pocketHasNew(cards: List<PocketCard>, seen: String?) = PocketDeck.hasNew(cards, seen)
-
-    fun markPocketSeen(cards: List<PocketCard>) {
-        val seen = PocketDeck.seenUpTo(cards, pocketSeenUpTo.value)
-        if (seen == pocketSeenUpTo.value) return
-        pocketSeenUpTo.value = seen
-        prefs.edit().putString("pocketSeenUpTo", seen).apply()
-    }
-
-    /** Gone at once, and back if the backend wouldn't have it. */
-    fun removePocketCard(card: PocketCard) {
-        val b = app.backend.value ?: return
-        removing.update { it + card.id }
-        scope.launch {
-            try {
-                b.removePocketCard(card.id)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                removing.update { it - card.id }
-                app.report(e)
-            }
-        }
-    }
 
     // New threads on their way
 
@@ -245,15 +188,110 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     private var latestStart: String? = null
     /** A thread that started soon after it was asked for, for the inbox to open. */
     val justStarted = MutableStateFlow<String?>(null)
+    /**
+     * Until when [justStarted] still opens: heard while the app's in the
+     * background, it's only looked at when the app comes back, maybe hours on.
+     */
+    @Volatile var justStartedUntil: Instant = Instant.MIN
     /** A failed start, for New thread to open again as it was: words, photos, runner, model and effort. */
     val retryDraft = MutableStateFlow<NewThreadDraft?>(null)
     /** Each start's screen as it was, by its command id, for trying again. */
     private val drafts = HashMap<String, NewThreadDraft>()
-    /**
-     * Words for New thread to open with, as the iPhone's model.composeText:
-     * the Pocket's "Add to my pocket: ". New thread reads it and sets it back to null.
-     */
-    val composeText = MutableStateFlow<String?>(null)
+
+    private val store = StartStore(context)
+    val cachedTargets = MutableStateFlow<List<PhoneRunner>>(emptyList())
+    var hasStartStore = false
+        private set
+
+    fun restoreStarts(url: String, token: String) {
+        try {
+            val (targets, rows) = store.load(url, token)
+            hasStartStore = true
+            cachedTargets.value = targets
+            starting.value = rows
+            for (row in rows.asReversed()) {
+                val settings = row.settings
+                drafts[row.id] = NewThreadDraft(row.message, emptyList(), row.runnerId,
+                    settings.model, settings.effort, settings.poolId, settings.accountId, settings.provider)
+                when (val delivery = row.delivery) {
+                    is StartDelivery.Accepted -> watchStarting(row.id, delivery.commandId)
+                    is StartDelivery.Failed -> Unit
+                    else -> submitStart(row.id)
+                }
+            }
+        } catch (e: Exception) { app.report(e) }
+    }
+
+    fun rememberTargets(runners: List<PhoneRunner>) {
+        if (!hasStartStore || app.apiVersion == 0) return
+        val targets = if (app.apiVersion < 142) emptyList() else runners.map {
+            PhoneRunner(it.runnerId, it.name, lastSeenAt = Instant.EPOCH, main = it.main)
+        }
+        if (targets != cachedTargets.value) {
+            cachedTargets.value = targets
+            persistStarts()
+        }
+    }
+
+    private fun persistStarts() {
+        if (!hasStartStore) return
+        try { store.save(cachedTargets.value, starting.value) } catch (e: Exception) { app.report(e) }
+    }
+
+    fun queueText(message: String, draft: NewThreadDraft) {
+        check(hasStartStore) { "Can't save this chat on the phone." }
+        val id = UUID.randomUUID().toString()
+        val row = StartingThread(id, message, draft.runnerId, startedAt = Instant.now(),
+            delivery = StartDelivery.Local, settings = draft.settings)
+        val rows = listOf(row) + starting.value
+        store.save(cachedTargets.value, rows)
+        drafts[id] = draft
+        latestStart = id
+        starting.value = rows
+        submitStart(id)
+    }
+
+    private fun submitStart(id: String) {
+        startingJobs[id] = scope.launch {
+            app.backend.collectLatest { b ->
+                if (b == null) return@collectLatest
+                var delayMs = 1000L
+                while (true) {
+                    b.connected.first { it }
+                    val row = starting.value.firstOrNull { it.id == id } ?: return@collectLatest
+                    val attempt = row.delivery.beginSubmission(id, Instant.now()) ?: return@collectLatest
+                    try {
+                        if (row.delivery != attempt) {
+                            val rows = starting.value.map { if (it.id == id) it.copy(delivery = attempt) else it }
+                            store.save(cachedTargets.value, rows)
+                            starting.value = rows
+                        }
+                        val command = b.create(row.message, row.runnerId, null, emptyList(), row.settings, startKey = attempt.key)
+                        coroutineContext.ensureActive()
+                        if (b !== app.backend.value || !drafts.containsKey(id)) return@collectLatest
+                        starting.update { rows -> rows.map { if (it.id == id) it.copy(delivery = StartDelivery.Accepted(command)) else it } }
+                        persistStarts()
+                        watchStarting(id, command)
+                        return@collectLatest
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: TransportError.Network) {
+                        delay(delayMs)
+                        delayMs = (delayMs * 2).coerceAtMost(30_000L)
+                    } catch (e: Exception) {
+                        coroutineContext.ensureActive()
+                        if (b !== app.backend.value || !drafts.containsKey(id)) return@collectLatest
+                        val note = e.message ?: "Could not queue this chat."
+                        starting.update { rows -> rows.map { if (it.id == id) it.copy(failed = note, delivery = StartDelivery.Failed(note)) else it } }
+                        persistStarts()
+                        app.report(e)
+                        startingJobs.remove(id)?.cancel()
+                        return@collectLatest
+                    }
+                }
+            }
+        }
+    }
 
     /** Call once phone:create has answered with its command id; New thread can close then. */
     fun started(commandId: String, message: String, runnerId: String? = null, photos: Int = 0, draft: NewThreadDraft? = null) {
@@ -263,37 +301,46 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
         watchStarting(commandId)
     }
 
-    /** Gone from the list: a failed one dismissed, or tapped to try again. */
-    fun dropStarting(id: String) {
+    /** Gone from the list: a failed one dismissed, finished, or tapped to try again. */
+    fun dropStarting(id: String, keepFiles: Boolean = false) {
         startingJobs.remove(id)?.cancel()
-        drafts.remove(id)
+        val removed = drafts.remove(id)
+        if (!keepFiles) removed?.photos?.forEach { it.deleteLocalFile() }
         starting.update { list -> list.filter { it.id != id } }
+        persistStarts()
     }
 
     /** A failed one back in New thread as it was. */
     fun retryStarting(row: StartingThread) {
         val draft = drafts[row.id] ?: NewThreadDraft(row.message, emptyList(), row.runnerId)
-        dropStarting(row.id)
+        dropStarting(row.id, keepFiles = true)
+        retryDraft.value?.photos?.forEach { it.deleteLocalFile() }
         retryDraft.value = draft
     }
 
-    private fun watchStarting(id: String) {
+    private fun watchStarting(id: String, command: String = id) {
         startingJobs[id]?.cancel()
         startingJobs[id] = scope.launch {
-            while (true) {
-                val b = app.backend.value ?: return@launch
-                try {
-                    b.command(id).collect { status -> if (startingChanged(id, status)) throw Done() }
-                    // The subscription ended: the command's gone.
-                    startingChanged(id, null)
-                    return@launch
-                } catch (_: Done) {
-                    return@launch
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    delay(2000)
+            try {
+                app.backend.collectLatest { b ->
+                    if (b == null) return@collectLatest
+                    while (true) {
+                        try {
+                            b.command(command).collect { status -> if (startingChanged(id, status)) throw Done() }
+                            // The subscription ended: the command's gone.
+                            startingChanged(id, null)
+                            throw Done()
+                        } catch (e: Done) {
+                            throw e
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            delay(2000)
+                        }
+                    }
                 }
+            } catch (_: Done) {
+                Unit
             }
         }
     }
@@ -306,22 +353,28 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
         return when (val o = StartingThread.outcome(status)) {
             is StartingThread.Outcome.Started -> {
                 starting.update { list -> list.filter { it.id != id } }
+                persistStarts()
                 startingJobs.remove(id)
-                drafts.remove(id)
-                if (id == latestStart && Instant.now() < row.startedAt.plus(StartingThread.OPENS_WITHIN)) justStarted.value = o.threadId
+                drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
+                if (id == latestStart && Instant.now() < row.startedAt.plus(StartingThread.OPENS_WITHIN)) {
+                    justStartedUntil = row.startedAt.plus(StartingThread.OPENS_WITHIN)
+                    justStarted.value = o.threadId
+                }
                 true
             }
             is StartingThread.Outcome.Failed -> {
-                starting.update { list -> list.map { if (it.id == id) it.copy(failed = o.note) else it } }
+                starting.update { list -> list.map { if (it.id == id) it.copy(failed = o.note, delivery = StartDelivery.Failed(o.note)) else it } }
+                persistStarts()
                 startingJobs.remove(id)
                 // The backend deleted its copies with the failed command: a retry uploads them again.
-                drafts[id]?.photos?.forEach { it.attach(null) }
+                drafts[id]?.photos?.forEach { if (it.isVideo) it.attachVideo(null) else it.attach(null) }
                 true
             }
             StartingThread.Outcome.Gone -> {
                 starting.update { list -> list.filter { it.id != id } }
+                persistStarts()
                 startingJobs.remove(id)
-                drafts.remove(id)
+                drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
                 true
             }
             StartingThread.Outcome.Waiting -> false
@@ -394,14 +447,17 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
 
     /** Unpaired: nothing of the last server's is kept. */
     fun clear() {
-        pocketStore.clear()
-        prefs.edit().remove("pocketSeenUpTo").apply()
-        pocketSeenUpTo.value = null
-        removing.value = emptySet()
+        store.clear()
+        hasStartStore = false
+        cachedTargets.value = emptyList()
+        latestStart = null
+        justStarted.value = null
         startingJobs.values.forEach { it.cancel() }
         startingJobs.clear()
         starting.value = emptyList()
+        drafts.values.forEach { d -> d.photos.forEach { it.deleteLocalFile() } }
         drafts.clear()
+        retryDraft.value?.photos?.forEach { it.deleteLocalFile() }
         retryDraft.value = null
         tucks.value = Tucks()
         pendingRunnerOrder.value = null

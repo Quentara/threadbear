@@ -14,6 +14,18 @@ Feature: Links in a reply
     When I choose "Copy Link" from the menu of the link "the release notes"
     Then the clipboard holds "https://example.com/notes"
 
+  # Chrome's windows come from the stand-in BrowserBear: a scripted app
+  # never asks the real one. Each row is named for scripts by the window's
+  # profile and what it's showing; a profile's windows sit together.
+  @rich.webmenu @browserbear @chrome-windows @windows-pending
+  Scenario: With several Chrome windows open, a web link opens in the one I pick
+    When I open the thread "Morning brief"
+    And a reply linking "the release notes" to "https://example.com/notes" streams in
+    Then the menu of the link "the release notes" offers "Open in Chrome | Open in Panel | Copy Link | Default"
+    And "Open in Chrome" in the menu of the link "the release notes" lists "Alex: Inbox | Alex: Notes | Work: Studio"
+    When I pick "Work: Studio" under "Open in Chrome" in the menu of the link "the release notes"
+    Then BrowserBear was asked to open "https://example.com/notes" in window 202 of "work-2"
+
   @rich.filemenu
   Scenario: A file link's right-click menu opens it in the pane and copies its path
     Given a file "plan.md" saying "# The plan\n\nShip it." in a folder of its own
@@ -47,7 +59,7 @@ Feature: Links in a reply
   # Data, logs and code open in the pane too, not in whichever app claims
   # them (Xcode takes .json). The Swift app is frozen and still sends them to
   # their app.
-  @rich.filerefs @swift-pending
+  @rich.filerefs
   Scenario: A click on a data file's link opens it in the pane, not in its app
     Given a file "put-1.json" saying "[1, 2, 3]" in a folder of its own
     When I open the thread "Morning brief"
@@ -56,7 +68,7 @@ Feature: Links in a reply
     Then the pane is showing that file
     And nothing was opened in another app
 
-  @rich.filerefs @swift-pending
+  @rich.filerefs
   Scenario: A click on a TypeScript file's link opens it in the pane, not in its editor
     Given a file "server.ts" saying "export const port = 3000;" in a folder of its own
     When I open the thread "Morning brief"
@@ -67,7 +79,7 @@ Feature: Links in a reply
 
   # A path with lines after it (`server.ts:2-3`) opens with those lines
   # tinted and scrolled to, and typing in the file takes the tint off.
-  @rich.filerefs @swift-pending
+  @rich.filerefs
   Scenario: A link to a file's lines tints them in the pane, until I type
     Given a file "server.ts" saying "const host = 'a';\nconst port = 3000;\nconst tls = false;\nexport {};" in a folder of its own
     When I open the thread "Morning brief"
@@ -79,7 +91,7 @@ Feature: Links in a reply
     When I type "// mine" at the end of the pane's file
     Then the pane tints no lines of the file
 
-  @rich.filerefs @swift-pending
+  @rich.filerefs
   Scenario: A file's name and lines in a reply's code open it at those lines
     Given a file "server.ts" saying "const host = 'a';\nconst port = 3000;\nconst tls = false;" in a folder of its own
     When I open the thread "Morning brief"
@@ -118,15 +130,15 @@ Feature: Links in a reply
   # both, but a scripted click on these links doesn't reach openThreadLink
   # there and its `beeps` counts only the card's; it's frozen (12 Nov), so
   # these are checked on the GPUI app.
-  @rich.worklinks @swift-pending
+  @rich.worklinks
   Scenario: A link to a thread that isn't in the sidebar beeps and says why
     When I open the thread "Morning brief"
     And a reply linking "the old thread" to "thread:0000dead" streams in
     And I click the link "the old thread"
     Then the app beeps
-    And the error bar says "That thread isn't in your sidebar, so it can't open here. It was deleted, or it's archived on another machine, and those aren't listed on this Mac."
+    And the error bar says "That thread isn't in your sidebar, so it can't open here. Check the thread ID in the link. The thread may also have been deleted or archived on another machine."
 
-  @rich.worklinks @swift-pending
+  @rich.worklinks
   Scenario: A link to a step that isn't there beeps
     When I open the thread "Morning brief"
     And a reply linking "↑" to "work:a%20step%20nobody%20took" streams in

@@ -28,6 +28,7 @@ import { dropChunks } from './moveMachine';
 import { moveStateFrom } from './moveStates';
 import { steppingFor } from './stepping';
 import { wakeIfAsleep } from './boxHooks';
+import { addHole, archiveUsageRow, countArchive, dropTextFile, RUNNER_ARCHIVE_BYTES, RUNNER_ARCHIVE_FILES, textCharge, usageBytes, usageFiles } from './archiveFiles';
 
 // A runner heard from this recently is online (as phone.ts has it).
 const ONLINE_MS = 3 * 60_000;
@@ -58,7 +59,7 @@ const LISTED = 50;
 // may delete, each read once more by handedOn, about 8 MB more (Codex's
 // reviews, 24 Nov 2026: 200 tool outputs a page could be 100 MB, so the
 // page failed every time and the move stayed claimed).
-const REHOME_PAGE: Record<(typeof REHOME_TABLES)[number], number> = { messages: 50, eventBodies: 8, shareImages: 200, replyImages: 200, heldPictures: 200 };
+const REHOME_PAGE: Record<(typeof REHOME_TABLES)[number], number> = { messages: 50, eventBodies: 8, shareImages: 200, replyImages: 200, heldPictures: 200, archiveText: 200 };
 const REHOME_EVICT = { messages: 30, eventBodies: 4 };
 // A claimed move T has said is done but whose rows haven't all gone over
 // after this has them sent again (expireMoves).
@@ -228,7 +229,52 @@ export const moves = query({
       .order('desc')
       .take(LISTED);
     for (const m of [...fromHere, ...toHere]) if (ownThreadOnly(caller, m.threadId)) out.set(m.moveId, m);
+    // `claimed` is the only active state with no <24h expiry timer, so include
+    // any claimed moves for this runner even past MOVE_LISTED_MS (Moves F4)
+    // without invalidating subscriptions on every asking/ready/packing step.
+    const claimed = await ctx.db
+      .query('threadMoves')
+      .withIndex('by_state', (q) => q.eq('state', 'claimed'))
+      .take(LISTED);
+    for (const m of claimed) {
+      if ((m.from === runnerId || m.to === runnerId) && ownThreadOnly(caller, m.threadId)) out.set(m.moveId, m);
+    }
     return [...out.values()].sort((a, b) => a.createdAt - b.createdAt).map(listed);
+  },
+});
+
+/**
+ * Looks up a single move by id, even after it aged out of `moves`'s 24-hour
+ * window (Moves F4/F5). When the move row itself was pruned (> 7 days),
+ * reports the thread's owner only when the caller still owns it (or is owner),
+ * without leaking whether an unrelated thread exists.
+ */
+export const move = query({
+  args: { key: v.string(), moveId: v.string(), threadId: v.optional(v.string()) },
+  returns: v.object({ move: v.union(listedMove, v.null()), owner: v.optional(v.string()) }),
+  handler: async (ctx, { key, moveId, threadId }) => {
+    const caller = await runnerAuth(ctx, key, 'move');
+    const m = await ctx.db
+      .query('threadMoves')
+      .withIndex('by_moveId', (q) => q.eq('moveId', moveId))
+      .unique();
+    if (m) {
+      await mustBe(ctx, caller, m, 'either');
+      const row = await ctx.db
+        .query('threads')
+        .withIndex('by_threadId', (q) => q.eq('threadId', m.threadId))
+        .unique();
+      const owner = row && (caller.owner || row.runnerId === caller.runnerId) ? row.runnerId : undefined;
+      return { move: listed(m), ...(owner ? { owner } : {}) };
+    }
+    if (threadId && ownThreadOnly(caller, threadId)) {
+      const row = await ctx.db
+        .query('threads')
+        .withIndex('by_threadId', (q) => q.eq('threadId', threadId))
+        .unique();
+      if (row && (caller.owner || row.runnerId === caller.runnerId)) return { move: null, owner: row.runnerId };
+    }
+    return { move: null };
   },
 });
 
@@ -353,14 +399,21 @@ export const movePacked = mutation({
     if (new Set(a.chunks).size !== a.chunks.length) throw bad('a chunk is named twice');
     if (!/^[0-9a-f]{64}$/.test(a.sha256)) throw bad('sha256 must be 64 hex characters');
     if (!Number.isSafeInteger(a.bytes) || a.bytes < 1 || a.bytes > MAX_MOVE_CHUNKS * MAX_RUNNER_UPLOAD_BYTES) throw bad('bytes is out of range');
+    let actualBytes = 0;
     for (const id of a.chunks) {
-      if (!(await ctx.db.system.get(id))) throw bad('a chunk is not stored');
+      const stored = await ctx.db.system.get(id);
+      if (!stored) throw bad('a chunk is not stored');
+      if (!Number.isSafeInteger(stored.size) || stored.size < 1 || stored.size > MAX_RUNNER_UPLOAD_BYTES) throw bad('a chunk is too big or empty');
+      actualBytes += stored.size;
+      if (actualBytes > 100 * 1024 * 1024) throw bad('the sealed move is over 100 MB');
       const owners = await ctx.db.query('storageOwners').withIndex('by_storageId', (q) => q.eq('storageId', id)).collect();
-      if (!caller.owner && !owners.some((o) => o.runnerId === caller.runnerId)) throw forbidden("use a stored file its runner didn't upload");
+      // A runner key's chunk is one it uploaded for this move: a picture or a
+      // box's save named as one was deleted with the move's chunks (R15).
+      if (!caller.owner && !owners.some((o) => o.runnerId === caller.runnerId && o.moveId === m.moveId)) throw forbidden("use a stored file its runner didn't upload for this move");
       // The main key's own chunks have no record: one with a keyed runner's is that runner's upload (Gemini's review of Daybreak 178).
       for (const o of owners) if (caller.owner && (await hasLiveKey(ctx, o.runnerId))) throw forbidden("use a stored file its runner didn't upload");
     }
-    await step(ctx, m, { type: 'PACK', chunks: a.chunks, sha256: a.sha256, bytes: a.bytes }, 'be packed');
+    await step(ctx, m, { type: 'PACK', chunks: a.chunks, sha256: a.sha256, bytes: actualBytes }, 'be packed');
     return null;
   },
 });
@@ -414,11 +467,10 @@ export const moveChunks = query({
 });
 
 /**
- * The switch: from here the thread is T's. Its row, its Pocket cards and
- * its share link go to T, S's sidebar row for it goes, and its mirrored
- * rows follow in runs of their own (rehomeRows), so its history stays on
- * the phone. Commands for it go to T from now on, and S's writes under
- * the id are refused.
+ * The switch: from here the thread is T's. Its row and its share link go to T,
+ * S's sidebar row for it goes, and its mirrored rows follow in runs of their
+ * own (rehomeRows), so its history stays on the phone. Commands for it go to T
+ * from now on, and S's writes under the id are refused.
  */
 export const moveClaim = mutation({
   args: { key: v.string(), moveId: v.string() },
@@ -434,9 +486,9 @@ export const moveClaim = mutation({
   },
 });
 
-// The switch itself, in the claim's mutation: the thread, its Pocket cards
-// and its share link to T, S's sidebar row for it gone, and its mirrored
-// rows to follow in runs of their own (rehomeRows).
+// The switch itself, in the claim's mutation: the thread and its share link to
+// T, S's sidebar row for it gone, and its mirrored rows to follow in runs of
+// their own (rehomeRows).
 async function switchThread(ctx: MutationCtx, m: Move): Promise<void> {
   const t = (await ctx.db
     .query('threads')
@@ -453,9 +505,6 @@ async function switchThread(ctx: MutationCtx, m: Move): Promise<void> {
   await moveView(ctx, m.from, t.view, undefined);
   await moveView(ctx, m.to, undefined, t.view);
   await buryIndexRows(ctx, m.threadId, m.to);
-  for (const c of await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', m.from)).collect()) {
-    if (c.threadId === m.threadId) await ctx.db.patch(c._id, { runnerId: m.to, updatedAt: new Date(now).toISOString() });
-  }
   await ctx.scheduler.runAfter(0, internal.moves.rehomeRows, { moveId: m.moveId, threadId: m.threadId, from: m.from, to: m.to, table: 0, cursor: null });
 }
 
@@ -523,7 +572,30 @@ async function asBefore(ctx: MutationCtx, m: Move, what: 'done' | 'failed', note
   return null;
 }
 
-const REHOME_TABLES = ['messages', 'eventBodies', 'shareImages', 'replyImages', 'heldPictures'] as const;
+const REHOME_TABLES = ['messages', 'eventBodies', 'shareImages', 'replyImages', 'heldPictures', 'archiveText'] as const;
+
+// An archive text file of S's to T (archive.ts), counted in T's archive
+// allowance instead of S's, at the size it's stored. Carried, never uploaded
+// again by T: T lacks S's secret values (runner/src/scrub.ts), so its scrub
+// of S's events could let out what S's took out; T uploads only what comes
+// after its "Moved from" note (runner/src/archive-upload.ts). One T has no
+// room for goes, file and all, and the thread's mark says that stretch is a
+// hole (archiveFiles.ts addHole), never as if it had nothing in it.
+async function rehomeText(ctx: MutationCtx, row: Doc<'archiveText'>, from: string, to: string): Promise<void> {
+  if (row.runnerId !== from) return;
+  const charge = textCharge(row.bytes);
+  if (await hasAllowance(ctx, to)) {
+    const usage = await archiveUsageRow(ctx, to);
+    if (usage?.allowed !== true || usageBytes(usage) + charge > RUNNER_ARCHIVE_BYTES || usageFiles(usage) + 1 > RUNNER_ARCHIVE_FILES) {
+      await dropTextFile(ctx, row);
+      await addHole(ctx, row.threadId, row.fromSeq, row.toSeq);
+      return;
+    }
+  }
+  await ctx.db.patch('archiveText', row._id, { runnerId: to });
+  await countArchive(ctx, from, 'text', -charge, -1);
+  await countArchive(ctx, to, 'text', charge, 1);
+}
 
 async function countStoredBytes(ctx: MutationCtx, runnerId: string, delta: number): Promise<void> {
   const usage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
@@ -654,7 +726,17 @@ export const rehomeRows = machines.internalMutation({
     const budget = { evicted: evictFrom, owners: new Map<string, string | null>() };
     let moved = 0;
     let full = false;
+    // How far its text was uploaded goes to T with the first page of it;
+    // not S's `high` (archive.ts): T never sends S's text again, so none of
+    // it is a re-send of T's, and its files T had no room for are holes.
+    if (name === 'archiveText' && cursor === null) {
+      for (const mk of await ctx.db.query('archiveMarks').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).take(10)) if (mk.runnerId === from) await ctx.db.patch('archiveMarks', mk._id, { runnerId: to, high: undefined });
+    }
     for (const row of page.page as Record<string, any>[]) {
+      if (name === 'archiveText') {
+        await rehomeText(ctx, row as Doc<'archiveText'>, from, to);
+        continue;
+      }
       if (name === 'messages' || name === 'eventBodies') {
         // S's, or nobody's (the owner's, or one an older move or a runner's
         // time on the main key left uncounted): all of the thread's rows end

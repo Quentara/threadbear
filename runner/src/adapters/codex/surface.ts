@@ -74,6 +74,7 @@ export const CLIENT_REQUESTS = [
   'initialize',
   'thread/start',
   'thread/resume',
+  'thread/settings/update',
   'thread/read',
   'thread/archive',
   'thread/unarchive',
@@ -144,7 +145,8 @@ export const TYPE_FIELDS: Record<string, string[]> = {
   ThreadStartParams: ['cwd', 'model', 'approvalPolicy', 'approvalsReviewer', 'sandbox', 'config', 'dynamicTools'],
   ThreadResumeParams: ['threadId', 'cwd', 'excludeTurns', 'config'],
   ThreadStartResponse: ['thread', 'model', 'reasoningEffort'],
-  TurnStartParams: ['threadId', 'clientUserMessageId', 'input', 'cwd', 'approvalPolicy', 'approvalsReviewer', 'sandboxPolicy', 'model', 'effort', 'summary', 'collaborationMode'],
+  ThreadSettingsUpdateParams: ['threadId', 'effort'],
+  TurnStartParams: ['threadId', 'serviceTierForTurn', 'clientUserMessageId', 'input', 'cwd', 'approvalPolicy', 'approvalsReviewer', 'sandboxPolicy', 'model', 'effort', 'summary', 'collaborationMode'],
   TurnSteerParams: ['threadId', 'expectedTurnId', 'clientUserMessageId', 'input'],
   TurnSteerResponse: ['turnId'],
   TurnInterruptParams: ['threadId', 'turnId'],
@@ -158,12 +160,13 @@ export const TYPE_FIELDS: Record<string, string[]> = {
   FileChangeRequestApprovalParams: ['itemId', 'reason'],
   ToolRequestUserInputParams: ['questions', 'isBlocking'],
   ToolRequestUserInputQuestion: ['id', 'header', 'question', 'isSecret', 'options'],
+  McpServerElicitationRequestParams: ['threadId', 'turnId', 'serverName', 'mode', '_meta', 'message', 'requestedSchema', 'url'],
   DynamicToolCallParams: ['callId', 'namespace', 'tool', 'arguments'],
   DynamicToolCallResponse: ['contentItems', 'success'],
   DynamicToolFunctionSpec: ['name', 'description', 'inputSchema'],
   DynamicToolNamespaceSpec: ['name', 'description', 'tools'],
   ServerRequestResolvedNotification: ['threadId', 'requestId'],
-  Model: ['displayName', 'hidden', 'supportedReasoningEfforts', 'defaultReasoningEffort', 'isDefault'],
+  Model: ['displayName', 'serviceTiers', 'hidden', 'supportedReasoningEfforts', 'defaultReasoningEffort', 'isDefault'],
   GetAccountRateLimitsResponse: ['rateLimits', 'rateLimitsByLimitId', 'ordinaryUsageAllowed'],
   RateLimitSnapshot: ['limitId', 'limitName', 'primary', 'secondary', 'credits', 'planType', 'rateLimitReachedType'],
   RateLimitWindow: ['usedPercent', 'windowDurationMins', 'resetsAt'],
@@ -262,5 +265,6 @@ function itemText(items: string, type: string, read: (name: string) => string): 
 }
 
 function hasField(text: string, field: string): boolean {
-  return new RegExp(`(^|[\\s{,("])${field.replace(/[$]/g, '\\$')}\\??\\s*:`, 'm').test(text);
+  const escaped = field.replace(/[$]/g, '\\$');
+  return new RegExp(`(^|[\\s{,(])(?:"${escaped}"|${escaped})\\??\\s*:`, 'm').test(text);
 }

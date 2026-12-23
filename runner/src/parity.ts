@@ -26,8 +26,8 @@
 
 import { drawParityDoc } from './draw-parity.ts';
 
-export type Where = 'yes' | { no: string };
-export type PhoneWhere = { via: string } | { no: string };
+type Where = 'yes' | { no: string };
+type PhoneWhere = { via: string } | { no: string };
 export type Row = { what: string; relay: Where; phone: PhoneWhere; ios?: { no: string }; android?: { no: string } };
 
 export const THREAD_REQUESTS: Record<string, Row> = {
@@ -36,8 +36,9 @@ export const THREAD_REQUESTS: Record<string, Row> = {
   'threads.heldBody': { what: "Opening a tool's output", relay: 'yes', phone: { via: 'eventBody' }, ios: { no: 'The iPhone shows a tool line, not its output.' }, android: { no: 'Android shows a tool line, not its output.' } },
   'threads.send': { what: 'Sending a message, pictures too', relay: 'yes', phone: { via: 'send' } },
   'threads.interrupt': { what: 'Stop', relay: 'yes', phone: { via: 'interrupt' } },
-  'threads.update': { what: 'Rename, archive, star, hibernate, and from the Mac its login or model', relay: 'yes', phone: { via: 'update' } },
+  'threads.update': { what: 'Rename, archive, star, hibernate, and its pool, login, model or effort', relay: 'yes', phone: { via: 'update' } },
   'threads.markSeen': { what: 'Marking it read', relay: 'yes', phone: { via: 'update' } },
+  'threads.editWatch': { what: 'Change the sources of an event watch', relay: { no: 'Watches run on the computer with the thread.' }, phone: { no: 'Local desktop experiment.' } },
   'threads.hibernateWhen': { what: 'Hibernate until something happens', relay: 'yes', phone: { no: 'The phone hibernates until a time only.' } },
   'threads.share': { what: 'Sharing by link', relay: 'yes', phone: { via: 'share' } },
   'approvals.respond': { what: 'Answering an approval or a question', relay: 'yes', phone: { via: 'respond' } },
@@ -46,11 +47,13 @@ export const THREAD_REQUESTS: Record<string, Row> = {
   'buttons.list': { what: "A message's reply buttons", relay: 'yes', phone: { via: 'messages' } },
   'threads.commands': { what: 'The slash command list', relay: 'yes', phone: { via: 'slashCommands' } },
   'threads.contextUsage': { what: 'What fills its context', relay: { no: "Asked of the CLI on that Mac; the ring's popover there shows the totals only." }, phone: { no: 'Not on the phone.' } },
+  'threads.carryOn': { what: 'Starting a done-card follow-up in a new thread', relay: 'yes', phone: { via: 'carryOn' } },
   'threads.tickAsk': { what: 'Ticking an ask on the card', relay: { no: 'Ticks stay on that Mac.' }, phone: { no: 'The phone sends picks with its answer instead.' } },
   'threads.edit': { what: 'Editing a message', relay: { no: 'It undoes file changes on that Mac, so it waits for a way to show what it undid.' }, phone: { no: 'Not on the phone.' } },
-  'threads.delete': { what: 'Deleting it', relay: { no: 'Done on that Mac.' }, phone: { no: 'Not on the phone.' } },
+  'threads.delete': { what: 'Deleting it', relay: { no: "Done on that Mac. A virtual runner's archived thread is deleted by the backend (boxes:deleteThread)." }, phone: { no: 'Not on the phone.' } },
   'threads.highlights': { what: 'Its highlights', relay: { no: 'Highlights are files on that Mac.' }, phone: { no: 'Not on the phone.' } },
   'threads.removeHighlight': { what: 'Removing a highlight', relay: { no: 'Highlights are files on that Mac.' }, phone: { no: 'Not on the phone.' } },
+  'prWatch.set': { what: "A PR's auto-fix wand", relay: { no: 'The watch runs on the Mac that has the thread.' }, phone: { no: 'Not on the phone.' } },
   'threads.explain': { what: 'Explain', relay: { no: 'Runs a model on that Mac.' }, phone: { no: 'Not on the phone.' } },
   'threads.subagent': { what: "Reading a sub-agent's work", relay: { no: 'Sub-agents stay on that Mac.' }, phone: { no: 'Not on the phone.' } },
   'threads.panelShown': { what: 'A panel being shown', relay: { no: 'Patches run on that Mac.' }, phone: { no: 'No panels on the phone.' } },
@@ -61,14 +64,16 @@ export const THREAD_REQUESTS: Record<string, Row> = {
   'panels.convexDeployments': { what: "The Convex panel's deployments", relay: { no: 'Patches run on that Mac.' }, phone: { no: 'No panels on the phone.' } },
   'panels.convexLogin': { what: "The Convex panel's login", relay: { no: 'Patches run on that Mac.' }, phone: { no: 'No panels on the phone.' } },
   'actions.run': { what: 'An action chip', relay: { no: 'Patches run on that Mac.' }, phone: { no: 'No action chips on the phone.' } },
-  'patches.trust': { what: "Trusting a folder's patches", relay: { no: 'Trust is given on that Mac.' }, phone: { no: 'Not on the phone.' } },
+  'threads.land': { what: 'Landing a worktree from a thread without Full access, after approval', relay: { no: 'Landing runs on the Mac that has the worktree.' }, phone: { no: 'Landing asks on the Mac that has the worktree.' } },
+  'patches.trust': { what: "Trusting a repo's patches", relay: { no: 'Trust is given on that Mac.' }, phone: { no: 'Not on the phone.' } },
+  'patches.untrust': { what: "No longer trusting a repo's patches", relay: { no: 'Trust is kept on that Mac.' }, phone: { no: 'Not on the phone.' } },
   'plans.approve': { what: 'Approving a plan', relay: { no: 'Not sent through Convex from the Mac yet.' }, phone: { no: 'Not on the phone yet.' } },
-  'reviews.list': { what: 'Design reviews', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { via: 'designReviews' }, android: { no: 'Design reviews (backend API 86) are not on Android yet.' } },
-  'reviews.create': { what: 'Starting a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { no: 'Not on the phone.' } },
-  'reviews.get': { what: 'Reading a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { via: 'designReviews' }, android: { no: 'Design reviews (backend API 86) are not on Android yet.' } },
-  'reviews.save': { what: 'Saving a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { no: 'Not on the phone.' } },
-  'reviews.respond': { what: 'Answering a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { via: 'respondReview' }, android: { no: 'Design reviews (backend API 86) are not on Android yet.' } },
-  'reviews.cancel': { what: 'Cancelling a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { no: 'Not on the phone.' } },
+  'reviews.list': { what: 'Design reviews', relay: 'yes', phone: { via: 'designReviews' } },
+  'reviews.create': { what: 'Starting a design review', relay: { no: 'Agents start reviews on their own runner.' }, phone: { no: 'Not on the phone.' } },
+  'reviews.get': { what: 'Reading a design review', relay: 'yes', phone: { via: 'designReviews' } },
+  'reviews.save': { what: 'Saving a design review', relay: { no: 'Drafts on another runner stay on this machine until you send.' }, phone: { no: 'Not on the phone.' } },
+  'reviews.respond': { what: 'Answering a design review', relay: 'yes', phone: { via: 'respondReview' } },
+  'reviews.cancel': { what: 'Cancelling a design review', relay: { no: 'Reviews cancel on the runner that made them.' }, phone: { no: 'Not on the phone.' } },
 };
 
 /** docs/parity.md: the table, works first, then the gaps. */

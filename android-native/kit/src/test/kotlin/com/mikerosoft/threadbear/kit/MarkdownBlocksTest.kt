@@ -16,6 +16,40 @@ class MarkdownBlocksTest {
     private fun rich(kind: MarkdownBlock.RichKind, source: String) = MarkdownBlock.Rich(kind, source)
     private val slack = DraftBlock.Kind.SLACK
 
+    @Test fun visibleViewsQueueAndTimeoutsDoNotRestartOnScroll() {
+        val queue = RichRenderQueue()
+        val first = Any(); val second = Any(); val third = Any()
+        val made = mutableListOf<String>()
+        assertTrue(queue.request(first, "slow") { made.add("first") })
+        assertTrue(queue.request(second, "good") { made.add("second") })
+        assertTrue(queue.request(third, "next") { made.add("third") })
+        assertEquals(listOf("first", "second"), made)
+        assertEquals(2, queue.activeCount); assertEquals(1, queue.waitingCount)
+        queue.failed("slow"); queue.release(first)
+        assertEquals(listOf("first", "second", "third"), made)
+        assertEquals(2, queue.activeCount); assertEquals(0, queue.waitingCount)
+        assertTrue(!queue.request(Any(), "slow") { made.add("automatic retry") })
+        queue.release(second); queue.release(third)
+        assertEquals(0, queue.activeCount)
+    }
+
+    @Test fun richViewsHaveOneBudgetAcrossQuotesAndLargePlans() {
+        for (bytes in listOf(10_000, 80_000)) {
+            val fence = "```html\n<b>x</b>\n```\n\n"
+            val text = fence.repeat(bytes / fence.length)
+            val blocks = parse(text)
+            assertEquals(MarkdownBlock.MAX_RICH_BLOCKS, blocks.count { it is MarkdownBlock.Rich })
+            assertTrue(blocks.count { it is MarkdownBlock.Code } > 100)
+            val quoted = parse(text.lines().joinToString("\n") { "> $it" }).first() as MarkdownBlock.Quote
+            assertEquals(MarkdownBlock.MAX_RICH_BLOCKS, quoted.blocks.count { it is MarkdownBlock.Rich })
+        }
+        val slots = RichRenderBudget()
+        val first = Any(); val second = Any(); val third = Any()
+        assertTrue(slots.claim(first)); assertTrue(slots.claim(second)); assertTrue(!slots.claim(third))
+        slots.release(first); assertTrue(slots.claim(third)); slots.release(first)
+        assertEquals(RichRenderBudget.LIMIT, slots.count)
+    }
+
     @Test fun aPictureOnItsOwnLineOrAmongWords() {
         assertEquals(listOf(img("Back screws", "/Users/m/guide/back.png")), parse("![Back screws](/Users/m/guide/back.png)"))
         assertEquals(listOf(p("Before"), img("a", "~/a b.png"), p("after")), parse("Before ![a](<~/a b.png> \"title\") after"))
@@ -336,5 +370,31 @@ class MarkdownBlocksTest {
         val blocks = parse(text)
         assertEquals(MarkdownBlock.Quote(listOf(img("q1", "/q1.png"), img("q2", "/q2.png"), p("[q3]"))), blocks[8])
         assertEquals(p("[picture]"), blocks[9])
+    }
+
+    @Test fun aLongListItemGrowsWithItsText() {
+        // One list item of many lines, as a long ask's why or a plan step
+        // could be: grows with the text, not its square (it copied the item
+        // for every wrapped line; the iPhone's fix of 7 Nov, ported in R19).
+        fun item(lines: Int): Double {
+            val bean = java.lang.management.ManagementFactory.getThreadMXBean()
+            val line = "x".repeat(100)
+            val text = "- x\n" + "$line\n".repeat(lines)
+            val start = bean.currentThreadCpuTime
+            val blocks = parse(text)
+            val seconds = (bean.currentThreadCpuTime - start) / 1e9
+            assertEquals(listOf(li("x" + " $line".repeat(lines))), blocks)
+            return seconds
+        }
+        item(5_000) // warm up
+        val small = item(5_000)
+        val big = item(20_000)
+        assertTrue(big < small * 8 + 0.05, "$small s, then $big s")
+        // Wrapped lines, a picture, then a new item: each keeps its own words.
+        val mixed = parse("- a\n  b ![p](/p.png)\n- c\n  d")
+        assertEquals(3, mixed.size, "$mixed")
+        assertEquals("a b", (mixed[0] as MarkdownBlock.ListItem).text.trim())
+        assertEquals(img("p", "/p.png"), mixed[1])
+        assertEquals(li("c d"), mixed[2])
     }
 }

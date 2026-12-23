@@ -23,11 +23,14 @@ import { box as boxMachine } from './boxMachine';
 import { cloudToken as cloudTokenMachine } from './cloudTokenMachine';
 import { relayInstall as relayInstallMachine } from './relayInstallMachine';
 import { boxTokenGrant as boxTokenGrantMachine } from './boxTokenGrantMachine';
+import { artifactAccessRequest as artifactAccessRequestMachine } from './artifactAccessRequestMachine';
 import { steppingFor } from './stepping';
 import { wakeIfAsleep, wakeLevelOf } from './boxHooks';
+import { queuedByBackend } from './commandSender';
+import { readGrant, requestsCompute } from './cloudControl';
 
 // A machine whose backfill's stepping stone is being deployed is left out (stepping.ts).
-export const machines: Machines<typeof appSchema> = defineMachines(appSchema, [...(steppingFor('commandState') ? [] : [commandMachine]), ...(steppingFor('moveState') ? [] : [moveMachine]), ...(steppingFor('requestState') ? [] : [requestMachine]), ...(steppingFor('clearState') ? [] : [clearMachine]), boxMachine, ...(steppingFor('tokenState') ? [] : [cloudTokenMachine]), relayInstallMachine, boxTokenGrantMachine] as never, {
+export const machines: Machines<typeof appSchema> = defineMachines(appSchema, [...(steppingFor('commandState') ? [] : [commandMachine]), ...(steppingFor('moveState') ? [] : [moveMachine]), ...(steppingFor('requestState') ? [] : [requestMachine]), ...(steppingFor('clearState') ? [] : [clearMachine]), boxMachine, ...(steppingFor('tokenState') ? [] : [cloudTokenMachine]), relayInstallMachine, boxTokenGrantMachine, artifactAccessRequestMachine] as never, {
   mutation,
   internalMutation,
   internalQuery,
@@ -44,6 +47,7 @@ export const box = boxMachine;
 export const cloudToken = cloudTokenMachine;
 export const relayInstall = relayInstallMachine;
 export const boxTokenGrant = boxTokenGrantMachine;
+export const artifactAccessRequest = artifactAccessRequestMachine;
 
 /**
  * A new command, pending for its runner: the machine's QUEUE, which writes
@@ -52,10 +56,18 @@ export const boxTokenGrant = boxTokenGrantMachine;
  * sleeping box's runner wakes the box (boxHooks.ts wakeIfAsleep).
  */
 export async function queued(ctx: MutationCtx, fields: Omit<WithoutSystemFields<Doc<'commands'>>, 'state' | 'commandState' | 'commandStateTimers'>): Promise<Id<'commands'>> {
+  // Every command has a token behind it or is the backend's own: one with
+  // neither would be taken for a phone's from before issuerTokenId, and never run.
+  if (fields.issuerTokenId === undefined && !queuedByBackend(fields)) throw new Error(`a ${fields.kind} command with no token behind it must be marked from: 'mac'`);
   const wakeLevel = wakeLevelOf(fields.kind, fields.args);
   const r = await command.create(ctx, { ...fields, state: 'pending', ...(wakeLevel ? { wakeLevel } : {}) } as never, { type: 'QUEUE' });
   if (r.status !== 'done') throw new ConvexError({ kind: 'conflict', message: `the command couldn't be queued: ${r.reasons.join(' ')}` });
   await wakeIfAsleep(ctx, fields.runnerId, fields.kind, fields.args, r.id as Id<'commands'>);
+  const grant = readGrant();
+  if (grant?.runnerId === fields.runnerId && requestsCompute(fields.kind, fields.args)) {
+    // Give a running machine a chance to take it without a Fly request.
+    await ctx.scheduler.runAfter(500, internal.cloudRunner.dispatch, { commandId: r.id as Id<'commands'>, machineId: grant.machineId, keyId: grant.keyId, attempt: 0 });
+  }
   return r.id as Id<'commands'>;
 }
 

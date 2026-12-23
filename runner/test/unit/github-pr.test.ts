@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parsePrUrl, fetchPr, fetchPrFiles, prAct, splitPatch, prStates } from '../../src/github-pr.ts';
+import { parsePrUrl, parseGithubRepoUrl, listRepoPrs, fetchPr, fetchPrFiles, prAct, splitPatch, prStates, prStatus, forgetStates } from '../../src/github-pr.ts';
 import type { Gh } from '../../src/land-gate.ts';
 
 const view = {
@@ -32,6 +32,10 @@ const view = {
   reviews: [{ author: { login: 'bot' }, state: 'APPROVED', body: '', submittedAt: '2026-11-17T08:00:00Z' }],
 };
 const repo = { viewerPermission: 'ADMIN', rebaseMergeAllowed: true, squashMergeAllowed: true, mergeCommitAllowed: false };
+// The GraphQL read fetchPr makes for the repo's merge settings and who wrote
+// each comment and review.
+const authors = (comments: object[] = [], reviews: object[] = []) => ({ comments: { nodes: comments }, reviews: { nodes: reviews } });
+const graph = (pullRequest: object | null = authors(), r: object = repo) => JSON.stringify({ data: { repository: { ...r, pullRequest } } });
 const patch = [
   'diff --git a/src/a.ts b/src/a.ts',
   'index 1..2 100644',
@@ -84,11 +88,11 @@ test('fetchPr reads the PR, its repo and its diff through gh -R, outside any rep
   const calls: string[][] = [];
   const gh = fakeGh(calls, {
     'pr view': { ok: true, stdout: JSON.stringify(view) },
-    'repo view': { ok: true, stdout: JSON.stringify(repo) },
+    'api graphql': { ok: true, stdout: graph() },
     'pr diff': { ok: true, stdout: patch },
   });
   const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh);
-  for (const c of calls) assert.ok(c.includes('acme/app') && (c[0] === 'repo' || c.includes('-R')), c.join(' '));
+  for (const c of calls) assert.ok((c.includes('acme/app') && c.includes('-R')) || (c[1] === 'graphql' && c.includes('owner=acme') && c.includes('name=app') && c.includes('number=72')), c.join(' '));
   assert.equal(pr.state, 'open');
   assert.equal(pr.author, 'ian');
   assert.equal(pr.head, 'approvals-fixes');
@@ -116,11 +120,73 @@ test('fetchPr still answers when the diff or repo read fails', async () => {
   assert.equal(pr.filesError, 'unexpected');
 });
 
+test("fetchPr marks bots and gives avatars by login, with merge settings as gh repo view gave them", async () => {
+  const many = {
+    ...view,
+    comments: [
+      { author: { login: 'deploy-bot' }, body: 'Preview ready.', createdAt: '2026-11-17T07:30:00Z' },
+      { author: { login: 'mike' }, body: 'Thanks!', createdAt: '2026-11-17T09:00:00Z' },
+      // Made after the GraphQL read: in neither list it reads.
+      { author: { login: 'newcomer' }, body: 'Late to this.', createdAt: '2026-11-17T09:30:00Z' },
+    ],
+    reviews: [{ author: { login: 'review-bot' }, state: 'COMMENTED', body: 'Looks fine.', submittedAt: '2026-11-17T08:00:00Z' }],
+  };
+  // In another order from gh pr view's, and one more: joined by login, not place.
+  const pullRequest = authors(
+    [
+      { author: { login: 'mike', avatarUrl: 'https://avatars.githubusercontent.com/u/1?s=64&v=4', __typename: 'User' } },
+      { author: { login: 'deploy-bot', avatarUrl: 'https://avatars.githubusercontent.com/in/2?s=64&v=4', __typename: 'Bot' } },
+      { author: null },
+    ],
+    [{ author: { login: 'review-bot', avatarUrl: 'http://example.com/not-https.png', __typename: 'Bot' } }],
+  );
+  const calls: string[][] = [];
+  const gh = fakeGh(calls, {
+    'pr view': { ok: true, stdout: JSON.stringify(many) },
+    'api graphql': { ok: true, stdout: graph(pullRequest, { viewerPermission: 'MAINTAIN', rebaseMergeAllowed: false, squashMergeAllowed: true, mergeCommitAllowed: true }) },
+  });
+  const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh, { files: false });
+  const graphql = calls.find((c) => c[1] === 'graphql')!;
+  assert.ok(graphql.some((a) => a.startsWith('query=query($owner:String!,$name:String!,$number:Int!)')), 'names passed as variables');
+  assert.ok(!graphql.find((a) => a.startsWith('query='))!.includes('acme'), 'not in the query text');
+  assert.ok(graphql.includes('-F') && graphql.includes('number=72'), 'the number as a number');
+  assert.equal(pr.canMerge, true);
+  assert.deepEqual(pr.mergeMethods, ['squash', 'merge']);
+  assert.deepEqual(
+    pr.activity.map((a) => [a.author, a.bot, a.avatar]),
+    [
+      ['deploy-bot', true, 'https://avatars.githubusercontent.com/in/2?s=64&v=4'],
+      ['review-bot', true, undefined],
+      ['mike', false, 'https://avatars.githubusercontent.com/u/1?s=64&v=4'],
+      ['newcomer', undefined, undefined],
+    ],
+  );
+  assert.ok(!('bot' in pr.activity[3]) && !('avatar' in pr.activity[3]), 'a login it never saw has neither field');
+});
+
+test('fetchPr without its GraphQL read: no merge methods and no bot or avatar fields, as without gh repo view', async () => {
+  for (const out of [{ ok: false, stdout: '', stderr: 'HTTP 502' }, { ok: true, stdout: 'not json' }, { ok: true, stdout: JSON.stringify({ data: { repository: null } }) }]) {
+    const gh = fakeGh([], { 'pr view': { ok: true, stdout: JSON.stringify(view) }, 'api graphql': out });
+    const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh, { files: false });
+    assert.equal(pr.canMerge, false);
+    assert.deepEqual(pr.mergeMethods, []);
+    assert.equal(pr.activity.length, 2);
+    for (const a of pr.activity) assert.ok(!('bot' in a) && !('avatar' in a));
+  }
+  // The PR part refused (gh exits non-zero) with the repo's part there: that's used.
+  const partial = JSON.stringify({ data: { repository: { ...repo, pullRequest: null } }, errors: [{ message: 'Could not resolve to a PullRequest' }] });
+  const gh = fakeGh([], { 'pr view': { ok: true, stdout: JSON.stringify(view) }, 'api graphql': { ok: false, stdout: partial } });
+  const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh, { files: false });
+  assert.deepEqual(pr.mergeMethods, ['rebase', 'squash']);
+  assert.equal(pr.canMerge, true);
+  for (const a of pr.activity) assert.ok(!('bot' in a));
+});
+
 test('without its files, fetchPr skips the diff and says they come later', async () => {
   const calls: string[][] = [];
   const gh = fakeGh(calls, {
     'pr view': { ok: true, stdout: JSON.stringify(view) },
-    'repo view': { ok: true, stdout: JSON.stringify(repo) },
+    'api graphql': { ok: true, stdout: graph() },
   });
   const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh, { files: false });
   assert.ok(!calls.some((c) => c[1] === 'diff'), 'no gh pr diff');
@@ -160,6 +226,7 @@ test('prAct runs the matching gh command, body through a flag, never a shell', a
   await prAct(ref, { action: 'comment', body: '--admin; rm -rf /' }, gh);
   await prAct(ref, { action: 'approve' }, gh);
   await prAct(ref, { action: 'requestChanges', body: 'Please rebase' }, gh);
+  await prAct(ref, { action: 'ready' }, gh);
   assert.deepEqual(calls, [
     ['pr', 'merge', '72', '-R', 'acme/app', '--rebase'],
     ['pr', 'merge', '72', '-R', 'acme/app', '--squash'],
@@ -168,6 +235,7 @@ test('prAct runs the matching gh command, body through a flag, never a shell', a
     ['pr', 'comment', '72', '-R', 'acme/app', '--body=--admin; rm -rf /'],
     ['pr', 'review', '72', '-R', 'acme/app', '--approve'],
     ['pr', 'review', '72', '-R', 'acme/app', '--request-changes', '--body=Please rebase'],
+    ['pr', 'ready', '72', '-R', 'acme/app'],
   ]);
 });
 
@@ -200,7 +268,91 @@ test('prStates asks once per repo and keeps the answer a while', async () => {
   assert.equal(calls.length, 2, 'cached');
 });
 
+test('prStatus asks for every PR in one GraphQL call and keeps the answers 30 seconds', async () => {
+  const calls: string[][] = [];
+  const data = {
+    p0: { pullRequest: { title: 'Fix invoice totals', state: 'OPEN', isDraft: false, mergeable: 'CONFLICTING', reviewDecision: 'CHANGES_REQUESTED', updatedAt: '2026-11-20T08:00:00Z', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] }, reviewThreads: { nodes: [{ isResolved: false }, { isResolved: true }, { isResolved: false }] } } },
+    p1: { pullRequest: { title: 'Retry webhooks', state: 'MERGED', isDraft: false, mergeable: 'UNKNOWN', reviewDecision: 'APPROVED', updatedAt: '2026-11-19T08:00:00Z', commits: { nodes: [{ commit: { statusCheckRollup: null } }] }, reviewThreads: { nodes: [] } } },
+    p2: null,
+  };
+  // A repo it can't see: GraphQL answers the rest and gh exits non-zero.
+  const gh = fakeGh(calls, { 'api graphql': { ok: false, stdout: JSON.stringify({ data, errors: [{ message: 'Could not resolve' }] }) } });
+  const urls = ['https://github.com/acme/api/pull/4940', 'https://github.com/acme/emmi/pull/96', 'https://github.com/secret/x/pull/1', 'https://github.com/acme/api/pull/4940/files', 'https://example.com/x'];
+  const out = await prStatus(urls, gh, 1000);
+  assert.equal(calls.length, 1);
+  const query = calls[0].at(-1)!;
+  assert.match(query, /^query=\{p0:repository\(owner:"acme",name:"api"\)\{pullRequest\(number:4940\)/);
+  assert.match(query, /p2:repository\(owner:"secret",name:"x"\)/);
+  assert.doesNotMatch(query, /p3:/, 'the same PR linked twice is asked once');
+  assert.deepEqual(out['https://github.com/acme/api/pull/4940'], { title: 'Fix invoice totals', state: 'open', ci: 'failed', review: 'changes', mergeable: 'conflicts', unresolved: 2, updatedAt: '2026-11-20T08:00:00Z' });
+  assert.equal(out['https://github.com/acme/api/pull/4940/files']?.title, 'Fix invoice totals');
+  assert.deepEqual(out['https://github.com/acme/emmi/pull/96'], { title: 'Retry webhooks', state: 'merged', ci: '', review: 'approved', mergeable: 'unknown', unresolved: 0, updatedAt: '2026-11-19T08:00:00Z' });
+  assert.equal(out['https://github.com/secret/x/pull/1'], undefined);
+  assert.equal(Object.keys(out).length, 3);
+
+  await prStatus(urls.slice(0, 2), gh, 20_000);
+  assert.equal(calls.length, 1, 'cached');
+  forgetStates({ owner: 'acme', repo: 'api', number: 4940 });
+  await prStatus(urls.slice(0, 2), gh, 20_000);
+  assert.equal(calls.length, 2, 'a merge or close forgets it');
+  assert.match(calls[1].at(-1)!, /^query=\{p0:repository\(owner:"acme",name:"api"\)[^]*\}\}\}$/);
+  assert.doesNotMatch(calls[1].at(-1)!, /p1:/, 'the other is still fresh');
+});
+
+test('prStatus fails when gh answers nothing', async () => {
+  const gh = fakeGh([], { 'api graphql': { ok: false, stdout: '', stderr: 'gh: To get started, run: gh auth login' } });
+  await assert.rejects(prStatus(['https://github.com/acme/new/pull/1'], gh, 1000), /gh auth login/);
+});
+
 test('without gh installed, a read says to install it rather than spawn ENOENT', async () => {
   const gh = fakeGh([], { 'pr view': { ok: false, stdout: '', stderr: 'spawn gh ENOENT' } });
   await assert.rejects(fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh), /needs the gh command line tool/);
+});
+
+test('parseGithubRepoUrl reads https, ssh and git@ GitHub remotes and rejects bad names', () => {
+  assert.deepEqual(parseGithubRepoUrl('https://github.com/mikecann/threadbear.git'), { owner: 'mikecann', repo: 'threadbear' });
+  assert.deepEqual(parseGithubRepoUrl('git@github.com:mikecann/threadbear.git'), { owner: 'mikecann', repo: 'threadbear' });
+  assert.deepEqual(parseGithubRepoUrl('ssh://git@github.com/acme/web-app'), { owner: 'acme', repo: 'web-app' });
+  assert.equal(parseGithubRepoUrl('https://gitlab.com/acme/app.git'), undefined);
+  assert.equal(parseGithubRepoUrl('https://github.com/-bad/app'), undefined);
+});
+
+test('listRepoPrs deduplicates folders, caches per repo/state, and clears on forgetStates', async () => {
+  const calls: string[][] = [];
+  const gh = fakeGh(calls, {
+    'pr list -R acme/repo-list': {
+      ok: true,
+      stdout: JSON.stringify([
+        {
+          number: 18,
+          title: 'Add Watch Tower',
+          url: 'https://github.com/acme/repo-list/pull/18',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feat/wt',
+          baseRefName: 'main',
+          author: { login: 'mike' },
+          additions: 120,
+          deletions: 14,
+          reviewDecision: 'APPROVED',
+          statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+          updatedAt: '2026-12-08T04:00:00Z',
+        },
+      ]),
+    },
+  });
+  const resolveRepo = (f: string) => (f.includes('a') ? { owner: 'acme', repo: 'repo-list' } : undefined);
+  const first = await listRepoPrs(['/tmp/a1', '/tmp/a2', '/tmp/none'], { state: 'open', resolveRepo }, gh, 1000);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(first.repos, ['acme/repo-list']);
+  assert.equal(first.prs.length, 1);
+  assert.equal(first.prs[0]?.ci, 'passed');
+  assert.equal(first.prs[0]?.review, 'approved');
+  // Cached within 45s
+  await listRepoPrs(['/tmp/a1'], { state: 'open', resolveRepo }, gh, 10_000);
+  assert.equal(calls.length, 1);
+  // forgetStates invalidates
+  forgetStates({ owner: 'acme', repo: 'repo-list', number: 18 });
+  await listRepoPrs(['/tmp/a1'], { state: 'open', resolveRepo }, gh, 10_000);
+  assert.equal(calls.length, 2);
 });

@@ -136,10 +136,21 @@ pub(crate) fn open_web_page(url: &str, cx: &mut App) {
 /// browser (or an agent's tab already on it), a file through `open_file` (a relative one from `cwd`), anything
 /// else only once Mike says yes to it.
 pub(crate) fn open_link(url: &str, origin: Origin, cwd: &str, cx: &mut App) {
+    // Threadbear's own settings link opens Settings directly inside the app
+    // instead of handing back to the system.
+    if let Some(tab) = crate::deep_links::settings_tab(url) {
+        if let Some(app) = cx.try_global::<GateNotices>().and_then(|n| n.0.upgrade()) {
+            // Defer past the click's own view update, as `refuse` does.
+            cx.defer(move |cx| {
+                app.update(cx, |app, cx| app.open_settings(Some(tab), cx));
+            });
+        }
+        return;
+    }
     match policy::link_kind(url) {
         LinkKind::Web(web) => open_web_page(&web, cx),
         LinkKind::File(path) => match policy::absolute(&path, cwd, &crate::files::home_dir()) {
-            Some(path) => open_file(&path, origin, cx),
+            Some(path) => open_link_file(&path, origin, cx),
             None => refuse(
                 format!(
                     "Threadbear couldn't tell where {} is.",
@@ -217,6 +228,39 @@ pub(crate) fn open_in_chrome_profile(url: &str, directory: &str, cx: &mut App) {
     }
     #[cfg(not(target_os = "macos"))]
     system_open(&web, cx);
+}
+
+/// A web page in a new tab of one of Chrome's windows, brought to the
+/// front, for a pick from "Open in Chrome ›": BrowserBear's extension in
+/// that window's profile opens it (`CHROME_OPEN_COMMAND`). Only a web
+/// address goes, as with a profile. If the window has closed since the menu
+/// opened, or BrowserBear can't, the page goes to the default browser. A
+/// scripted app asks too: its BrowserBear is the specs' stand-in, never the
+/// real one (`agent_browser::HOME`).
+pub(crate) fn open_in_chrome_window(url: &str, profile: &str, window: i64, cx: &mut App) {
+    let LinkKind::Web(web) = policy::link_kind(url) else {
+        open_web(url, cx);
+        return;
+    };
+    let profile = profile.to_owned();
+    cx.spawn(async move |cx| {
+        let page = web.clone();
+        let opened = cx
+            .background_executor()
+            .spawn(async move {
+                crate::agent_browser::ask_once(
+                    threadbear_core::reply_links::CHROME_OPEN_COMMAND,
+                    serde_json::json!({ "profile": profile, "windowId": window, "url": page }),
+                    std::time::Duration::from_secs(5),
+                )
+                .is_ok()
+            })
+            .await;
+        if !opened {
+            cx.update(|cx| system_open(&web, cx));
+        }
+    })
+    .detach();
 }
 
 /// The running Chrome's bundle, if there is one.
@@ -448,7 +492,7 @@ pub(crate) fn is_running(_bundle_id: &str) -> bool {
 fn open_other(url: &str, cx: &mut App) {
     if policy::is_own_scheme(url) {
         refuse(
-            "Threadbear's own links only open threads from inside a thread.".to_owned(),
+            "Threadbear's own links only open threads and Settings inside Threadbear.".to_owned(),
             cx,
         );
         return;
@@ -462,9 +506,39 @@ fn open_other(url: &str, cx: &mut App) {
         return;
     };
     let url = url.to_owned();
-    ask(policy::link_question(&url, &app), cx, move |cx, _| {
+    ask(link_question(&url, &app), cx, move |cx, _| {
+        // The app it starts now, not only when asked: one that claimed the
+        // scheme while the question was up isn't started on that yes.
+        if !still_opens_in(&url, &app) {
+            refuse(
+                "A different app took over that kind of link while you were deciding, so it wasn't opened. Click it again to see which.".to_owned(),
+                cx,
+            );
+            return;
+        }
         system_open(&url, cx)
     });
+}
+
+#[cfg(target_os = "macos")]
+fn still_opens_in(url: &str, app: &OpeningApp) -> bool {
+    app_for_link(url).is_some_and(|now| now.path == app.path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn still_opens_in(_url: &str, _app: &str) -> bool {
+    true
+}
+
+/// Where the system can say which app, the question says where it is too.
+#[cfg(target_os = "macos")]
+fn link_question(url: &str, app: &OpeningApp) -> policy::Question {
+    policy::link_question_for(url, app)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn link_question(url: &str, app: &str) -> policy::Question {
+    policy::link_question(url, app)
 }
 
 // ---------------------------------------------------------------- rich text
@@ -535,7 +609,19 @@ fn clicked(url: &str, event: &ClickEvent, origin: Origin, base: &str, cx: &mut A
 /// it can't place opens without asking once Mike has said always open that
 /// kind in that app. `path` is absolute.
 pub(crate) fn open_file(path: &str, origin: Origin, cx: &mut App) {
-    match policy::decide_file(path, origin, &app_for) {
+    open_decided(path, policy::decide_file(path, origin, &app_for), cx);
+}
+
+/// `open_file` for a file a link names (a reply's link or inline-code path,
+/// a page's, a pin's link, a path in Terminal): one whose name or real path
+/// hides or reorders text, or is too long to show whole, isn't opened
+/// (`decide_link_file`, Daybreak 235).
+pub(crate) fn open_link_file(path: &str, origin: Origin, cx: &mut App) {
+    open_decided(path, policy::decide_link_file(path, origin, &app_for), cx);
+}
+
+fn open_decided(path: &str, verdict: FileVerdict, cx: &mut App) {
+    match verdict {
         FileVerdict::Open {
             url, look, with, ..
         } => {
@@ -1281,14 +1367,23 @@ fn app_for(_file: &Path) -> Option<OpeningApp> {
     None
 }
 
-/// The app a link would start, by name, or None if nothing opens it.
+/// The app a link would start, or None if nothing opens it: named and
+/// placed as the real app, links followed, as `app_for` does for a file.
 #[cfg(target_os = "macos")]
-fn app_for_link(link: &str) -> Option<String> {
+fn app_for_link(link: &str) -> Option<OpeningApp> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSString, NSURL};
     let url = NSURL::URLWithString(&NSString::from_str(link))?;
     let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?;
-    describe_app(&app).map(|a| a.name)
+    match app
+        .path()
+        .and_then(|p| policy::real_path(Path::new(&p.to_string())).ok())
+    {
+        Some(real) => describe_app(&NSURL::fileURLWithPath(&NSString::from_str(
+            &real.to_string_lossy(),
+        ))),
+        None => describe_app(&app),
+    }
 }
 
 /// Elsewhere the system can't be asked, so the link's scheme stands for its app.
@@ -1304,7 +1399,14 @@ fn app_for_link(link: &str) -> Option<String> {
 /// will open: Settings › Phone & browser names a browser's sign-in after it
 /// (`DefaultBrowser`). Only asks; nothing opens.
 pub(crate) fn default_browser() -> Option<String> {
-    app_for_link("https://example.com").filter(|_| cfg!(target_os = "macos"))
+    #[cfg(target_os = "macos")]
+    {
+        app_for_link("https://example.com").map(|app| app.name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]

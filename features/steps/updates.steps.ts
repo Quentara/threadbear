@@ -11,6 +11,13 @@ When('the runner starts building main at {string} for {string}', async function 
   await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'building', commit, subject } });
 });
 
+// Main's build waiting for its check hosts (protocol hostWait), today from
+// 9:12 am to 3:12 pm where the app runs.
+When('the runner is waiting for cloud and tinker-desk to check main at {string}', async function (this: ThreadbearWorld, commit: string) {
+  const today = (h: number, m: number) => { const d = new Date(); d.setHours(h, m, 0, 0); return d.toISOString(); };
+  await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'idle', commit, hostWait: { since: today(9, 12), until: today(15, 12), hosts: ['cloud', 'tinker-desk'] } } });
+});
+
 When('Mike has a release of 10 Nov with 3 new changes', async function (this: ThreadbearWorld) {
   const release = {
     tag: 'release/2026-11-10',
@@ -26,10 +33,12 @@ When('Mike has a release of 10 Nov with 3 new changes', async function (this: Th
 // and 15 Nov with no entry yet, so its notes show.
 When('Mike has releases of 14 to 16 Nov with cards on the What\'s new page', async function (this: ThreadbearWorld) {
   const site = 'https://threadbear.mikecann.app';
+  // The panel shows local dates. Keep each fixture on its named day wherever it runs.
+  const localNoon = (day: number) => new Date(2026, 10, day, 12).toISOString();
   const card = (kind: string, title: string, file: string, clip = false) => ({ kind, title, text: `What ${title} does.`, picture: `${site}/media/changelog/${file}`, ...(clip ? { clip: true } : {}) });
   const release = {
     tag: 'release/2026-11-16',
-    date: '2026-11-16T09:00:00+08:00',
+    date: localNoon(16),
     commit: '0123456789abcdef0123456789abcdef01234567',
     changes: 41,
     subjects: ['Pairing: a one-use code'],
@@ -39,9 +48,9 @@ When('Mike has releases of 14 to 16 Nov with cards on the What\'s new page', asy
       { commit: '3', why: 'Pairing used a reusable token' },
     ],
     notes: [
-      { tag: 'release/2026-11-16', date: '2026-11-16T09:00:00+08:00', lines: ['Code review picks its reviewers'] },
-      { tag: 'release/2026-11-15', date: '2026-11-15T09:00:00+08:00', lines: ["A note for a day the page hasn't got yet"] },
-      { tag: 'release/2026-11-14', date: '2026-11-14T09:00:00+08:00', lines: ['Open Anything'] },
+      { tag: 'release/2026-11-16', date: localNoon(16), lines: ['Code review picks its reviewers'] },
+      { tag: 'release/2026-11-15', date: localNoon(15), lines: ["A note for a day the page hasn't got yet"] },
+      { tag: 'release/2026-11-14', date: localNoon(14), lines: ['Open Anything'] },
     ],
     changelog: {
       page: `${site}/changelog`,
@@ -91,6 +100,11 @@ When("the app has no update on its way", async function (this: ThreadbearWorld) 
 
 When("the app's next version is waiting for a Mac to build it on", async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'updates', preview: 'waiting' });
+});
+
+// Made up with "cargo: command not found" as the line its log ends on.
+When("the app's last build from main failed", async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'updates', preview: 'failed' });
 });
 
 When("the app's next version is waiting for main to settle", async function (this: ThreadbearWorld) {
@@ -210,10 +224,51 @@ Then('the update popover says {string}', async function (this: ThreadbearWorld, 
   assert.fail(`the popover doesn't say "${line}": ${JSON.stringify(lines)}`);
 });
 
+When('I press {string} in the update popover', async function (this: ThreadbearWorld, tip: string) {
+  await this.app.do({ cmd: 'click', tipPrefix: tip });
+});
+
+// The popover closed by what was pressed in it, and the line it would say now.
+Then('the update popover has closed, saying {string}', async function (this: ThreadbearWorld, line: string) {
+  let lines: string[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    lines = JSON.parse(okValue(await this.app.do({ cmd: 'updates' }))) as string[];
+    if (lines.includes(`popover: closed, ${line}`)) return;
+    await new Promise((done) => setTimeout(done, 200));
+  }
+  assert.fail(`the popover isn't closed saying "${line}": ${JSON.stringify(lines)}`);
+});
+
 When('the web runtime needs a security update', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'idle', webRuntimeProblem: "Web runtime: CEF is over two weeks behind stable. Chromium's sandbox is off." } });
 });
 
 When('the web runtime is behind but waiting on cef-rs', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'idle', webRuntimeNote: "Web runtime: CEF is over two weeks behind stable. Waiting on cef-rs to support it. Chromium's sandbox is off." } });
+});
+
+Then('the Updates panel has no old app changes left', async function (this: ThreadbearWorld) {
+  await this.until('no old app changes', (d) => d.updates?.shown && !d.updates.lines.includes('# Not in the new app yet'));
+});
+
+When('my running copy has two highlights from 14 Dec', async function (this: ThreadbearWorld) {
+  const site = 'https://threadbear.mikecann.app';
+  const card = (title: string, name: string) => ({ kind: 'changed', title, text: 'A public change.', picture: `${site}/media/changelog/2026-12-14/${name}.webp` });
+  const tour = { offer: true, tag: 'release/2026-12-14', link: `${site}/changelog#2026-12-14`, highlights: [
+    card('Persistent mode for Codex', 'persistent'), card('Your pool can switch models', 'pool'),
+  ] };
+  await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'idle', tour } });
+});
+
+Then('the release tour says {string}', async function (this: ThreadbearWorld, line: string) {
+  await this.until(line, (d) => d.updates?.lines.includes(line));
+});
+
+When('I press {string} on the release tour', async function (this: ThreadbearWorld, tip: string) {
+  await this.app.do({ cmd: 'click', tipPrefix: tip });
+});
+
+Then('the release invitation has gone', async function (this: ThreadbearWorld) {
+  await this.until('the release available only for replay', (d) => d.updates?.lines.includes('What’s new · 14 Dec')
+    && !d.updates.lines.some(line => line.includes('highlights from') || line.includes(' of 2 · ')));
 });

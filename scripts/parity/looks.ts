@@ -25,6 +25,7 @@ import { loadConfig } from '../../runner/src/config.ts';
 import { discoverAccounts } from '../../runner/src/accounts.ts';
 import { cliEnv } from '../../runner/src/adapters/claude/adapter.ts';
 import { pickInPool } from '../../runner/src/pools.ts';
+import { useYearTokenHome } from '../../runner/src/year-token.ts';
 import { OPUS } from '../../runner/src/models/index.ts';
 import { outermostBraces } from '../../runner/src/linear-text.ts';
 import type { Account, Pool } from '../../runner/src/protocol.ts';
@@ -55,7 +56,7 @@ const CHOSEN = Object.values(DRAWN).flatMap((row) =>
 );
 
 export type Difference = { surface: string; what: string };
-type Look = { name: string; differences: Difference[]; error?: string };
+type Look = { name: string; differences: Difference[]; error?: string; compared?: true };
 
 const SYSTEM = `You compare screenshots of one chat thread in Threadbear, an app for running AI agent threads, as drawn by different apps. The first picture is the Mac app: the reference. The others are the same thread on other apps (named before each picture). Your job is to find where another app draws the thread's content differently from the reference, in a way a careful user would call a bug.
 
@@ -71,9 +72,10 @@ Never report these, they are expected between platforms:
 - the message box (composer) and its controls, placeholders, model or account pickers;
 - fonts, sizes, colours, spacing, corner radii, icons, line wrapping, widths, dark shades, native control styles (a checkbox vs a radio circle), button wording like "Archive" vs an archive icon;
 - a card's own chrome: its heading label ("Decision needed", "Needs you", "Done"), a collapse chevron, an archive button, a free-answer row like "Something else..." (the message box covers it); and a card holding nothing but that chrome (a bare "Done" with Archive) being left out. Its content (questions, options, notes, follow-ups, links, findings) still counts;
-- buttons that act on the thread (Send back, Approve, Archive, Retry): not every app has every action, by design;
+- buttons that act on the thread (Send back, Approve, Archive, Retry): not every app has every action, by design. That includes the reference's small help (?) icon at the end of a follow-up or option row: it asks the agent what that line means, it isn't a note being left out;
 - a picture the reference itself couldn't load (a grey box saying "Couldn't get it ..."): the run's pictures don't reach every app, so its absence elsewhere isn't a difference;
 - collapsed activity rows ("Worked", "Used a tool", tool rows) differing in wording, timings like "0 ms", or being shown vs folded;
+- a note (a pill on a thin line across the thread) opened into a box under it holding its whole sentence on one app and closed on another: the run opens the phones' notes so their words can be read;
 - timestamps and dates;
 - text cut off at the edge of a picture or scrolled out of view on a smaller screen, if the rest of the picture agrees with it.
 ${CHOSEN.join('\n')}
@@ -86,6 +88,11 @@ Answer with JSON only, no prose: {"differences":[{"surface":"<the app's name as 
 // from the live runner where it answers.
 function logins(): { pool: Pool; accounts: Account[]; claudePath: string } {
   const cfg = loadConfig(process.env, { readOnly: true });
+  // Where the runner keeps each login's year-long token (year-token.ts):
+  // read there, moving nothing. Without it the CLI falls back to the
+  // folder's own sign-in, which runs out after about 28 days (17 Dec: every
+  // login had, and the whole check was skipped).
+  useYearTokenHome(cfg, false);
   const poolId = cfg.models.pool;
   if (!poolId) throw new Error('small model calls are off on this runner (models.pool)');
   let accounts = discoverAccounts(cfg);
@@ -137,7 +144,10 @@ function ask(claudePath: string, account: Account, content: unknown[]): Promise<
       const text = typeof result?.result === 'string' ? result.result : '';
       if (result && !result.is_error && text) return resolve({ ok: true, text });
       const message = (text || err || `claude exited ${code}`).trim().slice(0, 300);
-      resolve({ ok: false, limit: /limit|out of (extra )?usage/i.test(message), message });
+      // "Failed to authenticate: this login reached its time limit" is a
+      // sign-in that ran out, not a usage limit: say so rather than try
+      // the next login and blame the pool's room.
+      resolve({ ok: false, limit: !/authenticat/i.test(message) && /limit|out of (extra )?usage/i.test(message), message });
     });
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
@@ -166,7 +176,7 @@ async function look(i: number, name: string, tmp: string, who: ReturnType<typeof
       const parsed = JSON.parse(outermostBraces(r.text) ?? '') as { differences?: Difference[] };
       const labels = new Set<string>(others.map(([l]) => l));
       const differences = (parsed.differences ?? []).filter((d) => labels.has(d.surface) && typeof d.what === 'string' && d.what.trim());
-      return { name, differences };
+      return { name, differences, compared: true };
     } catch {
       return { name, differences: [], error: `an answer that isn't JSON: ${r.text.slice(0, 200)}` };
     }

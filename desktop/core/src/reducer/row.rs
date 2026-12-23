@@ -27,6 +27,12 @@ pub struct Row {
     /// Shown inside an open work group. Set on display rows only; the same
     /// item renders differently there.
     pub in_group: bool,
+    /// When the event that made it happened (its `ts`), kept for the rows that
+    /// show a time: a system note's pill says it.
+    pub at: Option<String>,
+    /// The thread a note's follow-up was started in (`startedThreadId`):
+    /// its pill opens it.
+    pub started_thread: Option<String>,
 }
 
 impl Row {
@@ -38,6 +44,8 @@ impl Row {
             turn_id,
             content,
             in_group: false,
+            at: None,
+            started_thread: None,
         }
     }
 
@@ -67,7 +75,6 @@ pub enum RowKind {
     Group,
     Working,
     Background,
-    Changes,
     Gap,
     PlanCard,
     /// Another lab's review of the turn's change: a quiet line in the
@@ -97,7 +104,6 @@ impl RowKind {
             RowKind::Group => "group",
             RowKind::Working => "working",
             RowKind::Background => "background",
-            RowKind::Changes => "changes",
             RowKind::Gap => "gap",
             RowKind::PlanCard => "planCard",
             RowKind::LabReview => "labReview",
@@ -123,6 +129,8 @@ pub struct TextItem {
     pub is_narration: bool,
     /// One reply's reply: the turn's reply, whatever else the turn wrote.
     pub is_final: bool,
+    /// Queued CLI part index (0 for the initial part, 1+ after a queued rollover).
+    pub part: u32,
 }
 
 impl TextItem {
@@ -236,6 +244,36 @@ impl UserMessage {
         }
     }
 
+    /// A message from a schedule or another thread's agent: drawn as one
+    /// line until it's clicked open, as more of them came in (email doorbell
+    /// checks, threads briefing each other) and each ran a card tall (Mike,
+    /// 3 Dec 2026). A move's note and the runner's own notes don't fold.
+    pub fn folds(&self) -> bool {
+        self.is_from_schedule() || self.agent_header().is_some_and(|h| h.moved_to.is_none())
+    }
+
+    /// The folded line's words: what a schedule's check found when it found
+    /// something (the brief is the same every run), or else the message's
+    /// first sentence, without its Markdown.
+    pub fn gist(&self) -> String {
+        let body = match (self.scheduled_header(), self.agent_header()) {
+            (Some(h), _) => h.body,
+            (None, Some(h)) => h.body,
+            (None, None) => self.text.clone(),
+        };
+        if let Some(at) = body.rfind(FOUND) {
+            return check_found(&body[at..]).unwrap_or_else(|| first_sentence(&body[..at]));
+        }
+        first_sentence(&body)
+    }
+
+    /// What a schedule's check found, when it found something: the first
+    /// line after "Its check found this:", clipped as the gist is.
+    pub fn check_found(&self) -> Option<String> {
+        let body = self.scheduled_header()?.body;
+        check_found(&body[body.rfind(FOUND)?..])
+    }
+
     /// Sent by another thread's agent, or by this thread's own agent as the
     /// `then` of a `move_thread`: drawn as a card, not Mike's bubble.
     pub fn agent_header(&self) -> Option<AgentHeader> {
@@ -320,6 +358,52 @@ impl ScheduledHeader {
     }
 }
 
+const FOUND: &str = "Its check found this:";
+
+/// The first line of words after `FOUND`, which `from` starts with.
+fn check_found(from: &str) -> Option<String> {
+    let found = crate::thread_find::markdown_words(&from[FOUND.len()..]);
+    let line = found.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(clip(&found_words(line)))
+}
+
+/// A folded message's first sentence: its first line of words, up to the
+/// first full stop, question or exclamation mark followed by a space.
+fn first_sentence(markdown: &str) -> String {
+    let words = crate::thread_find::markdown_words(markdown);
+    let Some(line) = words.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|stop| line.find(stop))
+        .min()
+        .map_or(line.len(), |at| at + 1);
+    clip(&line[..end])
+}
+
+/// A check's line as words: a check that prints tab-separated fields after
+/// its words ("PR #65178 changed: OPEN\t2\t2\t893d05f92c81…") keeps only
+/// the words, as the fields drew as wide gaps and a commit's whole hash on
+/// the folded line (Mike, 18 Dec 2026); the whole output is in the opened
+/// message. Runs of spaces close up too.
+fn found_words(line: &str) -> String {
+    let words = match line.split_once('\t') {
+        Some((before, _)) if !before.trim().is_empty() => before,
+        _ => line,
+    };
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// At most 300 characters: the line truncates long before that, and a
+/// whole paragraph needn't be laid out to be cut.
+fn clip(line: &str) -> String {
+    match line.char_indices().nth(300) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_owned(),
+    }
+}
+
 // `text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)`.
 fn split_first_line(s: &str) -> (&str, Option<&str>) {
     let mut parts = text::split_lf(s).into_iter();
@@ -385,7 +469,20 @@ impl ToolItem {
     }
 
     pub fn failed(&self) -> bool {
-        self.result.as_ref().map(|r| !r.ok).unwrap_or(false)
+        self.result.as_ref().map(|r| !r.ok).unwrap_or(false) && !self.sent_back()
+    }
+
+    /// An end_turn the runner sent back with one of its once-a-turn notes
+    /// ("Not ended: read this card as the user will."). The runner returns an
+    /// error so the agent knows the turn didn't end, not because end_turn broke.
+    pub fn sent_back(&self) -> bool {
+        let Some(result) = self.result.as_ref().filter(|r| !r.ok) else {
+            return false;
+        };
+        let name = self.name();
+        name.starts_with("mcp__threadbear")
+            && name.ends_with("__end_turn")
+            && result.text.trim_start().starts_with("Not ended")
     }
 
     /// The diffs to show: the runner's `edit.diff`s if it sent any,
@@ -588,7 +685,6 @@ pub enum RowContent {
     Group(WorkGroup),
     Working(WorkingStatus),
     Background(BackgroundStatus),
-    Changes(ChangedFiles),
     /// "6 min later · Mine the repo finished" before a turn background work
     /// woke.
     Gap(TurnGap),
@@ -633,7 +729,6 @@ impl RowContent {
             RowContent::Group(_) => RowKind::Group,
             RowContent::Working(_) => RowKind::Working,
             RowContent::Background(_) => RowKind::Background,
-            RowContent::Changes(_) => RowKind::Changes,
             RowContent::Gap(_) => RowKind::Gap,
             RowContent::LabReview(_) => RowKind::LabReview,
         }
@@ -668,7 +763,11 @@ impl RowContent {
         let moved = text.starts_with("Moved to ")
             && text.contains(": ")
             && !text.contains("The session carries on there");
-        moved || text.contains(" Carrying on at ") || text.starts_with("Won't carry on by itself")
+        moved
+            || text.starts_with("Model changed by the pool on ")
+            || is_out_of_text(text)
+            || text.contains(" Carrying on at ")
+            || text.starts_with("Won't carry on by itself")
     }
 
     /// The note an early Stop leaves when it keeps Mike's message (and its
@@ -704,13 +803,65 @@ impl RowContent {
         matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
     }
 
+    /// The note a replacement cloud box leaves when its last machine stopped
+    /// before saving (`boxLost`, runner/src/runner/new-threads.ts): never folds
+    /// into a turn's work, so the warning stays visible in the transcript.
+    pub fn is_box_lost_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with("This thread's earlier messages are gone"))
+    }
+
+    /// The notes that an email holds the thread back until Mike writes, and
+    /// that his message lifted it (`outside`, runner/src/runner/outside.ts):
+    /// they say why its agent asks before sending, so they never fold.
+    pub fn is_outside_note(&self) -> bool {
+        const STARTS: &[&str] = &[
+            "An email started this, so",
+            "Something from outside started this, so",
+            "You've written here, so its agent is back",
+            "You switched to Full access, so ",
+        ];
+        matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
+    }
+
     /// A note that never folds into a turn's work: Mike came to the thread
     /// to read it.
     pub fn is_standalone_note(&self) -> bool {
         self.is_wake_note()
+            // An agent switch doesn't mean a preceding usage limit was handled.
+            || matches!(self, RowContent::Note(text) if text.starts_with("Login changed by ") || text.starts_with("Model changed by "))
             || self.is_login_note()
             || self.is_saved_message_note()
             || self.is_place_note()
+            || self.is_box_lost_note()
+            || self.is_outside_note()
+            || self.is_started_thread_note()
+    }
+
+    /// The note a done card's Start it in a new thread leaves
+    /// (`threads.carryOn`, runner/src/runner/new-threads.ts): Mike started
+    /// that thread from here, so it never folds into the turn's work.
+    pub fn is_started_thread_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with(STARTED_NOTE))
+    }
+
+    /// The "Hibernating until \"Review: ...\"" note left while waiting on
+    /// another lab's review (hibernation.ts `waitOnReview`, lab-review.ts).
+    /// Stays visible while still hibernating, then folds into `Worked for …`
+    /// once the review wakes the thread.
+    pub fn is_review_hibernate_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with("Hibernating until \"Review: "))
+    }
+
+    /// The "Woke up...: <who> reviewed the change." / "the review panel
+    /// reviewed the change." note emitted when a code review comes back
+    /// (hibernation.ts `deliverReview`, `deliverPanel`). Folds into
+    /// `Worked for …` when the review round it woke folds too.
+    pub fn is_review_wake_note(&self) -> bool {
+        matches!(
+            self,
+            RowContent::Note(text)
+                if text.starts_with("Woke up") && (text.ends_with(" reviewed the change.") || text.ends_with("the review ended without a verdict."))
+        )
     }
 
     /// What hovering a note explains, when it names something Mike may not
@@ -732,13 +883,13 @@ impl RowContent {
     }
 }
 
-/// What the quiet inbox is (runner/src/experiments/quietInboxMine.md), for
-/// hovering the line it leaves in a thread it archived or that came back.
-/// Broken into lines by hand: the tooltip doesn't wrap, and one line ran
-/// off the window (Gemini's review, 25 Nov 2026).
-pub const QUIET_INBOX_TIP: &str = "Quiet inbox is an experiment: when one of your own threads\n\
-finishes with nothing for you, Opus guesses whether you needed\n\
-to read the reply, and if not, the thread goes straight to Archived.\n\
+/// What Quiet inbox is (Settings > Notifications > Quiet inbox, `quietInbox` in
+/// runner.json), for hovering the line it leaves in a thread it archived or
+/// that came back. Broken into lines by hand: the tooltip doesn't wrap, and
+/// one line ran off the window (Gemini's review, 25 Nov 2026).
+pub const QUIET_INBOX_TIP: &str = "When one of your own threads finishes with nothing for you,\n\
+Quiet inbox asks a model whether you needed to read the reply,\n\
+and if not, archives the thread straight away (Settings > Notifications > Quiet inbox).\n\
 If it hid one you wanted, right-click the thread and pick\n\
 Should Have Shown Me.";
 
@@ -762,6 +913,8 @@ impl AskNote {
 pub struct AsksCard {
     /// The seq of the turn.completed the asks came with.
     pub seq: i64,
+    /// The first turn that asked for this decision, also the draft's key.
+    pub source_seq: i64,
     pub asks: Vec<Ask>,
     pub ticked: BTreeSet<i64>,
     pub resolved: BTreeSet<i64>,
@@ -774,20 +927,59 @@ pub struct AsksCard {
     pub next_pick: Option<String>,
     /// Index into `next` of the agent's recommendation when `next_pick` is "one".
     pub next_suggested: Option<usize>,
+    /// Why the agent suggests each follow-up (end_turn's `nextNotes`), by
+    /// position in `next`; "" where it gave none.
+    pub next_notes: Vec<String>,
     pub picked_next: BTreeSet<i64>,
     /// The follow-ups whose "?" is on, by index.
     pub explain_next: BTreeSet<i64>,
+    /// The follow-ups started in a new thread (`threads.carryOn`), by
+    /// index: the thread each made, read from the note the runner leaves.
+    pub started_next: BTreeMap<i64, String>,
     /// What Mike has written and pasted in the boxes under the asks.
     pub notes: BTreeMap<i64, AskNote>,
     /// The done card's loose ends, as the runner checked them: None when
     /// it didn't, empty when nothing's left.
     pub loose_ends: Option<Vec<LooseEnd>>,
+    /// The thread's background work while a done card is up (sub-agents,
+    /// shell jobs, a result about to be read): the card holds Done and
+    /// Archive until it's all over, as the agent's "nothing needed" came
+    /// while a land or a build was still going (Ville, 12 Nov).
+    pub running: Vec<BackgroundTask>,
+}
+
+/// How the note a done card's Start it in a new thread leaves begins:
+/// `Started a new thread from a follow-up: "<row>".`, the row cut to 120
+/// characters with "..." (runner/src/runner/new-threads.ts).
+const STARTED_NOTE: &str = "Started a new thread from a follow-up";
+
+/// Of `rows`, the one the note names: the row its words are, else the only
+/// row they start when the runner cut them short ("Run the tests..." could
+/// be either of two rows, so it names neither).
+pub(crate) fn started_note_row<'a>(
+    note: &str,
+    rows: impl Iterator<Item = (usize, &'a str)> + Clone,
+) -> Option<usize> {
+    let quoted = note
+        .strip_prefix(STARTED_NOTE)
+        .and_then(|rest| rest.strip_prefix(": \""))
+        .and_then(|rest| rest.strip_suffix("\"."))?;
+    if let Some((i, _)) = rows.clone().find(|(_, row)| *row == quoted) {
+        return Some(i);
+    }
+    let start = quoted.strip_suffix("...").filter(|s| !s.is_empty())?;
+    let mut starting = rows.filter(|(_, row)| row.starts_with(start));
+    match (starting.next(), starting.next()) {
+        (Some((i, _)), None) => Some(i),
+        _ => None,
+    }
 }
 
 impl AsksCard {
     pub fn new(seq: i64, asks: Vec<Ask>) -> AsksCard {
         AsksCard {
             seq,
+            source_seq: seq,
             asks,
             ticked: BTreeSet::new(),
             resolved: BTreeSet::new(),
@@ -796,15 +988,32 @@ impl AsksCard {
             next: Vec::new(),
             next_pick: None,
             next_suggested: None,
+            next_notes: Vec::new(),
             picked_next: BTreeSet::new(),
             explain_next: BTreeSet::new(),
+            started_next: BTreeMap::new(),
             notes: BTreeMap::new(),
             loose_ends: None,
+            running: Vec::new(),
         }
+    }
+
+    /// An open done card with background work still going: it says Still
+    /// running, with no Archive, and turns into Done once that's over.
+    pub fn still_running(&self) -> bool {
+        self.is_done() && self.is_open && !self.running.is_empty()
     }
 
     pub fn next_pick_one(&self) -> bool {
         self.next_pick.as_deref() == Some("one") && self.next.len() > 1
+    }
+
+    /// Why the agent suggests follow-up `index`, when it said.
+    pub fn next_note(&self, index: usize) -> Option<&str> {
+        self.next_notes
+            .get(index)
+            .map(String::as_str)
+            .filter(|n| !n.is_empty())
     }
 
     pub fn can_answer(&self, index: usize) -> bool {
@@ -869,25 +1078,14 @@ pub struct BackgroundStatus {
     pub tasks: Vec<BackgroundTask>,
 }
 
-/// The "Edited 3 files" card at the end of a turn that changed files
-/// (`ChangedFiles`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ChangedFiles {
-    pub turn_id: String,
-    pub files: Vec<ChangedFile>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ChangedFile {
-    pub path: String,
-    pub added: i64,
-    pub removed: i64,
-    /// Every successful edit to the file in the turn, in order.
-    pub diffs: Vec<EditDiff>,
-    /// Its diff is open under it in the card.
-    pub is_expanded: bool,
-    /// Its open diff shows every line, not just the first few.
-    pub shows_all: bool,
-    /// The thread's working folder.
-    pub root: Option<String>,
+/// A usage limit's amber note (`note_view::out_of`): "Out of Claude: now on
+/// Gemini Neon." or a pinned thread's "Out of Claude: back Thu 2:36 pm.".
+/// It always names the model or login on a line of its own.
+pub(crate) fn is_out_of_text(text: &str) -> bool {
+    let mut lines = text.split('\n').map(str::trim);
+    lines
+        .next()
+        .and_then(|head| head.strip_prefix("Out of "))
+        .is_some_and(|head| head.contains(": "))
+        && lines.any(|l| l.starts_with("Model: ") || l.starts_with("Login: "))
 }

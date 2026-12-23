@@ -72,12 +72,29 @@ test("the gate covers every function node:child_process has that starts a proces
 
 // Workers that refuse to start once the gate is installed (the test below
 // checks each does).
-const WORKERS_REFUSED_IN_BOX = ['trust-off-thread.ts'];
+const WORKERS_REFUSED_IN_BOX = ['trust-off-thread.ts', 'updates/codex-integrity.ts', 'archive-search.ts'];
 
 test("the trust worker won't start once the gate is installed", async () => {
   const { TrustOffThread } = await import('../../src/trust-off-thread.ts');
   installSpawnGate();
   assert.throws(() => new TrustOffThread(), /No trust worker in box mode/);
+});
+
+test("the Codex check worker won't start once the gate is installed", async () => {
+  const { startJob } = await import('../../src/updates/codex-integrity.ts');
+  installSpawnGate();
+  assert.throws(() => startJob('/nowhere', {}), /No Codex check worker in box mode/);
+});
+
+test("the thread index's workers won't start once the gate is installed", async () => {
+  const { ArchiveSearch } = await import('../../src/archive-search.ts');
+  const { KnownValues } = await import('../../src/secret-values.ts');
+  const { nullLogger } = await import('../../src/log.ts');
+  installSpawnGate();
+  assert.throws(
+    () => new ArchiveSearch({ home: '/nowhere', log: nullLogger, on: () => true, known: new KnownValues({ env: {}, folders: false }), scrub: (t) => t, threads: () => [], thread: () => undefined }),
+    /No thread index worker in box mode/,
+  );
 });
 
 test('nothing in runner/src starts a process past the gate', () => {
@@ -93,7 +110,7 @@ test('nothing in runner/src starts a process past the gate', () => {
   const problems: string[] = [];
   for (const f of files) {
     const text = fs.readFileSync(f, 'utf8');
-    const rel = path.relative(SRC, f);
+    const rel = path.relative(SRC, f).split(path.sep).join('/');
     // Process bindings below child_process, or another module that starts processes.
     if (/\bprocess\.binding\(|\binternalBinding\(|spawn_wrap|process_wrap|\bposix_spawn/.test(text)) problems.push(`${rel}: a process binding`);
     if (/from ['"](node:)?(cluster|worker_threads)['"]/.test(text) && /\bexecArgv|\bfork\(/.test(text) && !WORKERS_REFUSED_IN_BOX.includes(rel)) problems.push(`${rel}: cluster or worker processes`);

@@ -28,11 +28,40 @@ Feature: Projects: the list, the page of cards and a project's own page
     And the sidebar's project "Threadbear" lists "Why is the build slow on CI?"
     And the sidebar's project "Not in a project" lists "Ship the beta to TestFlight"
 
+  # The Swift app is frozen; projects start collapsed in the GPUI sidebar.
+  @projects.list
+  Scenario: Projects in the sidebar start collapsed and expand from their thread toggle
+    When I show the Projects page
+    Then the sidebar's project "Threadbear" is collapsed
+    And the sidebar's project "Photo sync" is collapsed
+    And the sidebar's project "Not in a project" is collapsed
+    When I press the control "Show Threadbear's threads"
+    Then the sidebar's project "Threadbear" is expanded
+    And no project page is open
+    When I press the control "Hide Threadbear's threads"
+    Then the sidebar's project "Threadbear" is collapsed
+    When I press the control "Open Threadbear"
+    Then the project page "Threadbear" is open
+    And the sidebar's project "Threadbear" is expanded
+    When I press the control "Show Not in a project"
+    Then the sidebar's project "Not in a project" is expanded
+
   @projects.page
   Scenario: A project's page has its folders and threads
     When I open the project "Walkies"
     Then the project page lists the folders "/Users/alex/dev/walkies, /Users/alex/dev/walkies-backend"
     And the project page lists 2 threads
+
+  @projects.page
+  Scenario: An unsaved project draft survives a visit to another project
+    When I open the project "Threadbear"
+    And I edit the project goals and add "Remember this draft."
+    And I open the project "Photo sync"
+    And I open the project "Threadbear"
+    Then the project editor still contains "Remember this draft."
+    When I save the project text
+    Then the project goals contain "Remember this draft."
+    And the project editor is closed
 
   @header.projectchip @projects.page
   Scenario: A thread's project tile opens the project's page, and the thread comes back
@@ -63,7 +92,7 @@ Feature: Projects: the list, the page of cards and a project's own page
 
   # The ⓘ's popover is a window of its own in the Swift app, which its
   # scripted click doesn't look in.
-  @highlights.projects @swift-pending
+  @highlights.projects
   Scenario: Open project in a thread's Highlights opens the project's page
     When I open the thread "Add dark mode to the dashboard"
     And I ask why the thread is in the project "Walkies"

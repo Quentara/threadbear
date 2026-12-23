@@ -12,7 +12,10 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     private var messagesById: [String: [PhoneMessage]]
     private var runnerList: [PhoneRunner]
     private var scheduleList: [PhoneSchedule]
-    private var pocketCards = FakeBackend.samplePocket
+    private var starredModelsSnapshot: StarredModelsSnapshot? = StarredModelsSnapshot(models: [], rev: 1)
+    private var userPrefsSnapshot: UserPrefsSnapshot? = UserPrefsSnapshot(revs: [:])
+    private var taskList: [PhoneTask] = FakeBackend.sampleTasks
+    private var activityByTask: [String: [PhoneTaskActivity]] = FakeBackend.sampleActivity
     private var commands: [String: CommandStatus] = [:]
     /// Messages sent while the runner's offline (`runnerOnline: false`),
     /// by thread, as phone:waiting lists them.
@@ -53,7 +56,8 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     /// for the new thread sheet's runner picker. Left out of the usual samples.
     /// `queued`: with the runner offline, a3 already has two messages
     /// waiting for it, for the screenshots.
-    public init(now: Date = .now, turnDelay: Duration = .seconds(2), runnerOnline: Bool = true, listDelay: Duration = .zero, pictures: Bool = false, long: Bool = false, secret: Bool = false, diagrams: Bool = false, code: Bool = false, runners: Bool = false, queued: Bool = false, many: Bool = false, loginMoved: Bool = false) {
+    /// `tasks`: the Mac has the Tasks experiment on, so the Inbox offers the Tasks page, with its own sample tasks.
+    public init(now: Date = .now, turnDelay: Duration = .seconds(2), runnerOnline: Bool = true, listDelay: Duration = .zero, pictures: Bool = false, long: Bool = false, secret: Bool = false, diagrams: Bool = false, code: Bool = false, runners: Bool = false, queued: Bool = false, many: Bool = false, loginMoved: Bool = false, notes: Bool = false, tasks: Bool = false, done: Bool = false) {
         let sample = Self.sample(now: now)
         threadsById = Dictionary(uniqueKeysWithValues: sample.threads.map { ($0.threadId, $0) })
         messagesById = sample.messages
@@ -66,6 +70,17 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         }
         if loginMoved {
             let thread = Self.loginMovedThread(now: now)
+            threadsById[thread.thread.threadId] = thread.thread
+            messagesById[thread.thread.threadId] = thread.messages
+        }
+        if notes {
+            for thread in [Self.notesThread(now: now), Self.napThread(now: now)] {
+                threadsById[thread.thread.threadId] = thread.thread
+                messagesById[thread.thread.threadId] = thread.messages
+            }
+        }
+        if done {
+            let thread = Self.doneThread(now: now)
             threadsById[thread.thread.threadId] = thread.thread
             messagesById[thread.thread.threadId] = thread.messages
         }
@@ -95,10 +110,31 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         }
         scheduleList = sample.schedules
         runnerList = [PhoneRunner(runnerId: "mac", name: "MacBook Pro", version: "0.1.0",
-                                  lastSeenAt: runnerOnline && !runners ? now : now.addingTimeInterval(-3 * 3600), placed: runners ? true : nil, main: true)]
+                                  lastSeenAt: runnerOnline && !runners ? now : now.addingTimeInterval(-3 * 3600),
+                                  placed: runners ? true : nil, main: true,
+                                  usagePools: Self.samplePools, defaults: Self.sampleDefaults)]
+        runnerList[0].taskWorkspace = tasks ? true : nil
+        if tasks {
+            // The Tasks page's own samples, due around today, and the badge
+            // counting them as the runner would.
+            taskList = Self.sampleTasks + Self.sampleWorkspaceTasks(now: now)
+            let today = TaskDay(date: now)
+            let pressing = taskList.filter { TaskFilters.isPressing($0, today: today) }
+            let late = pressing.contains { TaskDates.findDueDay($0.due).map { $0 < today } ?? false }
+            runnerList[0].taskBadge = pressing.isEmpty ? nil : PhoneTaskBadge(count: pressing.count, tone: late ? "red" : "amber")
+            // And the views' pills (API 164), as from an Overdue view in
+            // red and a Pressing one in amber.
+            let overdue = pressing.filter { TaskDates.findDueDay($0.due).map { $0 < today } ?? false }
+            runnerList[0].taskBadges = [PhoneTaskBadgeCount(color: "red", count: overdue.count, view: "Overdue"),
+                                        PhoneTaskBadgeCount(color: "amber", count: pressing.count, view: "Pressing")].filter { $0.count > 0 }
+            // One an agent says it finished, for the Tasks page's "Agent finished".
+            runnerList[0].agentFinished = [PhoneAgentFinished(taskId: "t_work9", threadId: "th_presents")]
+        }
         if runners {
-            runnerList += [PhoneRunner(runnerId: "mini", name: "Mac mini", version: "0.1.0", lastSeenAt: now, placed: true),
-                           PhoneRunner(runnerId: "cloud", name: "Cloud", version: "0.1.0", lastSeenAt: now, placed: true)]
+            runnerList += [PhoneRunner(runnerId: "mini", name: "Mac mini", version: "0.1.0", lastSeenAt: now, placed: true,
+                                       usagePools: Self.samplePools, defaults: Self.sampleDefaults),
+                           PhoneRunner(runnerId: "cloud", name: "Cloud", version: "0.1.0", lastSeenAt: now, placed: true,
+                                       usagePools: Self.samplePools, defaults: Self.sampleDefaults)]
         }
         self.turnDelay = turnDelay
         self.listDelay = listDelay
@@ -313,6 +349,96 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         return (thread, messages)
     }
 
+    // MARK: A thread with notes
+
+    /// `-ThreadbearNotes`: a thread with each kind of pill on a line
+    /// (NoteRow): a hibernate note and a warning with the runner's card, a
+    /// login move read from its sentence, a schedule's check, a wake after
+    /// two sub-agents finished, a usage limit's switch with Move to… and an
+    /// archive ("notes").
+    private static func notesThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage]) {
+        let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
+        let thread = PhoneThread(threadId: "notes", title: "Watch the release build", cwd: "~/code/garden-planner",
+                                 preview: "Release 1.2 is out.", lastActivityAt: ago(1), archivedAt: ago(1))
+        let hibernate = NoteCard(kind: "hibernate", headline: "Hibernating", detail: "until 11:37 am or the build check", facts: [
+            NoteFact(label: "Waiting on", value: "Release build ready (every 5 min)"),
+            NoteFact(label: "At the latest", value: "11:37 am"),
+            NoteFact(label: "Asked by", value: "this thread's agent"),
+        ])
+        let setup = NoteCard(kind: "folder", warning: true, headline: "Setup not run", detail: "npm ci", facts: [
+            NoteFact(label: "Command", value: "npm ci"),
+            NoteFact(label: "From patch", value: "worktree-setup"),
+        ])
+        let archived = NoteCard(kind: "archive", headline: "Archived by Quiet inbox", detail: "nothing for you", facts: [
+            NoteFact(label: "Judged by", value: "Opus"),
+            NoteFact(label: "Why", value: "Only a status update on a background check"),
+        ])
+        // The runner's card for a usage limit's switch (shared/cases/note-cards.json).
+        let outOf = NoteCard(kind: "model", warning: true, headline: "Out of Claude", detail: "now on Gemini Neon", facts: [
+            NoteFact(label: "From", value: "Claude Opus 5.5"),
+            NoteFact(label: "To", value: "Gemini Neon"),
+            NoteFact(label: "Claude back", value: "Thu 24 Dec, 2:36 pm"),
+        ], full: "Your Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.")
+        let messages = [
+            PhoneMessage(seq: 1, role: .user, text: "Watch the release build and tell me when 1.2 is out.", turn: "n1", at: ago(70)),
+            PhoneMessage(seq: 2, role: .note, text: "Didn't run the worktree's setup (npm ci): its patch or a script it runs changed since it was checked.", noteCard: setup, at: ago(69)),
+            PhoneMessage(seq: 3, role: .assistant, text: "The release build is queued behind two others. I'll check again when it's ready.", turn: "n1", at: ago(68)),
+            PhoneMessage(seq: 4, role: .note, text: "Hibernating until the \"Release build ready\" check fires, or 11:37 am at the latest.", noteCard: hibernate, at: ago(67)),
+            PhoneMessage(seq: 5, role: .user, text: "[Scheduled: \"Release build ready\", Every 5 minutes]\n\nCheck the release build.\n\nIts check found this:\n\n```\nBuild 1490 changed: PASSED\t2\t2\t893d05f92c81ec8bd996c5aa\n```", origin: "schedule", turn: "n2", at: ago(40)),
+            PhoneMessage(seq: 6, role: .assistant, text: "The build passed. Two sub-agents are checking the store listing and the release notes.", turn: "n2", at: ago(39)),
+            PhoneMessage(seq: 7, role: .note, text: "Moved to alex@home.example: alex@work.example hit its 5-hour limit, back at 6:10 pm.", at: ago(37)),
+            PhoneMessage(seq: 8, role: .assistant, text: "Release 1.2 is out, and the store listing and notes match it.", turn: "n3",
+                         wokeBy: [WokeTask(kind: "agent", description: "Check the store listing"), WokeTask(kind: "agent", description: "Read the release notes")], at: ago(33)),
+            PhoneMessage(seq: 9, role: .note, text: "Out of Claude: now on Gemini Neon.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.\nModel: Claude Opus 5.5 → Gemini Neon.\nClaude back: Thu 24 Dec, 2:36 pm.", noteCard: outOf, at: ago(32.5)),
+            PhoneMessage(seq: 10, role: .note, text: "Archived by Quiet inbox: it finished with nothing for you, and Opus judged you didn't need to see it.", noteCard: archived, at: ago(32)),
+        ]
+        return (thread, messages)
+    }
+
+    /// `-ThreadbearDone`: a finished turn with three follow-ups of different
+    /// lengths, each with why the agent suggests it ("thread/done" story,
+    /// as the seeded `story_dark_mode` on Android and the web).
+    private static func doneThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage]) {
+        let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
+        let thread = PhoneThread(threadId: "darkmode", title: "Add dark mode to the dashboard", cwd: "~/code/dashboard",
+                                 poolId: "main", modelInUse: "opus", effortInUse: "high",
+                                 preview: "Added. Colours come from the asset catalogue, so they follow the system setting.",
+                                 lastActivityAt: ago(15),
+                                 next: ["Check chart contrast in light and dark mode",
+                                        "Add a manual theme toggle in Settings so people can override the system appearance",
+                                        "Ship it to the beta testers"],
+                                 nextNotes: ["The line chart greys were picked by eye and never measured against the dark background",
+                                             "Two beta testers asked for it, and the dashboard follows the system setting only",
+                                             "Builds and passes its tests, but nobody has opened it on a real phone yet"],
+                                 needs: "nothing")
+        let messages = [
+            PhoneMessage(seq: 1, role: .user, text: "Add dark mode to the dashboard.", turn: "dm1", at: ago(20)),
+            PhoneMessage(seq: 2, role: .tool, text: "Update dashboard theme tokens and colour assets", toolKind: "edit", turn: "dm1", at: ago(17)),
+            PhoneMessage(seq: 3, role: .assistant, text: "Added. Colours come from the asset catalogue, so they follow the system setting automatically.", turn: "dm1", at: ago(15)),
+        ]
+        return (thread, messages)
+    }
+
+    /// `-ThreadbearNotes` too: a thread hibernating now, its last note the
+    /// hibernate one, so its box has Wake now ("nap").
+    private static func napThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage]) {
+        let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
+        let until = now.addingTimeInterval(2 * 3600)
+        let thread = PhoneThread(threadId: "nap", title: "Wait for the store review", cwd: "~/code/garden-planner",
+                                 preview: "I'll look again when the review's done.", lastActivityAt: ago(3), snoozedUntil: until)
+        let hibernate = NoteCard(kind: "hibernate", headline: "Hibernating", detail: "until the review check or in 2 hours", facts: [
+            NoteFact(label: "Waiting on", value: "Store review done (every 10 min)"),
+            NoteFact(label: "At the latest", value: "in 2 hours"),
+            NoteFact(label: "Asked by", value: "this thread's agent"),
+        ])
+        let messages = [
+            PhoneMessage(seq: 1, role: .user, text: "Tell me when the store review of 1.2 is done.", turn: "z1", at: ago(5)),
+            PhoneMessage(seq: 2, role: .assistant, text: "It's waiting for review. I'll look again when the review's done.", turn: "z1", at: ago(4)),
+            PhoneMessage(seq: 3, role: .note, text: "Hibernating until the \"Store review done\" check fires, or in 2 hours at the latest.", noteCard: hibernate, at: ago(3)),
+        ]
+        return (thread, messages)
+    }
+
     // MARK: A thread with pictures
 
     /// `-ThreadbearPictures`: one thread with each way a picture can come:
@@ -417,6 +543,47 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         return file.absoluteString
     }
 
+    /// A sound's still as the runner draws one: bars on dark.
+    private static func sampleWaveform(_ name: String, width: Int, height: Int) -> String {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("sample-\(name).png")
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let c = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return file.absoluteString }
+        c.setFillColor(CGColor(red: 0.1, green: 0.12, blue: 0.16, alpha: 1))
+        c.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        c.setFillColor(CGColor(red: 0.55, green: 0.75, blue: 1, alpha: 1))
+        let bars = 80, step = CGFloat(width) / CGFloat(bars)
+        for i in 0..<bars {
+            let t = Double(i) / Double(bars)
+            let level = (0.15 + 0.85 * exp(-4 * t)) * (0.6 + 0.4 * abs(sin(Double(i) * 1.7)))
+            let h = CGFloat(level) * CGFloat(height) * 0.85
+            c.fill(CGRect(x: CGFloat(i) * step + step * 0.2, y: (CGFloat(height) - h) / 2, width: step * 0.6, height: h))
+        }
+        if let image = c.makeImage(), let out = CGImageDestinationCreateWithURL(file as CFURL, "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(out, image, nil)
+            CGImageDestinationFinalize(out)
+        }
+        return file.absoluteString
+    }
+
+    /// A second and a half of a fading two-note chime, as a 16-bit WAV.
+    private static func sampleChime(_ name: String) -> String {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("sample-\(name).wav")
+        let rate = 16_000, count = rate * 3 / 2
+        var samples = Data(capacity: count * 2)
+        for i in 0..<count {
+            let t = Double(i) / Double(rate)
+            let tone = t < 0.4 ? sin(2 * .pi * 660 * t) : sin(2 * .pi * 880 * t)
+            let value = Int16(max(-1, min(1, tone * exp(-2.5 * t) * 0.6)) * Double(Int16.max))
+            withUnsafeBytes(of: value.littleEndian) { samples.append(contentsOf: $0) }
+        }
+        func le<T: FixedWidthInteger>(_ v: T) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
+        var wav = Data("RIFF".utf8) + le(UInt32(36 + samples.count)) + Data("WAVEfmt ".utf8)
+        wav += le(UInt32(16)) + le(UInt16(1)) + le(UInt16(1)) + le(UInt32(rate)) + le(UInt32(rate * 2)) + le(UInt16(2)) + le(UInt16(16))
+        wav += Data("data".utf8) + le(UInt32(samples.count)) + samples
+        try? wav.write(to: file, options: .atomic)
+        return file.absoluteString
+    }
+
     /// A GIF of a bar crossing the frame, holding longer on its last frame, so
     /// it shows whether a picture plays and keeps each frame's own time.
     private static func sampleAnimation(_ name: String, width: Int, height: Int) -> String {
@@ -469,6 +636,23 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         mutate { s in s.threadsById = s.threadsById.filter { ids.contains($0.key) } }
     }
 
+    /// Saved task views synced from the Mac, for the Tasks page's chips.
+    public func showTaskViews() {
+        let clause = { (field: String, values: [String]) -> JSONValue in
+            .object(["field": .string(field), "op": .string("is"), "values": .array(values.map { .string($0) })])
+        }
+        let view = { (id: String, name: String, all: [JSONValue], extra: [String: JSONValue]) -> JSONValue in
+            .object(["id": .string(id), "name": .string(name), "filter": .object(["all": .array(all)])].merging(extra) { a, _ in a })
+        }
+        let views = SavedTaskView.listViews(.array([
+            view("v_pressing", "Pressing", [], ["builtin": .string("pressing")]),
+            view("v_mine", "Mine", [clause("owner", ["you"])], [:]),
+            view("v_garden", "Garden", [clause("project", ["p_garden"]), clause("status", ["todo", "doing", "waiting"])], ["group": .string("status")]),
+            view("v_done", "Done lately", [clause("status", ["done"])], ["sort": .string("changed")]),
+        ]))
+        mutate { s in s.userPrefsSnapshot = UserPrefsSnapshot(taskViews: views, revs: ["taskViews": 1]) }
+    }
+
     /// The running sample thread's turn ends by itself after a while, to watch
     /// its row move to the inbox.
     /// Every runner online, the MacBook Pro too (-ThreadbearRunners has it
@@ -499,16 +683,158 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         watch { [unowned self] in lock.withLock { runnerList } }
     }
 
-    public func pocket() -> AsyncThrowingStream<[PocketCard], Error> {
-        watch { [unowned self] in lock.withLock { pocketCards } }
+    public func runnersSnapshot() async throws -> [PhoneRunner] {
+        lock.withLock { runnerList }
     }
 
-    public func removePocketCard(id: String) async throws {
-        mutate { s in s.pocketCards.removeAll { $0.id == id } }
+    public func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error> {
+        watch { [unowned self] in lock.withLock { starredModelsSnapshot } }
+    }
+
+    public func setStarredModels(_ models: [String], onlyIfUnset: Bool = false) async throws -> StarredModelsSnapshot {
+        var result = StarredModelsSnapshot(models: [], rev: 1)
+        mutate { s in
+            if onlyIfUnset, let existing = s.starredModelsSnapshot {
+                result = existing
+                return
+            }
+            var seen = Set<String>()
+            let deduped = models.filter { seen.insert($0).inserted }
+            if let existing = s.starredModelsSnapshot {
+                if existing.models == deduped {
+                    result = existing
+                    return
+                }
+                let next = StarredModelsSnapshot(models: deduped, rev: existing.rev + 1)
+                s.starredModelsSnapshot = next
+                result = next
+            } else {
+                let next = StarredModelsSnapshot(models: deduped, rev: 1)
+                s.starredModelsSnapshot = next
+                result = next
+            }
+        }
+        return result
+    }
+
+    public func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
+        watch { [unowned self] in lock.withLock { userPrefsSnapshot } }
+    }
+
+    public func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
+        var result = UserPrefsSnapshot()
+        mutate { s in
+            var cur = s.userPrefsSnapshot ?? UserPrefsSnapshot()
+            if let v = patch.recentSlash, !(onlyIfUnset && cur.rev(for: "recentSlash") > 0) {
+                if cur.recentSlash != v || cur.rev(for: "recentSlash") == 0 {
+                    cur.recentSlash = v
+                    cur.revs["recentSlash"] = cur.rev(for: "recentSlash") + 1
+                }
+            }
+            if let v = patch.lastPicker, !(onlyIfUnset && cur.rev(for: "lastPicker") > 0) {
+                if cur.lastPicker != v || cur.rev(for: "lastPicker") == 0 {
+                    cur.lastPicker = v
+                    cur.revs["lastPicker"] = cur.rev(for: "lastPicker") + 1
+                }
+            }
+            if let v = patch.accent, !(onlyIfUnset && cur.rev(for: "accent") > 0) {
+                if cur.accent != v || cur.rev(for: "accent") == 0 {
+                    cur.accent = v
+                    cur.revs["accent"] = cur.rev(for: "accent") + 1
+                }
+            }
+            if let v = patch.dictationWords, !(onlyIfUnset && cur.rev(for: "dictationWords") > 0) {
+                if cur.dictationWords != v || cur.rev(for: "dictationWords") == 0 {
+                    cur.dictationWords = v
+                    cur.revs["dictationWords"] = cur.rev(for: "dictationWords") + 1
+                }
+            }
+            s.userPrefsSnapshot = cur
+            result = cur
+        }
+        return result
     }
 
     public func projects() -> AsyncThrowingStream<[PhoneProject], Error> {
         watch { Self.sampleProjects }
+    }
+
+    public func allTasks(runnerId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        watch { [unowned self] in lock.withLock { taskList } }
+    }
+
+    public func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        watch { [unowned self] in lock.withLock { taskList.filter { $0.projectId == projectId } } }
+    }
+
+    public func projectDetail(runnerId: String, projectId: String) -> AsyncThrowingStream<PhoneProjectDetail?, Error> {
+        watch { projectId == "p_garden" ? PhoneProjectDetail(state: "The shady bed's plant list is under way. Next: decide on raised beds, then price the timber.") : PhoneProjectDetail(state: "") }
+    }
+
+    public func createTask(runnerId: String, title: String, projectIds: [String], details: String?, threadId: String?) async throws -> PhoneTask {
+        try await Task.sleep(for: .milliseconds(600))
+        var made: PhoneTask!
+        mutate { s in
+            let number = (s.taskList.map(\.number).max() ?? 0) + 1
+            var task = PhoneTask(id: "t_fake\(number)", number: number, projectId: projectIds.first ?? "unfiled", title: title, by: "you", details: details)
+            task.projectIds = projectIds
+            task.list = "Backlog"
+            s.taskList.append(task)
+            made = task
+        }
+        return made
+    }
+
+    public func createTask(runnerId: String, task new: NewTask) async throws -> PhoneTask {
+        var made = try await createTask(runnerId: runnerId, title: new.title, projectIds: new.projectIds, details: new.details, threadId: new.threadId)
+        mutate { s in
+            guard let i = s.taskList.firstIndex(where: { $0.id == made.id }) else { return }
+            s.taskList[i].tags = new.tags.isEmpty ? nil : new.tags
+            s.taskList[i].list = new.list ?? "Backlog"
+            s.taskList[i].priority = new.priority
+            s.taskList[i].due = new.due
+            made = s.taskList[i]
+        }
+        return made
+    }
+
+    public func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int? {
+        var result: Int?
+        mutate { s in
+            guard let i = s.taskList.firstIndex(where: { $0.id == taskId }), s.taskList[i].rev == rev else { return }
+            s.taskList[i].state = done ? .done : .todo
+            s.taskList[i].closedAt = done ? ISO8601DateFormatter().string(from: Date()) : nil
+            s.taskList[i].rev += 1
+            result = s.taskList[i].rev
+        }
+        return result
+    }
+
+    public func updateTask(runnerId: String, taskId: String, rev: Int, edits: [TaskEdit]) async throws -> Int? {
+        try await Task.sleep(for: changeDelay > .zero ? changeDelay : .milliseconds(300))
+        if changesFail { throw TransportError.server("The Mac turned that change down.") }
+        var result: Int?
+        mutate { s in
+            guard let i = s.taskList.firstIndex(where: { $0.id == taskId }), s.taskList[i].rev == rev else { return }
+            s.taskList[i] = s.taskList[i].applyingEdits(edits)
+            s.taskList[i].rev += 1
+            s.taskList[i].updatedAt = ISODate.string(.now)
+            result = s.taskList[i].rev
+        }
+        return result
+    }
+
+    public func taskActivity(runnerId: String, taskId: String) -> AsyncThrowingStream<PhoneActivityPage, Error> {
+        watch { [unowned self] in PhoneActivityPage(items: lock.withLock { activityByTask[taskId] ?? [] }, before: nil) }
+    }
+
+    public func commentTask(runnerId: String, taskId: String, body: String) async throws {
+        try await Task.sleep(for: .milliseconds(300))
+        mutate { s in
+            let item = PhoneTaskActivity(id: UUID().uuidString, taskId: taskId, kind: "comment", by: "you", body: body,
+                                         createdAt: ISODate.string(.now))
+            s.activityByTask[taskId, default: []].append(item)
+        }
     }
 
     public func inboxChanges() -> AsyncThrowingStream<[PhoneThread], Error> { threads(.inbox) }
@@ -543,10 +869,12 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             let all = lock.withLock { Array(threadsById.values) }
             let now = Date.now
             return all.filter { t in
+                let pinnedStar = t.starredAt != nil
+                let asleep = InboxSections.isSnoozed(t, now: now) || t.wait == .hibernating
                 switch view {
-                case .den: t.archivedAt != nil
-                case .hibernating: t.archivedAt == nil && t.coordinatorProjectId == nil && t.starredAt == nil && InboxSections.isSnoozed(t, now: now)
-                case .inbox: t.archivedAt == nil && (t.coordinatorProjectId != nil || t.starredAt != nil || !InboxSections.isSnoozed(t, now: now))
+                case .den: return t.archivedAt != nil
+                case .hibernating: return t.archivedAt == nil && !pinnedStar && asleep
+                case .inbox: return t.archivedAt == nil && (pinnedStar || !asleep)
                 }
             }.sorted { $0.lastActivityAt > $1.lastActivityAt }
         }
@@ -564,7 +892,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         watch { [unowned self] in
             let all = lock.withLock { Array(threadsById.values) }
             let now = Date.now
-            return PhoneCounts(hibernating: all.filter { $0.archivedAt == nil && $0.coordinatorProjectId == nil && $0.starredAt == nil && InboxSections.isSnoozed($0, now: now) }.count,
+            return PhoneCounts(hibernating: all.filter { $0.archivedAt == nil && $0.starredAt == nil && (InboxSections.isSnoozed($0, now: now) || $0.wait == .hibernating) }.count,
                                den: all.filter { $0.archivedAt != nil }.count)
         }
     }
@@ -675,18 +1003,27 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }
 
     public func uploadPhoto(_ jpeg: Data) async throws -> String { UUID().uuidString }
+    public func uploadBytes(_ data: Data, contentType: String) async throws -> String { UUID().uuidString }
     public func discardPhoto(_ storageId: String) async throws {}
 
-    /// What the runner's mirror shows for a message with pictures (sync.ts
-    /// toMessageDoc): a line for the ones no [Picture N] marker places.
-    private static func withPictures(_ text: String, _ images: [String]) -> String {
-        let count = InlinePictures.unplaced(text, count: images.count)
-        guard count > 0 else { return text }
-        let note = count == 1 ? "[1 picture]" : "[\(count) pictures]"
+    /// What the runner's mirror shows for a message with pictures/videos (sync.ts
+    /// toMessageDoc): a line for the ones no [Picture N] / [Video N] marker places.
+    private static func withMedia(_ text: String, _ images: [String], _ videos: [PhoneVideoUpload]) -> String {
+        var notes: [String] = []
+        let photoCount = InlinePictures.unplaced(text, count: images.count)
+        if photoCount > 0 { notes.append(photoCount == 1 ? "[1 picture]" : "[\(photoCount) pictures]") }
+        let videoCount = InlinePictures.unplacedVideos(text, count: videos.count)
+        if videoCount > 0 { notes.append(videoCount == 1 ? "[1 video]" : "[\(videoCount) videos]") }
+        guard !notes.isEmpty else { return text }
+        let note = notes.joined(separator: " ")
         return text.isEmpty ? note : "\(text)\n\n\(note)"
     }
 
     public func send(threadId: String, text: String, answers: [AskAnswer], images: [String]) async throws -> String {
+        try await send(threadId: threadId, text: text, answers: answers, images: images, videos: [])
+    }
+
+    public func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String {
         // The runner's offline: it waits, as it would in Convex.
         let runnerId = lock.withLock { threadsById[threadId]?.runnerId }
         if let runnerId, WaitingSends.offlineRunner(runnerId, in: lock.withLock { runnerList }, at: .now) != nil {
@@ -694,11 +1031,12 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             mutate { s in
                 s.commands[id] = CommandStatus(state: .pending)
                 s.waitingByThread[threadId, default: []].append(WaitingSend(commandId: id, state: .pending, text: text, photos: images.count,
+                                                                            videos: videos.isEmpty ? nil : videos.count,
                                                                             createdAt: Date.now.timeIntervalSince1970 * 1000))
             }
             return id
         }
-        let text = Self.withPictures(text, images)
+        let text = Self.withMedia(text, images, videos)
         let id = answered { fake in
             fake.mutate { s in
                 s.waitingByThread[threadId] = nil
@@ -719,6 +1057,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         if answerDelay > .zero, !answersFail {
             mutate { s in
                 s.waitingByThread[threadId, default: []].append(WaitingSend(commandId: id, state: .pending, text: text, photos: images.count,
+                                                                            videos: videos.isEmpty ? nil : videos.count,
                                                                             createdAt: Date.now.timeIntervalSince1970 * 1000))
             }
         }
@@ -752,12 +1091,27 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         }
     }
 
-    // Synthetic review data for the simulator, never a real conversation.
+    // Synthetic review data for the simulator, never a real conversation:
+    // an option with the agent's marks, a video, a sound and a reference page.
     private static var sampleDesignReview: PhoneDesignReview {
-        PhoneDesignReview(id: "sample-review", title: "Choose a layout", note: "Compare the spacing before choosing.", recommended: "A", status: "pending", revision: 0, draft: DesignReviewDraft(), options: [
-            .init(id: "A", title: "Roomier layout", reference: false, shots: [.init(src: "review:sample:a", title: "Overview", kind: "image")]),
-            .init(id: "B", title: "Current layout", reference: true, shots: [.init(src: "review:sample:b", title: nil, kind: "page")])
-        ])
+        PhoneDesignReview(id: "sample-review", title: "Choose a layout", note: "Three ways to lay out the list. **A** gives each row more room; **B** animates cards in; **C** adds a chime when it's done. **D** is how it looks today.", recommended: "A", status: "pending", revision: 0, draft: DesignReviewDraft(), options: [
+            .init(id: "A", title: "Roomier layout", note: "More air between rows. **Easiest to scan** at a glance.", reference: false, shots: [
+                .init(src: "review:sample:a", title: "Overview", kind: "image", marks: [
+                    .init(kind: "circle", box: [0.08, 0.12, 0.42, 0.42], note: "bigger tap target", ink: "yellow"),
+                    .init(kind: "underline", box: [0.5, 0.62, 0.9, 0.7], note: nil, ink: "green"),
+                    .init(kind: "highlight", box: [0.56, 0.42, 0.9, 0.5], note: nil, ink: "yellow"),
+                    .init(kind: "arrow", box: [0.3, 0.88, 0.55, 0.72], note: "same gap here", ink: "rose"),
+                ]),
+                .init(src: "review:sample:a2", title: "Detail", kind: "image"),
+            ]),
+            .init(id: "B", title: "Card grid", note: "Cards slide in as they load.", reference: false, shots: [
+                .init(src: "review:sample:c", title: "Loading", kind: "video", media: "review:sample:c-media"),
+            ]),
+            .init(id: "C", title: "Soft chime", note: "A short sound when it's done.", reference: false, shots: [
+                .init(src: "review:sample:d", title: "Done sound", kind: "audio", media: "review:sample:d-media"),
+            ]),
+            .init(id: "D", title: "Current layout", reference: true, shots: [.init(src: "review:sample:b", title: "Today", kind: "page")]),
+        ], canMark: true)
     }
 
     public func designReviews(threadId: String, reviewId: String?) async throws -> String {
@@ -777,9 +1131,20 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }
 
     public func reviewImages(threadId: String, sources: [String]) -> AsyncThrowingStream<[MessageImage], Error> {
+        // `-ThreadbearReviewVideo <path>`: an MP4 for the video option to
+        // play (made on the Mac with ffmpeg's software encoder). Without it
+        // the video shot shows its still and says it couldn't load.
+        let args = ProcessInfo.processInfo.arguments
+        let video = args.firstIndex(of: "-ThreadbearReviewVideo").flatMap { args.indices.contains($0 + 1) ? URL(fileURLWithPath: args[$0 + 1]).absoluteString : nil }
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("sample-review-none.mp4").absoluteString
         let pictures = [
             MessageImage(seq: 1, src: "review:sample:a", url: Self.samplePicture("review-a", width: 1200, height: 800, hue: 0.33), width: 1200, height: 800),
-            MessageImage(seq: 1, src: "review:sample:b", url: Self.samplePicture("review-b", width: 1200, height: 800, hue: 0.58), width: 1200, height: 800)
+            MessageImage(seq: 1, src: "review:sample:a2", url: Self.samplePicture("review-a2", width: 1200, height: 900, hue: 0.4), width: 1200, height: 900),
+            MessageImage(seq: 1, src: "review:sample:b", url: Self.samplePicture("review-b", width: 1000, height: 1400, hue: 0.58), width: 1000, height: 1400),
+            MessageImage(seq: 1, src: "review:sample:c", url: Self.samplePicture("review-c", width: 1280, height: 720, hue: 0.1), width: 1280, height: 720),
+            MessageImage(seq: 1, src: "review:sample:c-media", url: video, mediaType: "video/mp4"),
+            MessageImage(seq: 1, src: "review:sample:d", url: Self.sampleWaveform("review-d", width: 1200, height: 400), width: 1200, height: 400),
+            MessageImage(seq: 1, src: "review:sample:d-media", url: Self.sampleChime("review-d"), mediaType: "audio/wav"),
         ]
         return AsyncThrowingStream { $0.yield(pictures); $0.finish() }
     }
@@ -919,7 +1284,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                 s.threadsById[threadId]?.snoozedUntil = nil
                 s.threadsById[threadId]?.snoozedUntilRestart = nil
             case .archive, .archiveWithVerdict: s.threadsById[threadId]?.archivedAt = .now
-            case .unarchive: s.threadsById[threadId]?.archivedAt = nil
+            case .unarchive, .unarchiveWithVerdict: s.threadsById[threadId]?.archivedAt = nil
             case .markSeen:
                 s.threadsById[threadId]?.unread = false
                 s.threadsById[threadId]?.needsYou = false
@@ -927,6 +1292,20 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             case let .star(on):
                 let starredAt = s.threadsById[threadId]?.starredAt
                 s.threadsById[threadId]?.starredAt = on ? (starredAt ?? .now) : nil
+            case let .settings(change):
+                guard let thread = s.threadsById[threadId] else { return }
+                let runner = s.runnerList.first { $0.runnerId == thread.runnerId }
+                let ctx = ModelPickerContext.forThread(thread, runner: runner, accounts: Self.sampleAccounts)
+                s.threadsById[threadId] = ctx.applyingOptimistic(change, to: thread)
+            case let .taskNotFinished(taskId):
+                for i in s.runnerList.indices {
+                    s.runnerList[i].agentFinished?.removeAll { $0.taskId == taskId && $0.threadId == threadId }
+                    if s.runnerList[i].agentFinished?.isEmpty == true { s.runnerList[i].agentFinished = nil }
+                }
+            case let .taskClosing(taskId, on):
+                guard var strip = s.threadsById[threadId]?.doneTasks, let i = strip.closes.firstIndex(where: { $0.taskId == taskId }) else { return }
+                strip.closes[i].on = on
+                s.threadsById[threadId]?.doneTasks = strip
             }
         }
     }
@@ -935,22 +1314,116 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         watch { Self.sampleAccounts }
     }
 
-    /// Two logins, so the demo's new thread sheet has models to pick.
-    static let sampleAccounts = [
-        PhoneAccount(id: "claude-main", provider: "claude", title: "Claude", models: [
-            PhoneModelChoice(id: "opus", title: "Opus 5.5", effortLevels: ["low", "medium", "high", "xhigh", "max"]),
-            PhoneModelChoice(id: "sonnet", title: "Sonnet 5.5", effortLevels: ["low", "medium", "high", "xhigh", "max"]),
-            PhoneModelChoice(id: "haiku", title: "Haiku 5.5"),
-        ]),
-        PhoneAccount(id: "codex-main", provider: "codex", title: "Codex", models: [
-            PhoneModelChoice(id: "gpt-6-astra", title: "GPT-6 Astra", effortLevels: ["low", "medium", "high", "xhigh", "ultra"]),
-        ]),
+    static let samplePools: [PhoneUsagePool] = [
+        PhoneUsagePool(id: "main", title: "Main", accountIds: ["claude-main", "claude-backup", "codex-main", "gemini-main", "opencode-main"]),
+        PhoneUsagePool(id: "work", title: "Work", accountIds: ["claude-work", "codex-work"]),
     ]
 
+    static let sampleDefaults = PhoneRunnerDefaults(
+        poolId: "main",
+        accountId: "claude-main",
+        models: ["claude": "opus", "codex": "gpt-6-astra", "gemini": "gemini-3-pro", "opencode": "opencode-sonnet"],
+        efforts: ["claude": "high", "codex": "high"]
+    )
+
+    /// Rich sample logins with usage, descriptions, older Claude IDs and an unpooled login.
+    static let sampleAccounts: [PhoneAccount] = {
+        let claudeModels = [
+            PhoneModelChoice(id: "opus", model: "claude-opus-5-5", title: "Opus 5.5", description: "Most capable for complex work", effortLevels: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high"),
+            PhoneModelChoice(id: "sonnet", model: "claude-sonnet-5-5", title: "Sonnet 5.5", description: "Fast and strong for everyday tasks", effortLevels: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "medium"),
+            PhoneModelChoice(id: "haiku", model: "claude-haiku-5-5", title: "Haiku 5.5", description: "Fastest for quick questions"),
+            PhoneModelChoice(id: "claude-opus-4-1-20250805", model: "claude-opus-4-1-20250805", title: "Opus 4.1", description: "Previous flagship release", effortLevels: ["low", "medium", "high", "max"]),
+            PhoneModelChoice(id: "claude-sonnet-4-20250514", model: "claude-sonnet-4-20250514", title: "Sonnet 4", description: "Earlier everyday model", effortLevels: ["low", "medium", "high"]),
+        ]
+        let codexModels = [
+            PhoneModelChoice(id: "gpt-6-astra", model: "gpt-6-astra", title: "GPT-6 Astra", description: "Deep reasoning and code changes", effortLevels: ["low", "medium", "high", "xhigh", "ultra"], defaultEffort: "high"),
+            PhoneModelChoice(id: "gpt-6-mini", model: "gpt-6-mini", title: "GPT-6 Mini", description: "Fast edits and small lookups", effortLevels: ["low", "medium", "high"]),
+        ]
+        let geminiModels = [
+            PhoneModelChoice(id: "gemini-3-pro", model: "gemini-3-pro", title: "Gemini 3 Pro", description: "Large context and multimodal reasoning"),
+            PhoneModelChoice(id: "gemini-3-flash", model: "gemini-3-flash", title: "Gemini 3 Flash", description: "Quick answers and drafts"),
+        ]
+        let opencodeModels = [
+            PhoneModelChoice(id: "opencode-sonnet", model: "opencode-sonnet", title: "OpenCode Sonnet", description: "Balanced coding model"),
+        ]
+        let soon = Date.now.addingTimeInterval(3 * 3600)
+        let later = Date.now.addingTimeInterval(48 * 3600)
+        return [
+            PhoneAccount(
+                id: "claude-main", provider: "claude", title: "alex@acme.example", email: "alex@acme.example",
+                defaultModel: "opus", defaultEffort: "high",
+                usage: PhoneAccountUsage(windows: [
+                    PhoneUsageWindow(kind: "five_hour", title: "5-hour", remainingPercent: 100, resetsAt: soon),
+                    PhoneUsageWindow(kind: "weekly", title: "Weekly", remainingPercent: 94, resetsAt: later),
+                ]),
+                models: claudeModels
+            ),
+            PhoneAccount(
+                id: "claude-backup", provider: "claude", title: "alex@studio.example", email: "alex@studio.example",
+                defaultModel: "opus", defaultEffort: "high",
+                usage: PhoneAccountUsage(windows: [
+                    PhoneUsageWindow(kind: "five_hour", title: "5-hour", remainingPercent: 86, resetsAt: soon),
+                    PhoneUsageWindow(kind: "weekly", title: "Weekly", remainingPercent: 72, resetsAt: later),
+                ]),
+                models: claudeModels
+            ),
+            PhoneAccount(
+                id: "codex-main", provider: "codex", title: "Codex · alex@acme.example", email: "alex@acme.example",
+                defaultModel: "gpt-6-astra", defaultEffort: "high",
+                usage: PhoneAccountUsage(windows: [
+                    PhoneUsageWindow(kind: "five_hour", title: "5-hour", remainingPercent: 92, resetsAt: soon),
+                    PhoneUsageWindow(kind: "weekly", title: "Weekly", remainingPercent: 84, resetsAt: later),
+                ]),
+                models: codexModels
+            ),
+            PhoneAccount(
+                id: "gemini-main", provider: "gemini", title: "alex@acme.example", email: "alex@acme.example",
+                defaultModel: "gemini-3-pro",
+                models: geminiModels
+            ),
+            PhoneAccount(
+                id: "opencode-main", provider: "opencode", title: "alex@acme.example", email: "alex@acme.example",
+                defaultModel: "opencode-sonnet",
+                models: opencodeModels
+            ),
+            PhoneAccount(
+                id: "claude-work", provider: "claude", title: "alex@northwind.example", email: "alex@northwind.example",
+                defaultModel: "opus", defaultEffort: "high",
+                usage: PhoneAccountUsage(windows: [
+                    PhoneUsageWindow(kind: "five_hour", title: "5-hour", remainingPercent: 18, resetsAt: soon),
+                    PhoneUsageWindow(kind: "weekly", title: "Weekly", remainingPercent: 41, resetsAt: later),
+                ]),
+                models: claudeModels
+            ),
+            PhoneAccount(
+                id: "codex-work", provider: "codex", title: "Codex · alex@northwind.example", email: "alex@northwind.example",
+                defaultModel: "gpt-6-astra", defaultEffort: "high",
+                usage: PhoneAccountUsage(windows: [
+                    PhoneUsageWindow(kind: "five_hour", title: "5-hour", remainingPercent: 12, resetsAt: soon),
+                    PhoneUsageWindow(kind: "weekly", title: "Weekly", remainingPercent: 35, resetsAt: later),
+                ]),
+                models: codexModels
+            ),
+            PhoneAccount(
+                id: "claude-solo", provider: "claude", title: "alex@solo.example", email: "alex@solo.example",
+                defaultModel: "sonnet", defaultEffort: "medium",
+                usage: PhoneAccountUsage(windows: [
+                    PhoneUsageWindow(kind: "five_hour", title: "5-hour", remainingPercent: 64, resetsAt: soon),
+                    PhoneUsageWindow(kind: "weekly", title: "Weekly", remainingPercent: 58, resetsAt: later),
+                ]),
+                models: claudeModels
+            ),
+        ]
+    }()
+
     public func create(text: String, runnerId: String?, cwd: String?, images: [String], settings: NewThreadSettings) async throws -> String {
+        try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, videos: [], settings: settings)
+    }
+
+    public func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
         let id = UUID().uuidString.lowercased()
-        let title = text.isEmpty ? "Untitled" : String(text.prefix(48))
-        let text = Self.withPictures(text, images)
+        let title = text.isEmpty ? (images.isEmpty && !videos.isEmpty ? "Video" : "Untitled") : String(text.prefix(48))
+        let text = Self.withMedia(text, images, videos)
         // Pending for a moment, as a real runner takes a second or more to
         // make it, so the demo shows the inbox's Starting row.
         let commandId = "cmd_" + UUID().uuidString.prefix(8)
@@ -958,8 +1431,22 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         Task {
             try? await Task.sleep(for: startDelay)
             mutate { s in
-                s.threadsById[id] = PhoneThread(threadId: id, title: title, cwd: cwd ?? "~/code/misc", status: .running,
-                                                lastActivityAt: .now, working: "Bear with me")
+                let runner = s.runnerList.first { $0.runnerId == (runnerId ?? "mac") }
+                let ctx = ModelPickerContext.forNewThread(settings: settings, runner: runner, accounts: Self.sampleAccounts)
+                s.threadsById[id] = PhoneThread(
+                    threadId: id,
+                    runnerId: runnerId ?? "mac",
+                    title: title,
+                    cwd: cwd ?? "~/code/misc",
+                    accountId: ctx.accountId.isEmpty ? "claude-main" : ctx.accountId,
+                    provider: ctx.provider,
+                    poolId: ctx.poolId,
+                    model: settings.model,
+                    effort: settings.effort,
+                    status: .running,
+                    lastActivityAt: .now,
+                    working: "Bear with me"
+                )
                 s.append(id, role: .user, text: text, origin: "phone")
                 s.commands[commandId] = CommandStatus(state: .done, threadId: id)
             }
@@ -968,18 +1455,47 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         return String(commandId)
     }
 
-    public func quickAsk(_ ask: QuickAskRecord) async throws -> String {
-        let id = UUID().uuidString.lowercased()
-        mutate { s in
-            s.threadsById[id] = PhoneThread(threadId: id, title: String(ask.question.prefix(48)), cwd: "~/code/misc", status: .idle,
-                                            lastActivityAt: .now)
-            s.append(id, role: .user, text: ask.question, origin: "phone")
-            s.append(id, role: .assistant, text: ask.answer)
+    /// As the runner does it (threads.carryOn): the row's words, then a line
+    /// pointing back, in a new thread on the same runner, folder and login.
+    public func carryOn(threadId: String, index: Int, text: String) async throws -> String {
+        guard let source = lock.withLock({ threadsById[threadId] }) else { throw TransportError.server("No such thread.") }
+        guard let next = source.next, next.indices.contains(index), next[index] == text else {
+            throw TransportError.server("That follow-up isn't on the card any more.")
         }
-        return newCommand(threadId: id)
+        let id = UUID().uuidString.lowercased()
+        let why = source.nextNote(index).map { " Why: \($0)." } ?? ""
+        let message = text + "\n\n(Carried on from \"\(source.title)\", thread \(threadId.prefix(8)).\(why) Use read_thread on it for the context.)"
+        let commandId = "cmd_" + UUID().uuidString.prefix(8)
+        lock.withLock { commands[commandId] = CommandStatus(state: .pending) }
+        Task {
+            try? await Task.sleep(for: startDelay)
+            mutate { s in
+                s.threadsById[id] = PhoneThread(
+                    threadId: id,
+                    runnerId: source.runnerId,
+                    title: String(text.prefix(48)),
+                    cwd: source.cwd,
+                    accountId: source.accountId,
+                    provider: source.provider,
+                    poolId: source.poolId,
+                    model: source.model,
+                    effort: source.effort,
+                    status: .running,
+                    lastActivityAt: .now,
+                    working: "Bear with me"
+                )
+                s.append(id, role: .user, text: message, origin: "phone")
+                // The source keeps its card, with a note under it naming the new one.
+                s.append(threadId, role: .note, text: "Started a new thread from a follow-up: \"\(text)\".")
+                s.commands[commandId] = CommandStatus(state: .done, threadId: id)
+            }
+            runTurn(id, reply: newThreadReply, after: newThreadTurn)
+        }
+        return String(commandId)
     }
 
     public func setNotifications(apnsToken: String, notify: NotifyMode) async throws {}
+    public func setViewing(apnsToken: String, threadId: String, open: Bool) async throws {}
 
     public func setRunnerOrder(_ runnerIds: [String]) async throws {
         mutate { s in
@@ -1017,31 +1533,89 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     /// FakeBackendTests checks for the names that used to be here.
     /// The projects the sample threads are in, with symbols for icons (a
     /// picture would need a URL to fetch; the demo has no backend).
-    public static let samplePocket = [
-        PocketCard(id: "seeds to pick up", title: "Seeds to pick up", text: "Sweet peas\nRunner beans\nThe small terracotta pots", place: "garden centre", icon: "shopping", source: "Garden planner", updatedAt: "2026-10-20T09:00:00Z"),
-        PocketCard(id: "train home", title: "Train home", text: "Booking ABC123\nCoach C, seat 42", icon: "ticket", source: "Trip", updatedAt: "2026-10-21T09:00:00Z"),
-        PocketCard(id: "post the parcel", title: "Post the parcel", text: "Sam Taylor\n12 Harbour Street\nBristol BS1 4QA\nUK", icon: "parcel", threadId: "demo_upload", source: "Website", updatedAt: "2026-10-22T09:00:00Z"),
-    ]
-
     public static let sampleProjects = [
         PhoneProject(id: "p_garden", title: "Garden planner", icon: PhoneProjectIcon(symbol: "leaf", by: "librarian")),
         PhoneProject(id: "p_site", title: "Website", icon: PhoneProjectIcon(symbol: "globe", by: "librarian")),
+        PhoneProject(id: "p_home", title: "Home", icon: PhoneProjectIcon(symbol: "house", by: "librarian")),
     ]
+
+    /// More tasks for the Tasks page (`tasks: true`): late, today, the days
+    /// ahead and undated, each priority, one with subtasks, across projects.
+    public static func sampleWorkspaceTasks(now: Date) -> [PhoneTask] {
+        let today = TaskDay(date: now)
+        func due(_ days: Int) -> String { today.addingDays(days).text }
+        func ago(_ hours: Double) -> String { ISODate.string(now.addingTimeInterval(-hours * 3600)) }
+        func task(_ n: Int, _ project: String, _ title: String, state: PhoneTask.State = .todo, priority: String? = nil,
+                  due: String? = nil, parent: Int? = nil, list: String? = nil, tags: [String]? = nil, details: String? = nil,
+                  hours: Double) -> PhoneTask {
+            var t = PhoneTask(id: "t_work\(n)", number: 100 + n, projectId: project, title: title, state: state,
+                              parentId: parent.map { "t_work\($0)" }, priority: priority, due: due, by: "you", details: details,
+                              createdAt: ago(hours), updatedAt: ago(hours / 2))
+            t.list = list
+            t.tags = tags
+            return t
+        }
+        return [
+            task(1, "p_site", "Retry with backoff", priority: "high", due: due(-2), hours: 60),
+            task(2, "p_home", "Order the cards", due: due(-1), hours: 50),
+            task(3, "p_site", "Compare SQLite and plain files", state: .doing, priority: "medium", due: due(0), tags: ["storage"],
+                 details: "Which is simpler to back up and search for a year of threads? Try both on the sample set and time them.", hours: 12),
+            task(4, "p_site", "Load the sample threads", state: .done, parent: 3, hours: 11),
+            task(5, "p_site", "Time a search on each", state: .doing, due: due(0), parent: 3, hours: 11),
+            task(6, "p_site", "Write up the result", parent: 3, hours: 11),
+            task(7, "p_home", "Collect the turkey", priority: "urgent", due: due(5), hours: 30),
+            task(8, "p_site", "Edit the launch videos", priority: "high", due: due(2), list: "Up next", hours: 40),
+            task(9, "p_home", "Wrap the presents", due: due(4), hours: 20),
+            task(10, "p_site", "Post the changelog", priority: "low", due: due(4), list: "Up next", hours: 9),
+            task(11, "p_home", "Pegboard for the garage", priority: "low", list: "Backlog", hours: 70),
+            task(12, "p_site", "Rename the Settings tabs", priority: "low", list: "Backlog", hours: 80),
+            task(13, "p_site", "Tidy the old screenshots", due: due(-30), hours: 900),
+            task(14, "unfiled", "Book the dentist", due: due(10), hours: 4),
+        ]
+    }
+
+    /// What the open task's activity shows on the sample tasks.
+    static let sampleActivity: [String: [PhoneTaskActivity]] = [
+        "t_work3": [
+            PhoneTaskActivity(id: "a_w3a", taskId: "t_work3", kind: "comment", by: "agent",
+                              body: "Plain files search in 40 ms on the sample set. Trying SQLite next.", createdAt: "2026-12-18T15:00:00Z"),
+            PhoneTaskActivity(id: "a_w3b", taskId: "t_work3", kind: "change", by: "you", body: "Set the due date to today",
+                              createdAt: "2026-12-19T08:00:00Z"),
+        ],
+    ]
+
+    /// The Garden planner's tasks, for the project sheet and the Tasks
+    /// sheet, added an hour or so apart, the highest number last.
+    public static let sampleTasks: [PhoneTask] = {
+        let f = ISO8601DateFormatter()
+        func ago(_ hours: Double) -> String { f.string(from: Date().addingTimeInterval(-hours * 3600)) }
+        return [
+            PhoneTask(id: "t_garden01", number: 1, projectId: "p_garden", title: "Plant list for the shady bed", state: .doing, owner: .init(kind: "agent"), priority: "high", by: "you", createdAt: ago(30), updatedAt: ago(1)),
+            PhoneTask(id: "t_garden02", number: 2, projectId: "p_garden", type: .question, title: "Raised beds or straight into the ground", owner: .init(kind: "you"), by: "agent", createdAt: ago(26), updatedAt: ago(26)),
+            PhoneTask(id: "t_garden03", number: 3, projectId: "p_garden", title: "Price up the timber", state: .waiting, owner: .init(kind: "person", name: "Sam"), due: TaskDay(date: Date()).addingDays(2).text, by: "you", createdAt: ago(20), updatedAt: ago(5)),
+            PhoneTask(id: "t_garden04", number: 4, projectId: "p_garden", title: "Watering rota", parentId: "t_garden01", by: "agent", createdAt: ago(8), updatedAt: ago(8)),
+            PhoneTask(id: "t_garden05", number: 5, projectId: "p_garden", title: "Sketch the layout", by: "you", createdAt: ago(3), updatedAt: ago(3)),
+            PhoneTask(id: "t_garden06", number: 6, projectId: "p_garden", title: "Measure the plot", state: .done, closedAt: "2026-11-30T10:00:00Z", by: "you", createdAt: ago(50), updatedAt: ago(40)),
+        ]
+    }()
 
     static func sample(now: Date) -> (threads: [PhoneThread], messages: [String: [PhoneMessage]], schedules: [PhoneSchedule]) {
         func ago(_ minutes: Double) -> Date { now.addingTimeInterval(-minutes * 60) }
         let garden = [ProjectRef(id: "p_garden", title: "Garden planner")]
         let site = [ProjectRef(id: "p_site", title: "Website")]
         let threads = [
-            PhoneThread(threadId: "a1", title: "Release 1.2 of the garden app", cwd: "~/code/garden-planner", status: .waiting,
+            PhoneThread(threadId: "a1", title: "Release 1.2 of the garden app", cwd: "~/code/garden-planner",
+                        poolId: "main", modelInUse: "opus", effortInUse: "high", status: .waiting,
                         needsYou: true, preview: "Everything passes. Ready to tag 1.2.0 and push it.",
                         lastActivityAt: ago(4), projects: garden,
                         pendingApproval: .approval(id: "ap1", name: "Bash", title: "Run a command",
                                                    options: [.allow, .allowAlways, .deny],
-                                                   inputSummary: "git tag v1.2.0 && git push origin v1.2.0"),
+                                                   inputSummary: "git tag v1.2.0 && git push origin v1.2.0",
+                                                   reason: "Auto mode's safety check couldn't clear this: it pushes a release tag to the shared remote."),
                         links: [PhoneLink(title: "Website", url: "https://example.com/", icon: "safari"),
                                 PhoneLink(title: "App Store Connect", url: "https://appstoreconnect.apple.com/apps", icon: "app.badge")]),
             PhoneThread(threadId: "a2", title: "Where should the settings live?", cwd: "~/code/garden-planner",
+                        poolId: "main", modelInUse: "opus", effortInUse: "high",
                         status: .waiting, needsYou: true, preview: "Two ways to do this.", lastActivityAt: ago(12),
                         projects: garden,
                         pendingApproval: .question(id: "q1", questions: [
@@ -1051,6 +1625,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                             ]),
                         ])),
             PhoneThread(threadId: "a3", title: "Date picker on small screens", cwd: "~/code/website",
+                        poolId: "main", modelInUse: "opus", effortInUse: "high",
                         needsYou: true, unread: true,
                         preview: "Fixed in 4700e57. The picker fits on the smallest iPhone now.",
                         lastActivityAt: ago(25), costUsd: 1.84, projects: site, earliestSeq: 1,
@@ -1062,20 +1637,27 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                                         links: [PhoneAskLink(title: "See the preview", url: "https://example.com")])],
                         asksSeq: 126),
             PhoneThread(threadId: "a4", title: "Tidy up old feature flags", cwd: "~/code/api",
+                        poolId: "main", modelInUse: "sonnet", effortInUse: "medium",
                         preview: "Removed six flags nothing reads any more.", lastActivityAt: ago(190),
-                        next: ["Remove the flag helpers too"],
+                        next: ["Delete the flags dashboard once nobody opens it", "Remove the flag helpers too"],
+                        nextNotes: ["Two people opened it this week, so it isn't dead yet", "Nothing calls them now, but they're still exported"],
                         looseEnds: [PhoneLooseEnd(kind: "uncommitted", text: "2 files it changed in api aren't committed"),
-                                    PhoneLooseEnd(kind: "thread", text: "\"Search box for the docs\", a thread it started, is still working", threadId: "a5")]),
-            PhoneThread(threadId: "a5", title: "Search box for the docs", cwd: "~/code/website", status: .running,
+                                    PhoneLooseEnd(kind: "thread", text: "\"Search box for the docs\", a thread it started, is still working", threadId: "a5")],
+                        doneTasks: PhoneDoneTasks(closes: [.init(taskId: "t_flags", number: 7, title: "Remove the old feature flags", on: false)])),
+            PhoneThread(threadId: "a5", title: "Search box for the docs", cwd: "~/code/website",
+                        poolId: "main", modelInUse: "opus", effortInUse: "high", status: .running,
                         preview: "Adding the index.", lastActivityAt: ago(1), projects: site,
                         working: "Running npm test"),
             PhoneThread(threadId: "a6", title: "Upgrade the router", cwd: "~/code/website",
+                        accountId: "claude-work", poolId: "work", modelInUse: "opus", effortInUse: "high",
                         preview: "Picked the next three pages to move.", lastActivityAt: ago(60 * 20),
                         snoozedUntil: now.addingTimeInterval(3600 * 14)),
             PhoneThread(threadId: "a7", title: "Rename the settings screen", cwd: "~/code/garden-planner",
+                        poolId: "main", modelInUse: "opus", effortInUse: "high",
                         preview: "Done.", lastActivityAt: ago(60 * 30), archivedAt: ago(60 * 26)),
             // Booked itself a look tomorrow morning: it waits under Waiting.
             PhoneThread(threadId: "a8", title: "Watch the nightly build", cwd: "~/code/api",
+                        poolId: "main", modelInUse: "opus", effortInUse: "high",
                         preview: "All green tonight. I'll look again in the morning.", lastActivityAt: ago(45),
                         needs: "nothing"),
         ]
@@ -1129,6 +1711,9 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                 // Another thread's agent writing in: drawn as a card, not Mike's bubble.
                 PhoneMessage(seq: 4, role: .user, text: "[Sent by the agent in the thread \"Upgrade the router\" (a6)]\nThe router upgrade lands tonight and changes the build config. Watch for a slower build.", at: ago(44)),
                 PhoneMessage(seq: 5, role: .assistant, text: "Noted. I'll compare tonight's build time with last week's.", at: ago(43)),
+                // Its schedule's check: folded to what the check found, as the message above is to its first sentence.
+                PhoneMessage(seq: 6, role: .user, text: "[Scheduled: \"Check the nightly build\", Every day at 8:00]\n\nLook at last night's build and say if anything changed.\n\nIts check found this:\n\n```\nBuild 1482 passed in 14m 10s, 3 minutes slower than last week.\n```", origin: "schedule", at: ago(42)),
+                PhoneMessage(seq: 7, role: .assistant, text: "The build passed but ran 3 minutes slower, which matches the router upgrade.", at: ago(41)),
             ],
         ]
         return (threads, messages, schedules)

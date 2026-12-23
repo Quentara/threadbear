@@ -151,8 +151,14 @@ impl ThreadFinder {
         let query = self.finder.query.clone();
         self.search(&query, picked.as_ref().map(|(id, _)| id.as_str()));
         if let Some((id, nth)) = picked {
-            let found = (0..self.finder.matches.len())
-                .find(|&i| self.hit(i).is_some_and(|h| h.row_id == id && h.nth == nth));
+            // Its row's first match, then the nth after it: looking at every
+            // match, each counting back over its row's, was a freeze with a
+            // one-letter search in a long thread while it streamed.
+            let found = self.parts.iter().find(|p| p.row_id == id).and_then(|part| {
+                let i = self.first_match_from(part.start) + nth;
+                let m = self.finder.matches.get(i)?;
+                (m.start < part.end).then_some(i)
+            });
             if found.is_some() {
                 self.finder.current = found;
             }
@@ -226,14 +232,15 @@ impl ThreadFinder {
         self.parts.get(i).filter(|p| at < p.end)
     }
 
+    /// The first match at or after byte `at` (the matches are in order).
+    fn first_match_from(&self, at: usize) -> usize {
+        self.finder.matches.partition_point(|m| m.start < at)
+    }
+
     fn hit(&self, index: usize) -> Option<Hit> {
         let range: Range<usize> = self.finder.matches.get(index)?.clone();
         let part = self.part_at(range.start)?;
-        let nth = self.finder.matches[..index]
-            .iter()
-            .rev()
-            .take_while(|m| m.start >= part.start)
-            .count();
+        let nth = index - self.first_match_from(part.start);
         Some(Hit {
             row_id: part.row_id.clone(),
             group: part.group.clone(),
@@ -260,11 +267,21 @@ enum Source<'a> {
     },
     /// A tool's line, and the output it opens to.
     Tool { title: String, output: &'a str },
+    /// A system note: its pill shows a few of its words and the rest is in
+    /// the box it opens into (note.rs), so a match in it opens it.
+    Note(&'a str),
 }
 
 impl<'a> Source<'a> {
     fn of(row: &'a Row) -> Option<Self> {
         Some(match &row.content {
+            // A schedule's or another thread's message folds to a line
+            // (`UserMessage::folds`): a match in it opens it.
+            RowContent::User(message) if message.folds() => Source::Markdown {
+                text: &message.text,
+                doc_key: None,
+                folded: true,
+            },
             RowContent::User(message) => Source::Plain(&message.text),
             RowContent::Assistant(item) => Source::Markdown {
                 text: &item.text,
@@ -283,7 +300,7 @@ impl<'a> Source<'a> {
                     None => &tool.live_output,
                 },
             },
-            RowContent::Note(note) => Source::Plain(note),
+            RowContent::Note(note) => Source::Note(note),
             RowContent::Error { message, .. } => Source::Plain(message),
             _ => return None,
         })
@@ -292,7 +309,7 @@ impl<'a> Source<'a> {
     fn hash(&self) -> u64 {
         let mut h = DefaultHasher::new();
         match self {
-            Source::Plain(text) => text.hash(&mut h),
+            Source::Plain(text) | Source::Note(text) => text.hash(&mut h),
             Source::Markdown { text, .. } => text.hash(&mut h),
             Source::Tool { title, output } => (title, output).hash(&mut h),
         }
@@ -301,7 +318,7 @@ impl<'a> Source<'a> {
 
     fn words(&self) -> String {
         match self {
-            Source::Plain(text) => (*text).to_owned(),
+            Source::Plain(text) | Source::Note(text) => (*text).to_owned(),
             Source::Markdown { text, .. } => markdown_words(text),
             Source::Tool { title, output: "" } => title.clone(),
             Source::Tool { title, output } => format!("{title}\n{output}"),
@@ -311,7 +328,7 @@ impl<'a> Source<'a> {
     fn shown(&self) -> Option<usize> {
         match self {
             Source::Tool { title, .. } => Some(title.len()),
-            Source::Markdown { folded: true, .. } => Some(0),
+            Source::Markdown { folded: true, .. } | Source::Note(_) => Some(0),
             _ => None,
         }
     }
@@ -527,6 +544,33 @@ mod tests {
             Some("g:t1"),
             "still in the group, open now"
         );
+    }
+
+    /// A refresh keeps to the match picked, deep in a row with many.
+    #[test]
+    fn a_refresh_keeps_the_nth_match_of_a_busy_row() {
+        let rows = [
+            reply("r1", &"e ".repeat(300)),
+            tool("t1", "ls", &"e\n".repeat(3_000)),
+            reply("r2", "the end"),
+        ];
+        let mut f = ThreadFinder::default();
+        f.index(&rows, &rows);
+        f.search("e", None);
+        for _ in 0..(300 + 2_500) {
+            f.next_match();
+        }
+        let picked = f.current().unwrap();
+        assert_eq!(picked.row_id, "t1");
+        assert!(picked.nth > 2_000, "{}", picked.nth);
+        let more = [
+            rows[0].clone(),
+            tool("t1", "ls", &"e\n".repeat(3_001)),
+            rows[2].clone(),
+        ];
+        f.refresh(&more, &more);
+        let kept = f.current().unwrap();
+        assert_eq!((kept.row_id, kept.nth), (picked.row_id, picked.nth));
     }
 
     #[test]

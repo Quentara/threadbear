@@ -34,7 +34,8 @@ const KNOWN: Record<string, { everywhere: true } | { linux: string; files: strin
   '/usr/bin/sw_vers': { linux: 'behind a darwin check; /etc/os-release on Linux', files: ['runner-stats.ts'] },
   '/usr/sbin/ioreg': { linux: 'behind a darwin check', files: ['presence.ts'] },
   '/usr/bin/osascript': { linux: 'the Mac screen check, only started on darwin (main.ts)', files: ['mac-screen.ts'] },
-  '/usr/bin/sandbox-exec': { linux: "a failed sample counts as not stuck", files: ['frozen-cli.ts'] },
+  '/usr/bin/sandbox-exec': { linux: 'behind a darwin check in sandbox-ready.ts; a failed sample counts as not stuck in frozen-cli.ts', files: ['frozen-cli.ts', 'sandbox-ready.ts'] },
+  '/usr/bin/true': { linux: 'behind a darwin check in sandbox-ready.ts', files: ['sandbox-ready.ts'] },
   '/usr/bin/sample': { linux: "a failed sample counts as not stuck", files: ['frozen-cli.ts'] },
   '/usr/bin/open': { linux: "rejects with Couldn't open", files: ['runner.ts'] },
   '/usr/bin/nice': { everywhere: true },
@@ -43,7 +44,9 @@ const KNOWN: Record<string, { everywhere: true } | { linux: string; files: strin
   '/usr/bin/pmset': { linux: 'behind darwin checks: the secret check and keeping awake are Mac only', files: ['secret-check.ts', 'keep-awake.ts'] },
   '/usr/bin/codesign': { linux: 'behind a darwin check: only a Mac checks who signed a binary', files: ['agents.ts'] },
   '/usr/bin/caffeinate': { linux: 'behind a darwin check: keeping awake is Mac only', files: ['keep-awake.ts'] },
-  '/usr/bin/lockf': { linux: 'behind a darwin check; flock on Linux', files: ['worktrees.ts', 'build-cache-cleanup.ts'] },
+  '/usr/bin/lockf': { linux: 'behind a darwin check; flock on Linux', files: ['worktrees.ts', 'build-cache-cleanup.ts', 'main-installs.ts'] },
+  '/usr/bin/tar': { linux: 'used only if it exists; /bin/tar otherwise', files: ['codex-artifacts.ts'] },
+  '/bin/tar': { linux: 'the Linux fallback for non-usrmerge systems', files: ['codex-artifacts.ts'] },
   '/usr/bin/python3': { linux: 'only when it exists (fs.existsSync), else python3 on the PATH', files: ['year-token-maker.ts'] },
 };
 

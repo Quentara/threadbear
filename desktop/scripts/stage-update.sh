@@ -7,7 +7,8 @@
 #   desktop/scripts/stage-update.sh <checkout> [--next <dir>]
 #
 # <checkout> is the repo whose main to build; --next is where the bundle goes
-# (default ~/Applications/.Threadbear GPUI.app.next). Only what's committed on
+# (default ~/Applications/.Threadbear.app.next, or .Threadbear GPUI.app.next
+# for an app still installed under that name; the app always says). Only what's committed on
 # main is built, from a clone of its own under
 # ~/Library/Caches/Threadbear/update-desktop, so nothing an agent has in the
 # checkout gets into the app, and an agent's own builds there aren't waited on.
@@ -44,7 +45,8 @@
 set -euo pipefail
 
 CHECKOUT=""
-NEXT_DIR="$HOME/Applications/.Threadbear GPUI.app.next"
+NEXT_DIR="$HOME/Applications/.Threadbear.app.next"
+[[ ! -d "$HOME/Applications/Threadbear GPUI.app" ]] || NEXT_DIR="$HOME/Applications/.Threadbear GPUI.app.next"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --next) NEXT_DIR="$2"; shift ;;
@@ -86,21 +88,35 @@ echo $$ >"$LOCK/pid"
 PHASE="$CACHE/phase"
 rm -f "$PHASE"
 KEEP_PHASE=""
-set_phase() { printf '%s\n' "$*" >"$PHASE.tmp" && mv -f "$PHASE.tmp" "$PHASE"; }
+# Each writer has a temp file of its own: the watcher below writes the phase
+# too, and one's mv must never pick up the other's half-written file.
+PHASE_TMP="$PHASE.tmp"
+set_phase() { printf '%s\n' "$*" >"$PHASE_TMP" && mv -f "$PHASE_TMP" "$PHASE"; }
 trap '[[ -n "$KEEP_PHASE" ]] || rm -f "$PHASE"; rm -rf "$LOCK"' EXIT
 
-MAIN="$(git -C "$CHECKOUT" rev-parse --verify -q refs/heads/main)" || { echo "$CHECKOUT has no main branch." >&2; exit 2; }
-echo "Staging main ($(git -C "$CHECKOUT" rev-parse --short "$MAIN")) from $CHECKOUT into $NEXT_DIR"
+# git that runs nothing the checkout's config names: no fsmonitor or hooks,
+# no transport but a local one, no lazy fetch. And the checkout's own
+# upload-pack, which git starts with none of these settings (a local
+# transport drops them), named here as a fixed command with Threadbear's,
+# as runner/src/safe-git.ts does (Gemini's eighth break-it review of
+# 187/188, 28 Nov 2026).
+cgit() { GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+UPLOAD_PACK="GIT_ALLOW_PROTOCOL=none GIT_NO_LAZY_FETCH=1 git -c core.alternateRefsCommand=true -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never upload-pack"
+MAIN="$(cgit -C "$CHECKOUT" rev-parse --verify -q refs/heads/main)" || { echo "$CHECKOUT has no main branch." >&2; exit 2; }
+echo "Staging main ($(cgit -C "$CHECKOUT" rev-parse --short "$MAIN")) from $CHECKOUT into $NEXT_DIR"
 
 # A clone of the checkout, moved to its main: only the files that changed get
-# new times, so the build is incremental wherever it happens.
+# new times, so the build is incremental wherever it happens. Main only (it
+# builds nothing else). --no-local:
+# objects come as a pack that git checks against their ids, never as the
+# checkout's own files linked across.
 if [[ ! -d "$SRC/.git" ]]; then
   rm -rf "$SRC"
-  git clone -q --no-checkout "$CHECKOUT" "$SRC"
+  cgit clone -q --no-checkout --no-local --single-branch --branch main --template= --upload-pack="$UPLOAD_PACK" "$CHECKOUT" "$SRC"
 fi
-git -C "$SRC" fetch -q "$CHECKOUT" "refs/heads/main"
-git -C "$SRC" checkout -q --detach FETCH_HEAD
-git -C "$SRC" clean -qfd -e target
+cgit -C "$SRC" fetch -q --upload-pack="$UPLOAD_PACK" "$CHECKOUT" "refs/heads/main"
+cgit -C "$SRC" checkout -q --detach FETCH_HEAD
+cgit -C "$SRC" clean -qfd -e target
 
 # runner.json's updateBuildHosts and checkHosts, from the data folder the app
 # uses. A name ssh would read as an option is never one.
@@ -168,8 +184,12 @@ if [[ -n "$HOSTS" ]]; then
   # run says. A queued run (try 0) is queued until the host starts it, with
   # how many runs the host's lock says are ahead; a try is building at once,
   # as it either has the host or gives up.
+  # It stops between writes, never in the middle of one: killed outright, its
+  # mv went on as an orphan and could land a stale phase over the script's
+  # own. The sleep is waited on so a stop needn't sit out the 5 seconds.
   watch_phase() {
-    local started="" ahead line
+    local started="" ahead line nap="" PHASE_TMP="$PHASE.tmp.watch"
+    trap '[[ -z "$nap" ]] || kill "$nap" 2>/dev/null || true; exit 0' TERM
     while :; do
       if [[ -z "$started" ]] && { [[ "$2" == 1 ]] || grep -q '^BUILD_STARTED' "$out" 2>/dev/null; }; then
         started=1
@@ -180,7 +200,10 @@ if [[ -n "$HOSTS" ]]; then
         [[ -f "$PHASE" ]] && read -r _ _ since _ <"$PHASE" 2>/dev/null || since="$(date +%s)"
         set_phase queued "$1" "${since:-$(date +%s)}" "${ahead:-0}"
       fi
-      sleep 5
+      sleep 5 &
+      nap=$!
+      wait "$nap" || true
+      nap=""
     done
   }
   # build_on <host> <try>: 1 tries the leases and gives up (75) if busy, 0
@@ -209,7 +232,9 @@ if [[ -n "$HOSTS" ]]; then
   }
   REMOTE_PID=""
   WATCH_PID=""
-  trap '[[ -z "$WATCH_PID" ]] || kill "$WATCH_PID" 2>/dev/null; [[ -z "$REMOTE_PID" ]] || { kill -TERM "$REMOTE_PID" 2>/dev/null; wait "$REMOTE_PID" 2>/dev/null; }; exit 143' TERM
+  # Every step tolerates failing: under set -e a watcher killed before its own
+  # trap is set waits nonzero, and that mustn't skip stopping the build.
+  trap '[[ -z "$WATCH_PID" ]] || { kill "$WATCH_PID" 2>/dev/null || true; wait "$WATCH_PID" 2>/dev/null || true; }; [[ -z "$REMOTE_PID" ]] || { kill -TERM "$REMOTE_PID" 2>/dev/null || true; wait "$REMOTE_PID" 2>/dev/null || true; }; exit 143' TERM
   while IFS= read -r HOST; do
     # A Mac that answers within a few seconds, with no prompt to wait on.
     [[ "$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" uname -s </dev/null 2>/dev/null || true)" == Darwin ]] || continue

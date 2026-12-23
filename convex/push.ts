@@ -19,6 +19,7 @@ import { API_VERSION } from './version';
 import { RELAY_REGISTER_MS, RELAY_REGISTER_TIMEOUT_MS } from './relayInstallStates';
 import { encryptWebPush, pinnedLookup, vapidAuthorization, WEB_PUSH_PLAINTEXT_MAX, type VapidKey } from './webPush';
 import { endpointProblem, privateAddress } from './webPushEndpoint';
+import { relayResponse } from './relayResponse';
 
 // The push relay (relay/, docs/push-relay.md): Mike's Convex project that
 // holds his Apple key, for backends that don't have one. A deployment with
@@ -33,8 +34,18 @@ const RELAY_URL = 'https://impartial-hound-393.ap-southeast-2.convex.site';
 // endpoint and this deployment posts to it itself (sendWebPush), relay or not.
 type Target = { apnsToken: string; environment: 'sandbox' | 'production'; notify: 'away' | 'always' | 'off'; pushKey?: string; platform?: 'android' | 'webpush'; webPush?: { p256dh: string; auth: string } };
 
-// This deployment's own site address (relay registration, the VAPID subject).
+// Public site address, also used for the VAPID subject.
 const siteUrl = (): string | undefined => process.env.CONVEX_SITE_URL;
+
+// A custom HTTP Actions domain changes public links. The relay still
+// registers the deployment at its original Convex site (including region).
+function findRelayDeploymentUrl(): string | undefined {
+  const site = siteUrl();
+  if (!site || /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)?\.convex\.site\/?$/i.test(site)) return site;
+  const cloud = process.env.CONVEX_CLOUD_URL ?? '';
+  const deployment = /^https:\/\/([a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)?)\.convex\.cloud\/?$/i.exec(cloud);
+  return deployment ? `https://${deployment[1]}.convex.site` : site;
+}
 
 // fresh: this send registered it, so a refusal of it isn't an old key's.
 type Install = { attempt: string; installId: string; installKey: string; fresh?: boolean };
@@ -45,41 +56,43 @@ type Install = { attempt: string; installId: string; installKey: string; fresh?:
 // at the relay, so two sends registering at once would leave one of them,
 // and maybe the key saved last, refused. `refused`: the attempt whose key
 // the relay just refused (sendViaRelay).
-async function relayInstall(ctx: ActionCtx, url: string, refused?: string): Promise<Install | { failure: string }> {
+async function relayInstall(ctx: ActionCtx, url: string, refused?: string, deadline = Infinity): Promise<Install | { failure: string }> {
   // Long enough to wait out a registration that hangs and the one that takes over from it.
-  const until = Date.now() + RELAY_WAIT_MS;
+  const until = Math.min(deadline, Date.now() + RELAY_WAIT_MS);
   for (;;) {
+    if (Date.now() >= until) return { failure: 'Relay registration deadline reached' };
     const attempt = randomBytes(12).toString('hex');
     const took = await ctx.runMutation(internal.devices.takeRelayInstall, { url, attempt, ...(refused ? { refused } : {}) });
     if ('use' in took && took.use) return took.use;
     if ('failed' in took) return { failure: `${failureText(0)} the relay turned registering down lately; trying again in a few minutes` };
     if ('register' in took) {
-      const got = await register(ctx, url, attempt);
+      const got = await register(ctx, url, attempt, until);
       // Another send took over while this one registered: its key, then.
       if (!('retake' in got)) return got;
     }
     if (Date.now() >= until) return { failure: `${failureText(0)} another send is still registering with the relay` };
-    await new Promise((resolve) => setTimeout(resolve, RELAY_WAIT_STEP_MS));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(RELAY_WAIT_STEP_MS, until - Date.now())));
   }
 }
 const RELAY_WAIT_STEP_MS = 500;
 const RELAY_WAIT_MS = 2 * RELAY_REGISTER_MS + 30_000;
 
-async function register(ctx: ActionCtx, url: string, attempt: string): Promise<Install | { failure: string } | { retake: true }> {
+async function register(ctx: ActionCtx, url: string, attempt: string, until: number): Promise<Install | { failure: string } | { retake: true }> {
   // The relay checks a registration really comes from the deployment it
   // names by posting the nonce back to that deployment's /relay/verify
   // (http.ts), so nobody can use up its allowance of new installs by
   // calling /register anonymously (relay/convex/http.ts).
-  const deployment = siteUrl();
+  const deployment = findRelayDeploymentUrl();
   const nonce = randomBytes(24).toString('hex');
   // Too little of its time left to wait for an answer: another send takes over (startRelayCheck).
   if (deployment && (await ctx.runMutation(internal.devices.startRelayCheck, { nonce, attempt })) === false) return { retake: true };
+  if (Date.now() >= until) return { failure: 'Relay registration deadline reached' };
   // Given up on before another send may take over (RELAY_REGISTER_MS).
-  const res = await fetch(`${url}/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: `api-${API_VERSION}`, ...(deployment ? { deployment, nonce } : {}) }), signal: AbortSignal.timeout(RELAY_REGISTER_TIMEOUT_MS) }).catch((e: Error) => e);
-  const install = res instanceof Error || !res.ok ? undefined : ((await res.json().catch(() => undefined)) as { installId?: unknown; installKey?: unknown } | undefined);
+  const res = await relayResponse(`${url}/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: `api-${API_VERSION}`, ...(deployment ? { deployment, nonce } : {}) }) }, fetch, Math.max(1, Math.min(RELAY_REGISTER_TIMEOUT_MS, until - Date.now())));
+  const install = res.status >= 200 && res.status < 300 ? res.body : undefined;
   if (typeof install?.installId !== 'string' || typeof install.installKey !== 'string') {
-    const status = res instanceof Error ? 0 : res.status;
-    const reason = res instanceof Error ? res.message : res.ok ? 'no install in its answer' : ((await res.json().catch(() => ({}))) as { error?: string }).error;
+    const status = res.status;
+    const reason = res.body.error ?? res.body.reason ?? 'no install in its answer';
     console.warn(`[relay] couldn't register: ${failureText(status, reason)}`);
     // The relay said no (4xx): nothing changed there, and sends wait a
     // minute before asking again (RELAY_FAILED_RETRY_MS). Otherwise (no answer, a
@@ -100,13 +113,13 @@ async function register(ctx: ActionCtx, url: string, attempt: string): Promise<I
 }
 
 // One push to one phone through the relay: the relay's HTTP status, and its answer.
-async function relaySend(url: string, install: Install, alert: { title: string; body: string; threadId: string }, t: Target): Promise<{ status: number; r: { ok?: boolean; gone?: boolean; reason?: string; status?: number; error?: string } }> {
-  const res = await fetch(`${url}/send`, {
+async function relaySend(url: string, install: Install, alert: { title: string; body: string; threadId: string }, t: Target, until: number): Promise<{ status: number; valid: boolean; r: { ok?: boolean; gone?: boolean; reason?: string; status?: number; error?: string } }> {
+  const res = await relayResponse(`${url}/send`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${install.installId}.${install.installKey}`, 'X-Threadbear-Version': `api-${API_VERSION}` },
     body: JSON.stringify({ deviceToken: t.apnsToken, environment: t.environment, threadId: alert.threadId, ...(t.platform ? { platform: t.platform } : {}), ...(t.pushKey ? { encrypted: seal(t.pushKey, JSON.stringify({ title: alert.title, body: alert.body })) } : {}) }),
-  }).catch((e: Error) => ({ ok: false, status: 0, json: async () => ({ reason: e.message }) }) as unknown as Response);
-  return { status: res.status, r: (await res.json().catch(() => ({}))) as { ok?: boolean; gone?: boolean; reason?: string; status?: number; error?: string } };
+  }, fetch, Math.max(1, Math.min(5000, until - Date.now())));
+  return { status: res.status, valid: res.valid, r: res.body };
 }
 
 // Through the relay. A phone that sent its pushKey gets the title and text
@@ -115,7 +128,8 @@ async function relaySend(url: string, install: Install, alert: { title: string; 
 async function sendViaRelay(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, targets: Target[]): Promise<SendSummary> {
   if (process.env.PUSH_RELAY === 'off') return { sent: 0, failed: 0, skipped: 'relayOff' };
   const url = process.env.PUSH_RELAY_URL || RELAY_URL;
-  const first = await relayInstall(ctx, url);
+  const until = Date.now() + 30_000;
+  const first = await relayInstall(ctx, url, undefined, until);
   if ('failure' in first) return { sent: 0, failed: targets.length, broken: targets.length, failure: first.failure };
   let install: Install = first;
   let sent = 0;
@@ -126,16 +140,17 @@ async function sendViaRelay(ctx: ActionCtx, alert: { title: string; body: string
   // refusing every key can't keep it registering.
   let renewed = install.fresh === true;
   for (const [i, t] of targets.entries()) {
-    let { status, r } = await relaySend(url, install, alert, t);
+    if (Date.now() >= until) return { sent, failed: failed + targets.length - i, broken: broken + targets.length - i, failure: 'Relay send deadline reached' };
+    let { status, r, valid } = await relaySend(url, install, alert, t, until);
     if (status === 401) {
       // The relay doesn't know this key: it forgot the install, or another
       // registration replaced it. Register again (unless another send
       // already has: its key) and send this push once more.
-      const again: Install | { failure: string } | undefined = renewed ? undefined : await relayInstall(ctx, url, install.attempt);
+      const again: Install | { failure: string } | undefined = renewed ? undefined : await relayInstall(ctx, url, install.attempt, until);
       renewed = true;
       if (again && !('failure' in again)) {
         install = again;
-        ({ status, r } = await relaySend(url, install, alert, t));
+        ({ status, r, valid } = await relaySend(url, install, alert, t, until));
       }
       if (status === 401 || (again && 'failure' in again)) {
         // No key the relay takes: cleared (if it's still the one held, and
@@ -151,6 +166,14 @@ async function sendViaRelay(ctx: ActionCtx, alert: { title: string; body: string
         break;
       }
     }
+    if (!valid) {
+      failed++;
+      broken++;
+      const why = r.reason ?? 'Invalid relay response';
+      console.warn(`[relay] ${why} for …${t.apnsToken.slice(-6)}`);
+      failure ??= why;
+      continue;
+    }
     if (r.ok) sent++;
     else {
       failed++;
@@ -158,7 +181,7 @@ async function sendViaRelay(ctx: ActionCtx, alert: { title: string; body: string
       // relay's own HTTP status and error.
       const said = failureText(typeof r.status === 'number' ? r.status : status, r.reason ?? r.error);
       console.warn(`[relay] ${said} for …${t.apnsToken.slice(-6)}`);
-      if (r.gone) await ctx.runMutation(internal.devices.drop, { apnsToken: t.apnsToken });
+      if (r.gone && r.status !== 0) await ctx.runMutation(internal.devices.drop, { apnsToken: t.apnsToken });
       else {
         broken++;
         failure ??= said;
@@ -244,7 +267,7 @@ type SendSummary = { sent: number; failed: number; skipped?: string; broken?: nu
 const vSendResult = v.object({ sent: v.number(), failed: v.number(), skipped: v.optional(v.string()) });
 
 // The payload the phone app expects (docs/convex-backend.md, section 6).
-async function sendAlert(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off') => boolean = (n) => n !== 'off'): Promise<SendSummary> {
+async function sendAlert(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off', target: Target) => boolean = (n) => n !== 'off'): Promise<SendSummary> {
   const viaRelay = !apnsConfig() || process.env.PUSH_VIA === 'relay';
   // A throw (a malformed APNS_KEY_P8 makes signing throw) counts as a
   // failure too, or a broken key would never be reported.
@@ -267,9 +290,10 @@ function both(a: SendSummary, b: SendSummary): SendSummary {
   return { sent: a.sent + b.sent, failed: a.failed + b.failed, ...(bad ? { broken: bad } : {}), ...(why ? { failure: why } : {}) };
 }
 
-async function deliver(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off') => boolean): Promise<SendSummary> {
-  const all: Target[] = await ctx.runQuery(internal.devices.targets, {});
-  const chosen = all.filter((t) => which(t.notify));
+async function deliver(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off', target: Target) => boolean): Promise<SendSummary> {
+  // Not to a phone that has this thread open on screen (phone:setViewing).
+  const all: Target[] = await ctx.runQuery(internal.devices.targets, { about: alert.threadId });
+  const chosen = all.filter((t) => which(t.notify, t));
   if (!chosen.length) return { sent: 0, failed: 0, skipped: 'noDevices' };
   // UnifiedPush phones are sent to from here, whatever else is set up.
   const web = chosen.filter((t) => t.platform === 'webpush');
@@ -477,6 +501,37 @@ export const notify = internalAction({
   },
 });
 
+// Scheduled by requestArtifactAccess when a visitor asks to view a private
+// hosted HTML page (API 129). Re-checks live state before and after sending so
+// a delayed push never lingers after approval/ignore/removal, uses an opaque
+// pushId so the page slug never leaves the deployment, and targets Apple
+// devices (Android does not yet show the approve UI).
+export const notifyAccessRequest = internalAction({
+  args: { slug: v.string(), requesterName: v.optional(v.string()) },
+  returns: vSendResult,
+  handler: async (ctx, { slug, requesterName }): Promise<SendSummary> => {
+    const info: { title: string; pushId: string; atMac: boolean } | null = await ctx.runQuery(internal.devices.accessRequestForPush, { slug });
+    if (!info) return { sent: 0, failed: 0, skipped: 'noLongerPending' };
+    const who = requesterName?.trim();
+    const alert = {
+      title: 'Access request',
+      body: who ? `“${who}” asked to view “${info.title}”` : `Someone asked to view “${info.title}”`,
+      threadId: info.pushId,
+    };
+    const isApple = (t: Target) => t.platform !== 'android' && t.platform !== 'webpush';
+    const r = info.atMac
+      ? await sendAlert(ctx, alert, (n, t) => n === 'always' && isApple(t))
+      : await sendAlert(ctx, alert, (n, t) => n !== 'off' && isApple(t));
+    if (r.sent > 0) {
+      const stillPending = await ctx.runQuery(internal.devices.accessRequestForPush, { slug });
+      if (!stillPending) {
+        await ctx.scheduler.runAfter(0, internal.push.clear, { threadId: info.pushId });
+      }
+    }
+    return info.atMac && r.skipped === 'noDevices' ? { ...r, skipped: 'atMac' } : r;
+  },
+});
+
 // A test to every registered phone:
 //   npx convex run push:test '{"body":"hello from Convex"}' --prod
 // (PUSH_VIA=relay in the env sends through the relay even with a key.)
@@ -534,24 +589,31 @@ export const clear = internalAction({
     }
     if (relayed.length && process.env.PUSH_RELAY !== 'off') {
       const url = process.env.PUSH_RELAY_URL || RELAY_URL;
-      const install = await relayInstall(ctx, url);
+      const until = Date.now() + 30_000;
+      const install = await relayInstall(ctx, url, undefined, until);
       if ('failure' in install) return { sent, failed: failed + relayed.length };
-      for (const t of relayed) {
-        const res = await fetch(`${url}/clear`, {
+      for (const [i, t] of relayed.entries()) {
+        if (Date.now() >= until) return { sent, failed: failed + relayed.length - i };
+        const res = await relayResponse(`${url}/clear`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${install.installId}.${install.installKey}`, 'X-Threadbear-Version': `api-${API_VERSION}` },
           body: JSON.stringify({ deviceToken: t.apnsToken, environment: t.environment, threadId, ...(t.platform ? { platform: t.platform } : {}) }),
-        }).catch(() => null);
+        }, fetch, Math.max(1, Math.min(5000, until - Date.now())));
         // A relay from before /clear: nothing to do, and no use trying the rest.
         if (res?.status === 404) return { sent, failed };
-        const r = ((await res?.json().catch(() => ({}))) ?? {}) as { ok?: boolean; status?: number; reason?: string; gone?: boolean };
+        if (!res.valid) {
+          failed++;
+          console.warn(`[relay] clear ${res.body.reason ?? 'Invalid relay response'} for …${t.apnsToken.slice(-6)}`);
+          continue;
+        }
+        const r = res.body;
         if (r.ok) sent++;
         else {
           failed++;
           console.warn(`[relay] clear ${failureText(typeof r.status === 'number' ? r.status : (res?.status ?? 0), r.reason)} for …${t.apnsToken.slice(-6)}`);
           // A phone the relay says is gone goes, as after a send: each clear
           // to it uses up the relay's bad-token allowance (Daybreak 169).
-          if (r.gone) await ctx.runMutation(internal.devices.drop, { apnsToken: t.apnsToken });
+          if (r.gone && r.status !== 0) await ctx.runMutation(internal.devices.drop, { apnsToken: t.apnsToken });
         }
       }
     }

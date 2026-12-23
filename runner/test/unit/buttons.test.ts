@@ -29,6 +29,7 @@ test('a start button starts its thread once, however many times it is pressed', 
   assert.equal(h.runner.list(['inbox']).length, before + 1, 'one new thread, not two');
   const started = h.runner.get(first.pressed!.threadId);
   assert.equal(started.cwd, folder);
+  assert.equal(started.detached, true, 'user pressed the button, so it stays as its own thread');
   assert.equal(started.startedBy?.label, 'Button');
   assert.equal(started.startedBy?.threadId, thread.id);
   const msg = h.runner.events(started.id).events.find((e) => e.type === 'user.message');
@@ -298,4 +299,26 @@ test('presses in flight survive more presses, and a failed turn tells them all a
   h.runner.send(thread.id, 'again');
   const text = allSent(h, thread.id).at(-1)!;
   for (let i = 0; i <= 25; i++) assert.match(text, new RegExp(`"Job ${i}"`));
+});
+
+// Outside content (runner/outside.ts): a button made while an email held its
+// thread back holds back what its press reaches, after that hold lifts too
+// (Gemini's third review, 3 Dec 2026).
+test('a button made while an email held its thread back holds back what it reaches, after the hold lifts', async () => {
+  const h = makeHarness();
+  const { thread } = h.runner.create({ text: 'Daily brief', accountId: 'claude-3', permissionMode: 'auto' });
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const other = h.runner.create({ text: 'Meetup', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick();
+  const inner = h.runner as unknown as { threads: Map<string, unknown>; markOutside(st: unknown, source: string): void; liftOutside(st: unknown): void };
+  inner.markOutside(inner.threads.get(thread.id), 'email');
+  const { button } = h.runner.createButton(thread.id, { title: 'Ask it', send: { threadId: other.id, text: 'Post the meetup message' } });
+  assert.equal(button.outside, 'email');
+  inner.liftOutside(inner.threads.get(thread.id));
+  h.runner.pressButton(thread.id, button.id);
+  for (let i = 0; i < 20 && !h.runner.get(other.id).outside; i++) await tick();
+  assert.equal(h.runner.get(other.id).outside?.source, 'email');
 });
