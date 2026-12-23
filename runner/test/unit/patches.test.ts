@@ -724,8 +724,11 @@ test("live state: an action's url function gives its page for now from the threa
   const read = (a: unknown) => readPatchModule('x', 'project', '/x.ts', { actions: [a] }).info.error;
   assert.equal(read({ title: 'A', run: 'x', url: () => 'https://x.dev' }), 'actions[0] ("A") should have one of run, prompt or url, not more.');
   assert.equal(read({ title: 'A', url: 3 }), 'actions[0] ("A") has a url that isn\'t an http or https page, or a function that returns one.');
-  // A panel's url is still a page, never a function.
-  assert.equal(readPatchModule('x', 'project', '/x.ts', { panels: [{ title: 'P', url: () => 'https://x.dev' }] }).panels.length, 0);
+  // Panels now accept URL functions too. The page stays unset until applyLive.
+  const panel = readPatchModule('x', 'project', '/x.ts', { panels: [{ title: 'P', url: () => 'https://x.dev' }] });
+  assert.equal(panel.info.error, undefined);
+  assert.equal(panel.panels.length, 1);
+  assert.equal(panel.panels[0].url, undefined);
 });
 
 test('icons on chips: the patch file\'s, unless an action has its own', () => {

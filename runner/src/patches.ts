@@ -1207,7 +1207,7 @@ export type LiveContext = {
 // A copy for each call, so one patch's function changing what it was
 // handed can't change what the next one sees.
 const threadFor = (ctx: LiveContext): { thread: PatchThread; projects: PatchProject[] } => {
-  const projects = (ctx.thread?.projects ?? []).map((p) => ({ ...p, ...(p.parent ? { parent: { ...p.parent } } : {}) }));
+  const projects = (ctx.thread?.projects ?? []).map((p) => ({ ...p }));
   return { thread: { title: ctx.thread?.title ?? '', projects }, projects };
 };
 
@@ -1305,14 +1305,14 @@ function callThenClose(call: () => unknown, shIn: LiveSh): unknown {
 // `matched` is what made a tool patch apply: the paths its appliesTo
 // found (two .tandem files in a folder are two), and empty otherwise.
 // `thread` is the thread it's for: its title and its projects that aren't
-// archived (a part carries its parent, and `notion` is the Notion page set
+// archived (`notion` is the HTTPS link titled Notion set
 // on it), so a patch in a folder many threads share can show in only some
 // of them (`when: ({ thread }) => thread.projects.some(...)`) and a chip can
 // follow what's set on them without asking the runner. `projects` is the
 // same list as `thread.projects`, kept for patches written before `thread`.
-export type PatchProject = { id: string; title: string; notion?: string; parent?: { id: string; title: string } };
+type PatchProject = { id: string; title: string; notion?: string };
 export type PatchThread = { title: string; projects: PatchProject[] };
-export type ItemsContext = { cwd: string; threadId: string; thread: PatchThread; projects: PatchProject[]; matched: string[]; sh: (command: string) => Promise<string> };
+type ItemsContext = { cwd: string; threadId: string; thread: PatchThread; projects: PatchProject[]; matched: string[]; sh: (command: string) => Promise<string> };
 type ItemsFunction = (ctx: ItemsContext) => unknown;
 
 // The `items` functions of loaded patch files, by file and the panel's id

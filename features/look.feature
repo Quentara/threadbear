@@ -7,18 +7,17 @@ Feature: How the window looks
   Background:
     Given the app is connected to a runner with the demo threads
 
-  # The Swift app is frozen (AGENTS.md), and its dump has no `look`.
-  @foundation.fonts @swift-pending
+  @foundation.fonts
   Scenario: The words are in Geist and code in Geist Mono
     Then the words are in Geist, or the system's font where it isn't installed
     And code is in Geist Mono, or the system's monospaced font where it isn't installed
 
-  @foundation.backdrop @swift-pending
+  @foundation.backdrop
   Scenario: The painting is behind the window, with the panels tinted over it
     Then the painting is behind the window
     And the panels are see-through over it
 
-  @foundation.backdrop @swift-pending
+  @foundation.backdrop
   Scenario: A new thread's page has the painting behind it too
     When I start a new thread
     Then the new-thread page asks "What should we work on?"
@@ -26,7 +25,7 @@ Feature: How the window looks
 
   # Choose… opens the system's open panel, which a script can't answer, so
   # the step hands the app the picture as the panel would (`backdrop`).
-  @settings.background @swift-pending
+  @settings.background
   Scenario: A picture of mine can go behind the window, and the painting come back
     When I open Settings
     Then Settings says the background is the painting

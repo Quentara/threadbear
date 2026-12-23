@@ -305,14 +305,14 @@ export class Projects {
 
   // The thread as its patches' live functions see it (patches.ts,
   // PatchThread): its title and the projects it's in that aren't archived,
-  // a part with its parent, and the Notion page set on each.
+  // with the HTTPS project link named Notion, if present.
   patchThread(rec: ThreadRecord): PatchThread {
     const projects: PatchThread['projects'] = [];
     for (const m of rec.projects ?? []) {
       const p = this.items.get(m.id);
       if (!p || p.archived) continue;
-      const parent = p.parentId ? this.items.get(p.parentId) : undefined;
-      projects.push({ id: p.id, title: p.title, ...(p.notion ? { notion: p.notion } : {}), ...(parent ? { parent: { id: parent.id, title: parent.title } } : {}) });
+      const notion = p.links.find((link) => link.title === 'Notion' && link.url.startsWith('https://'))?.url;
+      projects.push({ id: p.id, title: p.title, ...(notion ? { notion } : {}) });
     }
     return { title: rec.title, projects };
   }
@@ -502,7 +502,7 @@ export class Projects {
     this.save();
     // Its threads' summaries carry its title, and their patches its folders,
     // and its title and Notion page for their functions (patchThread).
-    if (next.title !== rec.title || JSON.stringify(next.folders) !== JSON.stringify(rec.folders) || next.archived !== rec.archived || next.notion !== rec.notion) {
+    if (next.title !== rec.title || JSON.stringify(next.folders) !== JSON.stringify(rec.folders) || next.archived !== rec.archived || JSON.stringify(next.links) !== JSON.stringify(rec.links)) {
       this.mustHost().touchThreads(this.threadsIn(rec.id));
     }
     this.publish();

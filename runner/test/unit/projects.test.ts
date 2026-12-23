@@ -560,11 +560,15 @@ test("a patch's chip follows the Notion page set on the thread's project, with n
   };
   // No page set: no chip.
   assert.deepEqual(await chips(), []);
-  projects.update(p.id, { notion: 'https://www.notion.so/Tasks-55e46757a15c8391b22b0128f786020c' });
+  projects.addLinks(p.id, [{ title: 'Strategy (Notion)', url: 'https://www.notion.so/strategy' }]);
+  assert.deepEqual(await chips(), []);
+  projects.addLinks(p.id, [{ title: 'Notion', url: 'https://www.notion.so/Tasks-55e46757a15c8391b22b0128f786020c' }]);
   assert.deepEqual(await chips(), [['Notion · Social', 'url', 'https://www.notion.so/Tasks-55e46757a15c8391b22b0128f786020c']]);
-  projects.update(p.id, { notion: 'https://app.notion.com/p/abc123', title: 'Social Media' });
+  projects.update(p.id, { links: [{ title: 'Notion', url: 'https://app.notion.com/p/abc123' }] });
+  assert.deepEqual(await chips(), [['Notion · Social', 'url', 'https://app.notion.com/p/abc123']]);
+  projects.update(p.id, { title: 'Social Media' });
   assert.deepEqual(await chips(), [['Notion · Social Media', 'url', 'https://app.notion.com/p/abc123']]);
-  projects.update(p.id, { notion: '' });
+  projects.removeLinks(p.id, ['https://app.notion.com/p/abc123']);
   assert.deepEqual(await chips(), []);
 });
 

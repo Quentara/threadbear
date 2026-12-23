@@ -136,8 +136,7 @@ the app sent back, so check it before putting it in a command. Watching a PR for
 **Live state.** An action or panel can also have `when` and `badge`,
 functions that get the same `{ cwd, threadId, thread, projects, matched, sh }` as `items`.
 `thread` is `{ title, projects }`, each project `{ id, title, notion? }`
-(`notion` as set on the project) with a
-`parent: { id, title }` when it's a part, so a patch in a folder many
+where `notion` is the HTTPS project link titled `Notion`. A patch in a folder many
 threads share can turn up in only some of them:
 `when: ({ thread }) => thread.projects.some((p) => p.title === "Acceptance testing")`.
 A rename or a change to its projects reads them again.
@@ -164,7 +163,7 @@ export default {
 }
 ```
 
-A thread reads its patches again when one of its projects' `notion` or
+A thread reads its patches again when one of its projects' links or
 title changes. The
 runner calls them each time it reads the patches, after every turn, and
 every 20 seconds for an inbox thread that has any. Commands that two of
