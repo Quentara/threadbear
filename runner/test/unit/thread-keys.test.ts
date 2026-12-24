@@ -1518,6 +1518,47 @@ test("one of this runner's own threads' processes that left its CLI's tree (tb l
   await assert.rejects(threadOfSocket(sockAt, { ...base, table: two, platform: 'darwin', known: () => true, envOf: envsWith({ 900: env('a'), 800: env('b') }) }), (e) => e instanceof AmbiguousPeer);
 });
 
+// THREADBEAR-3K: a handover forgets the threads of the older runners (and lets
+// its own idle ones go) a moment before it gives up the port. A tb under one
+// of them was turned away for good (4403) rather than told to try again.
+test("a thread this runner has just handed on is told to try again (4503), never let in; another runner's is still turned away", async () => {
+  const { threadOfSocket, ForeignPeer, LeavingPeer, UnresolvedPeer } = await import('../../src/peer.ts');
+  const keyOf = (id: string) => threadKey('tok', id);
+  const none = { threadOfPid: () => undefined, threadOfGroup: () => undefined };
+  const warned: string[] = [];
+  const log = { ...nullLogger, warn: (m: string) => void warned.push(m) };
+  const under = (cli: string) => ({ registry: none, known: () => false, leaving: (id: string) => id === 't1', keyOf, log, table: twoRunners, lsof: async () => [500], platform: 'darwin' as const, envOf: envsWith({ ...cliEnvs, 300: cli }) });
+  const refusal = (cli: string) => threadOfSocket(sockAt, under(cli)).then((r) => assert.fail(`let in as ${JSON.stringify(r)}`), (e: unknown) => e);
+  const t1 = `claude THREADBEAR_THREAD_ID=t1 THREADBEAR_THREAD_KEY=${keyOf('t1')} PATH=/bin`;
+  const e = await refusal(t1);
+  assert.ok(e instanceof LeavingPeer && e instanceof UnresolvedPeer, String(e));
+  // A patch's action under it has its id and an empty key.
+  assert.ok((await refusal('sh THREADBEAR_THREAD_ID=t1 THREADBEAR_THREAD_KEY= PATH=/bin')) instanceof LeavingPeer);
+  assert.deepEqual(warned, [], 'an ordinary part of a handover, so nothing for Sentry');
+  // Not without this runner's own key for that very thread, nor for a thread it never had.
+  for (const cli of [
+    `claude THREADBEAR_THREAD_ID=t1 THREADBEAR_THREAD_KEY=${keyA} PATH=/bin`,
+    `claude THREADBEAR_THREAD_ID=t2 THREADBEAR_THREAD_KEY=${keyOf('t2')} PATH=/bin`,
+    `claude THREADBEAR_THREAD_ID=t1 THREADBEAR_THREAD_ID=t2 THREADBEAR_THREAD_KEY=${keyOf('t1')} PATH=/bin`,
+    'claude THREADBEAR_THREAD_ID=t1 PATH=/bin',
+    'sh THREADBEAR_THREAD_ID=t2 THREADBEAR_THREAD_KEY= PATH=/bin',
+  ]) assert.ok((await refusal(cli)) instanceof ForeignPeer, cli);
+  // Another runner's key anywhere above it: turned away for good, whichever comes first.
+  for (const [cli, runner] of [[t1, `node THREADBEAR_THREAD_KEY=${keyA}`], [`claude THREADBEAR_THREAD_KEY=${keyA}`, t1]]) {
+    await assert.rejects(threadOfSocket(sockAt, { ...under(cli!), envOf: envsWith({ ...cliEnvs, 300: cli!, 200: runner! }) }), (x) => x instanceof ForeignPeer);
+  }
+  assert.equal(warned.length, 7, 'each of those still logged as before');
+  warned.length = 0;
+  // Over the wire: 4503, which tb tries again on, for the owner's token and its key alike.
+  const { server, token, url } = await serve({ log, callerOf: () => Promise.reject(new LeavingPeer('handing over')) });
+  try {
+    for (const c of [await RunnerClient.connect(url, token), await as(url, token, 't1')]) assert.equal((await c.waitClosed()).code, 4503);
+    assert.deepEqual(warned, []);
+  } finally {
+    await server.close();
+  }
+});
+
 test("a lookup that can't read the environments above a connection can't say who it is", async () => {
   const { threadOfSocket, UnresolvedPeer } = await import('../../src/peer.ts');
   const none = { threadOfPid: () => undefined, threadOfGroup: () => undefined };

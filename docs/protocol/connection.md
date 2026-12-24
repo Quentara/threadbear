@@ -197,7 +197,11 @@ thread a `--clone-real` copy knows the id of, gets no pass),
 closes the connection with 4403 (`under another runner's thread`), and so
 does an environment with more than 4 keys or 8 ids, which no CLI's has. A
 look that fails, runs out of time, or finds a process gone before its
-environment was read closes it with 4503. A process the kernel won't show
+environment was read closes it with 4503. So does a thread this runner knew
+until the handover it's in the middle of (one of its own it has let go, or an
+older draining runner's): for the moment it still has the port it can't place
+one, so the client tries again and reaches the new runner. That needs the same
+key, or empty key, as when it knew the thread, and nothing foreign above it. A process the kernel won't show
 (another user's; on Linux one that made itself undumpable, as ssh's session
 process does; on a Mac one of Apple's own programs, such as a shell) reads
 as having none: no thread's CLI is any of them. A group's or session's
