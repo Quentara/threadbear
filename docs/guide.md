@@ -600,11 +600,14 @@ such as VeraCrypt and RAM disks are refused until the app can verify them.
 An open Terminal shell holds off an automatic update restart on Windows:
 the app cannot yet tell whether PowerShell is waiting or running a command.
 On Windows, for now, a project's patches only run what you click: their
-buttons work, but their hooks, worktree setup and teardown, and the commands
+buttons work, but their hooks, worktree teardown, and the commands
 their panels and badges run don't run, even once you've trusted the repo.
+A new worktree's setup is run by the thread's agent instead, as its first
+step and with the access the thread has, so on Ask before edits you approve
+it like any other command.
 A folder's Claude Code hooks and the settings that run commands stay off
 too. Patches says so beside each patch it affects, and a new worktree's
-thread says when its setup didn't run. A schedule's check doesn't run in a
+thread says who runs its setup, or why it didn't run. A schedule's check doesn't run in a
 repo's folder either.
 
 The Browser panel, the globe on a thread's right-hand rail, lists the pages a
