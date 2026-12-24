@@ -292,6 +292,27 @@ schedule and other-thread cards, and slim 38 px header bar. Public shared pages
 add the model and date in the header, a light/dark toggle, Copy link top right,
 and a quiet "Made with Threadbear" footer at the end.
 
+**A thread opened at a message.** `/t/<id>#m=<number>&q=<words>` opens a thread
+at one message, by its number, with the words searched for marked in it. They
+come after the `#` so they never go to the server with the page's address.
+Nothing on the site links to it yet: it's for search results.
+
+- `web/src/transcript.ts` reads older pages until the message is in, ten at
+  most (`findNext` in `web/src/open-at.ts`), with "Finding the message" at the
+  top. After ten it stays where it got to, with "This is further back" and
+  **Load older**, which reads ten more. A message that isn't in the thread
+  opens it as usual with "That message isn't here any more".
+- `web/src/found-message.tsx` goes to it, opens the folded work, box or edited draft it's in,
+  washes over it for a moment and leaves a thin bar beside it. The words are
+  marked with the browser's Highlight API, so nothing React drew changes; a
+  browser without it has the bar alone, as does a word that's split by
+  formatting.
+- New replies don't move the view until the reader is back at the end, by
+  scrolling, sending or with **Go to latest**, which shows while the end is out of view.
+
+`/inbox-fixture.html?at=2100&q=walnut` tries it on a long sample thread (the
+top of `web/src/inbox-fixture.tsx` lists the other cases).
+
 **Link previews.** Slack, X and Messages read a page's meta tags without
 running its script, so `/s/<slug>` is served by `convex/http.ts`: the
 site's `index.html` with the thread's title, the start of its last reply

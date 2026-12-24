@@ -520,6 +520,34 @@ button.fold:hover > svg:last-child, button.fold:focus-visible > svg:last-child {
   margin-inline: auto;
 }
 .earlier { align-self: center; width: auto !important; margin-bottom: 16px; }
+
+/* A thread opened at a message (found-message.tsx): a wash that fades over it,
+   a thin bar that stays beside it, and the words searched for marked. */
+.found { position: relative; }
+.found::before { content: ''; position: absolute; left: -10px; top: 0; bottom: 0; width: 3px; border-radius: 2px; background: hsl(42, 90%, 50%); }
+.found::after { content: ''; position: absolute; inset: 0 -10px 0 -7px; border-radius: 0 6px 6px 0; background: hsla(42, 90%, 50%, 0.14); pointer-events: none; opacity: 0; }
+.msg.user.found::before, .msg.user.found::after { top: 20px; bottom: 16px; }
+.messages > .msg.user.found:first-child::before, .messages > .msg.user.found:first-child::after { top: 8px; }
+.messages > .msg.assistant.found::before { left: max(-10px, calc((100% - 780px) / 2 - 10px)); }
+.messages > .msg.assistant.found::after { left: max(-7px, calc((100% - 780px) / 2 - 7px)); right: max(-10px, calc((100% - 780px) / 2 - 10px)); }
+.found.flash::after { animation: found-wash 4s ease-out; }
+@keyframes found-wash { 0%, 45% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .found.flash::after { animation: none; } }
+.found > .tool-line { height: auto; min-height: 28px; }
+.found > .tool-line .tool-text { white-space: normal; overflow-wrap: anywhere; }
+::highlight(found-words) { background-color: hsla(42, 90%, 50%, 0.4); }
+
+/* Over the thread, taking no room in it. */
+.find-slot, .latest-slot { position: relative; flex: none; height: 0; z-index: 4; }
+.find-pill, .latest { position: absolute; left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--raised); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); font-size: 13px; white-space: nowrap; }
+.find-pill { top: 12px; min-height: 30px; padding: 0 13px; color: var(--muted); }
+.find-pill button { display: grid; place-items: center; width: 22px; height: 22px; margin-right: -7px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--faint); cursor: pointer; }
+.find-pill button:hover { background: var(--hover); color: var(--text); }
+.find-pill button svg { width: 12px; height: 12px; }
+.latest { bottom: 10px; height: 32px; padding: 0 13px; font-family: inherit; font-weight: 500; color: var(--text); cursor: pointer; }
+.latest:hover { background: color-mix(in srgb, var(--text) 8%, var(--raised)); }
+.latest svg { width: 13px; height: 13px; }
+.further { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 16px; font-size: 13px; color: var(--muted); }
 /* Desktop user bubble: USER_TOP 26px, USER_BOTTOM 22px, BUBBLE_RADIUS 18px,
    BUBBLE_PAD 10px 14px, BUBBLE_SHARE 80%. */
 .msg.user { display: flex; flex-direction: column; align-items: flex-end; padding-top: 26px; padding-bottom: 22px; }
@@ -625,6 +653,7 @@ button.note-pill:hover, a.note-pill:hover { background: var(--fill); }
 .note-row.open .note-body { grid-template-rows: 1fr; }
 .note-body > div { min-height: 0; overflow: hidden; padding: 0 20px; transition: padding 0.38s cubic-bezier(0.2, 0.9, 0.3, 1.05); }
 .note-row.open .note-body > div { padding: 23px 20px 14px; }
+.note-row.at-once, .note-row.at-once .note-body, .note-row.at-once .note-body > div { transition: none; }
 .note-in { text-align: left; }
 .note-in > * { opacity: 0; transform: translateY(-4px); transition: opacity 0.2s, transform 0.3s; }
 .note-row.open .note-in > * { opacity: 1; transform: none; }
