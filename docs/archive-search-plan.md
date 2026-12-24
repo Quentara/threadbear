@@ -274,8 +274,8 @@ only stores and searches.
 - **What's dirty is rebuilt.** Anything that changes what Convex holds for
   a stretch (an upload, a drop, a re-send, a hole, rows read again) marks
   the periods holding those events dirty, in the same transaction as the
-  change. A dirty period is rebuilt: today every 10 to 15 minutes while
-  it's dirty (piece B's design, below: hourly left too much unfindable),
+  change. A dirty period is rebuilt: the open hour about every 10 minutes
+  while it's dirty (today is laid out in parts since S9, below),
   any period within 15 minutes after a drop, a closed one after an hour
   quiet when it only grew. A build that fails, or one interrupted by a
   value learned meanwhile, uploads nothing and leaves its periods dirty.
@@ -1298,10 +1298,12 @@ stops offering Agent Archive's thread search.
        closed month is merged into one segment only if it
        fits; otherwise its weeks stay. The cost: a heavy user's searches
        read more segments, perhaps 30 to 40 after a year rather than 16,
-       near the 30 that "What it costs" assumes.
+       near the 30 that "What it costs" assumes. (Mike's had 45 after two
+       months: S9.)
      - **What another computer can't find, and for how long.** New text:
-       up to the upload's 5-minute hold, then today's next build (10 to 15
-       minutes) and its put, so 5 to 20 minutes. A stretch dropped and
+       up to the upload's 5-minute hold, then the open hour's next build
+       (10 minutes, more if it's past 3 MiB: S9) and its put, so 5 to 15
+       minutes. A stretch dropped and
        being sent again: from the drop until it's back and its period is
        built (within 15 minutes of the drop); rows before `redo` stay
        findable; a scrub-rules bump sends everything again, so most history
@@ -2082,7 +2084,8 @@ stops offering Agent Archive's thread search.
        big or stale never reaches `finished`, so it has nothing to clear.
        From S6b the put sequence calls it, after Convex took a period.
      - A thread the snapshot leaves out whole that it would otherwise
-       have built (part read, or held) is noted in `left_out` by the
+       have built (never read to its end, or held; one part read again is
+       built as far as it was, S9 below) is noted in `left_out` by the
        period it built. As that reason ends (its read reaches the end,
        in `catchUp`'s transaction; its folder is read, as the worker gets
        it in an `update` or a `threads` list without it held), its days
@@ -2220,12 +2223,12 @@ stops offering Agent Archive's thread search.
        put); and in `seg_tries` a row a period, only facts about its last
        try: `at` (when it began), `fails` (how many in a row), `dseq` (the
        last touch then), `needs` (the size its build came to), `put` (when
-       it was last put), `early` (when a drop last had today put ahead
-       of its time), `lost` (when a put of it last got no answer) and
+       it was last put), `early` (when a drop last went ahead of its pace), `lost` (when a put of it last got no answer) and
        `was` (the row before the try, to go back to). One more row there is
        the last failure that was no period's own. A drop is never made
        `grew` by a later touch, only by a put whose build began after it.
-     - Cadence, never two tries of a period within 15 minutes (a build
+     - Cadence (S7's; S9, below, has what it is now): never two tries of a
+       period within 15 minutes (a build
        that found nothing to put doesn't count): a drop in a
        period some live segment reaches into, 2 minutes quiet or 10 after
        it, oldest first; today, every 15 minutes or 3 minutes a MiB of its
@@ -2242,7 +2245,7 @@ stops offering Agent Archive's thread search.
        threads are writing.
        Meanwhile only the show step (guard 8, piece C) hides what was
        dropped; nothing searches segments before it.
-     - Why today slows as it grows: each build uploads the whole day
+     - Why today slows as it grows (before S9, whose parts are small): each build uploads the whole day
        again. On the real index (16 days) a flat 15 minutes came to a
        median 410 MiB a day and 1.3 GiB on the worst; this way it's 336
        and 462. Each midnight adds the week block with yesterday in it,
@@ -2304,7 +2307,7 @@ stops offering Agent Archive's thread search.
        the leftovers. Such a list is never kept for the next period: it's
        asked for again after each, until it's whole.
      - Too big: the span is noted and laid out smaller from then on, a
-       month as its week blocks, a week as its days; whatever holds a noted
+       month as its week blocks, a week as its days (since S9, runs of days); whatever holds a noted
        span is cut too, so a month isn't tried again. The pieces go in
        `putOrder`'s order against the new layout, as any periods do, so an
        empty newest piece still goes before the one that retires the old
@@ -2312,7 +2315,8 @@ stops offering Agent Archive's thread search.
        put and one segment covering exactly its span, so R1 to R3 and
        `leavesGap` hold as they are. A week of the real index is past 64
        MiB about every other week, so this is an ordinary case.
-     - A day is never cut (review round 1 took that out): changes are kept
+     - A day is never cut (review round 1 took that out; S9 cuts one, as it
+       keeps changes by the hour): changes are kept
        by UTC day, so pieces of one were all built again for text in any of
        them. The heaviest real day so far is about 28 MiB of 64. A day past
        64 MiB is built once, said in the log, and not again until a drop in
@@ -2390,10 +2394,9 @@ stops offering Agent Archive's thread search.
          the first time is past Convex's mark, so uploads touch nothing.
        - A thread that has just left the older runner is looked at once
          more (`keptMarked`), for a last cut or a delete not heard of.
-       - `buildStart` answers `{ cuts: true }` while a cut the worker has
-         been sent isn't applied. The build then asks for that alone
-         (`cutsWait`), for a minute in all however many tries, and gives up
-         as for anything that holds every period up.
+       - A build waited, up to a minute, while a cut the worker had been
+         sent wasn't applied. Since S9's second review it applies them
+         itself instead (below).
        - Held threads stay held till a flush finds them readable: the
          minute's tick only marks them again. It used to clear the list,
          which a build part way through asking what's held then missed.
@@ -2431,8 +2434,8 @@ stops offering Agent Archive's thread search.
      - It states facts and claims no more: never "up to date", as text can
        be waiting anywhere before the index (the two reviews of 23 Dec found
        three ways that was untrue). When what Convex holds of today was
-       built, by its snapshot's time (`openBuilt`, a row of `meta`), not
-       the put's, and only of the very build that's live (`buildSeq`);
+       built, by its snapshot's time (`builtAt`, a row of `meta`, one for
+       each live segment since S9), not the put's;
        nothing uploaded when Convex holds none of it, an empty build
        included. With newer text, when it goes next, as the schedule has it
        (`nextAt`). Beside it, in both commands, a text upload that's
@@ -2476,6 +2479,208 @@ stops offering Agent Archive's thread search.
        (`indexTotal`, optional, so no new API version).
      - The same period failing for a new reason is logged (its numbers and
        ids aside).
+   - S9 (23 Dec), smaller and fewer segments (the first two steps towards
+     parts of a day):
+     - The dictionary has no least size any more. It had 1,024 slots
+       however few the words, so every segment was at least 2 MiB. Now it
+       has what its words need (45 terms or 1,229 bytes a slot, as before),
+       and the smallest segment is 6 KiB. A word is still in its home slot
+       or the next. The format is the same: a reader takes the slot count
+       from the header, on a stored one as well, so segments already in
+       Convex stay as they are and shrink only when they're next built.
+     - A week too big for one segment is cut into its first four days and
+       its last three, no longer into days; those, if still too big, two
+       and two, or two and one, then a day each. The open week is cut at
+       the same days, and its last days go together only once all are over,
+       so nothing is sent again each midnight for being joined. Mike's
+       index had 45 live segments for under two months, as most weeks are
+       past 64 MiB: about 30 more a month, each costing every search a
+       read a word.
+     - What is live as single days is joined slowly. A period that Convex
+       holds all of in smaller segments (`inParts`) isn't missing anything,
+       so it goes last, newest first, one 15 minutes after any but today's
+       was last tried, and today's text never waits for more than one of
+       them. The days go in the same step that brings their join in. Four
+       days found too big together are noted, once, and go as two and two.
+       With new text or a drop it's as urgent as a covered one. `tb status`
+       doesn't name one as behind, as all of its text can be found; one that
+       failed or has no room has a line of its own that says so.
+     - Joins never hold up what matters (review round 1): they go after
+       everything else, and each gets one try at its put, not six. One that
+       fails, for whatever reason, is noted as its own failure, never the
+       wait shared by every period: if Convex is down, the next upload that
+       matters finds that out. So a failed join costs the others that one
+       try. (Holding joins off while something else had a put with no
+       answer, as round 1 had it, could hold them off for good: one with no
+       room, or past the 512 segments Convex lists at once, which only
+       joins bring down.) One
+       found too big counts for the 15 minutes too. A drop cuts the wait
+       shared by every period short if anything Convex was last known to
+       hold reaches into its period, whichever period that was put as (or
+       if that isn't known, since a restart).
+     - Left as they are: near the limit, text added to one day of a half
+       week can leave no room for the half, and so for something taken out
+       of another of its days, as in any whole week or month (taking the
+       oldest out when full settles it); and going back to an older runner
+       undoes the joins at full speed (about 0.5 GB for Mike), as it lays
+       those weeks out in days again.
+     - What changed is kept by UTC hour (`dirt_hour`). While periods were
+       still whole days (piece 2a) everything was built and put as before,
+       but for one thing that is steadier: text a put left counts as
+       waiting since that put across a midnight too, where S7 forgot the put
+       once the period was another. A test runs weeks of touches, builds,
+       midnights and restarts, with an older runner in between at times,
+       beside S7's own statements: by day in 2a, where both chose the same
+       period each time but for that, and by hour since today is in parts
+       (below). A time may only be later, and no later than the put; and a
+       day the older runner touched is as dirty as that or more.
+     - Going back to an older runner loses nothing. The day rows (`dirt`)
+       are written beside the hours in the same transaction, so it finds
+       what's still to go. At every open a day whose last touch isn't its
+       hours' last is one an older runner cleared or touched since: its
+       hours are dropped, and set again, all 24 of them, if it's still
+       dirty.
+   - S9, today in parts (piece 2b). Today was one segment, sent whole each
+     time, so a busy day sent hundreds of MiB, and less often as it grew.
+     - The layout goes by the clock 15 minutes ago: today's closed blocks of
+       six hours (from 00:00, 06:00, 12:00 and 18:00 UTC), the closed hours
+       of the open block, and the open hour, with no end, so text stamped in
+       the future is in it. An hour closes at a quarter past the next one,
+       as text takes some minutes to go up, so by then the last of it is
+       there and the hour is built once. Six hours make one block and four
+       blocks the day, which goes into its week as before. So a search reads
+       at most 9 segments for today (3 blocks, 5 hours, the open one).
+     - A day too big for one segment is laid out as its blocks, and a block
+       too big as its hours. An hour isn't cut (changes are kept by the
+       hour): one past 64 MiB is said in the log and `tb status`, and what
+       is new in it waits until something is taken out. The open hour is
+       never noted as too big, only tried again as it closes.
+     - When each goes. The open hour: 10 minutes since its last put, or 3
+       minutes a MiB, an hour at the most. A closed part with new text: 15
+       minutes after the last of it, 30 after the first, and no sooner than
+       3 minutes a MiB since its own last put. A part Convex has nothing of
+       goes at once, so waking up after hours, or the first run of this
+       version over a day live as one segment, takes one pass, newest
+       first; the day's old segment goes with the last of them. Each part
+       has its own time; none shares one.
+     - After a put that went, only that pace says when the next may go. The
+       waits of 15 minutes to 6 hours are for tries that weren't put: failed,
+       never ended, too big or no room. The pace is never under 15 minutes
+       for a period other than the open hour, so nothing that keeps touching
+       a period builds it over and over.
+     - A drop doesn't wait out a pace longer than 15 minutes (a part over 5
+       MiB): it goes 15 minutes after that part's last put, as S7 had it for
+       the whole day, but for each part at most once an hour. So something
+       that takes text out of a part all the time has it sent once more an
+       hour than its pace, no oftener. (Piece 2b first had drops keep to the
+       pace, up to an hour; its review found that was slower than S7.)
+     - A drop counts for every live segment whose time it's in, not only for
+       the period now laid out there. When an hour closes, the segment it
+       had while open stays live until the closed hour is put in its place,
+       and has the next hour's first minutes too; the same goes for a whole
+       day from the version before, until its first part is put. So the drop
+       is noted in the hour that old segment starts in as well
+       (`dropsReach`, at every look and every put), where it cuts short that
+       period's waits and stands until its put has taken the old segment
+       out, though the newer hour's own put went first.
+     - A build with no words and nothing live to take out (an hour just
+       begun, or a quiet one) asks nothing of Convex, so it doesn't end the
+       wait every period is in while Convex doesn't answer. One that takes a
+       segment out has nothing to upload either, but Convex answered it, so
+       that does, in the index and in what `tb status` says.
+     - A day taken over from an older runner is dirty in all 24 of its
+       hours. The open hour's first put cleans those to come; a closed one
+       with no text here or in Convex is built once, sends nothing, and
+       isn't said to be waiting.
+     - A thread part read as a build starts (S9's last review). It was left
+       out whole, what Convex already had of it too, so the file that took
+       the old one's place lacked it until that period was built again:
+       some minutes on S7, up to an hour for a part of today. Now the index
+       keeps how far each thread was when last read to its end (`whole`),
+       through a restart too, and a build takes a part-read thread up to
+       there, as one just before the new events came would have. So nothing
+       a live file has goes missing, no build has to wait for a thread (one
+       that keeps growing would hold it, and what was taken out, up), and
+       what's read past there goes in once its read ends. One never read to
+       its end is still left out whole, and holds the schedule until it has
+       been; `tb archive build --upload` is refused meanwhile if Convex
+       holds text of it. Being listed again part read no longer counts as
+       never read, which held every period back until it was; and a build
+       under way gets one turn in 4 beside threads being read, where it had
+       none until they were done.
+     - From its second review (23 Dec):
+       - No row under a cut the worker was sent is in a file that's put,
+         whatever its thread waits for (to be read, part read, a file that
+         can't be read, held). Every cut not applied yet is taken out of
+         the rows the index has, at the start of a build and again at its
+         end (`applyWaiting`); one that had any to take out at the end ends
+         the build. A thread it can't be done for is left out whole and
+         noted. Before the end the runner also sends what was cut
+         meanwhile, and a build that has a thread whose cut can't be sent
+         isn't put. Left: a cut heard of between that and the put's last
+         step goes up, and comes out as anything taken out does.
+       - While a cut can't be applied (the index can't be written, say), or
+         a thread is noted as left out for one, it's tried again each time
+         the threads are listed (every ten minutes), as no build may be
+         due. Its hours are marked as having something to take out in a
+         write of its own, once for each set of cuts, so a build goes
+         without the thread and what was cut is out of Convex meanwhile.
+         `tb status` lists it. An older runner takes its note for a held
+         thread's (`OLD_HELD`), and ends it as one.
+       - `whole` counts only while the file offset stored with it is still
+         the row's own. An older runner doesn't know the column but moves
+         the offset, so what it read, cut or found rewritten can leave
+         `whole` neither too low nor too high. It's set as a read ends, and
+         for threads read already as the column is added.
+       - Taking something out ahead of a part's pace is used up only by a
+         put that worked. One that failed is tried again by its own waits
+         (15 minutes, doubling).
+       - What Convex holds is forgotten after a put whose answer was lost, a
+         list cut short, and an index opened again: anything taken out then
+         cuts the shared wait short. So does a try that failed just after
+         something was taken out: its failures are counted from there. The
+         random test found that one, a wait of up to an hour.
+       - Nothing is built or put until what Convex holds of the threads'
+         text was read once into this index (`marksRead`). An index made
+         again with nothing left to read in had every period empty until
+         then, on the schedule too, and an empty one takes the place of a
+         full one.
+       - An old segment with no end counts as holding what's taken out only
+         up to when it was built, or to the last text stamped ahead that it
+         has. It used to be all since, for days.
+     - Near the limit an hour that has just closed may not fit beside the
+       segment it's being split from. Then it waits, and with it anything
+       taken out of that hour: `tb status` says there's no room. Search is to
+       hide what was taken out at once whatever a segment still has (guard 8,
+       piece C), and taking the oldest segments out when full is to make the
+       room. That has to be there before this goes to other users.
+     - For piece C: after a split two segments may have the same text at the
+       same `builtRev`. The one with the higher `buildSeq` wins.
+     - Left, all small (from the review of 23 Dec):
+       - `buildDone` keeps what it knows of segments that are gone
+         (`builtAt`, `heldTo`) while Convex lists more than fit in one
+         answer, or when the last one live went: it only grows, slowly.
+       - After an index made again, `buildSeq` starts over, so `heldTo` can
+         be given to an older open segment with the same number. `builtAt`
+         has a check for that (`periods`), `heldTo` doesn't.
+       - `reachBack` runs before that put's `builtAt` and `heldTo` are
+         saved, so something taken out of a later hour may have the hour
+         just closed built once for nothing.
+       - A second cut of a thread as a build ends, the first sent while it
+         was built, lets the period be put without the thread and with no
+         note of it. It's in again at that period's next put, as its days
+         were touched.
+     - Left: a put may take the place of 64 live segments at most
+       (`MAX_REPLACES`). A period with more under it is refused as `badArgs`
+       every time, and tried again up to every 6 hours for good: nothing goes
+       missing, but that month stays in pieces and what's new in it isn't put.
+       Two ways in, neither seen in ordinary use (a month is at most 31 days
+       and today's 9 parts while the joins work): the joins fail for 8 days
+       or more while each day's parts still go up; or `index.db` is made
+       again, so what was too big is forgotten, while Convex holds 68 or more
+       pieces of a month (17 days in four) whose text now fits in one. A way
+       out: lay such a period out smaller, as one too big is, or take the
+       pieces out over several puts.
    - Open for piece B (from A5): ~~each thread left out costs a full
      rebuild of its period, to settle before builds are scheduled (A6
      moves the file check to the snapshot; a thread written during the
@@ -2525,9 +2730,127 @@ stops offering Agent Archive's thread search.
      builds from it, and the old one has given the thread up. Until
      stage 4 handles it, it isn't findable through segments, and the
      completeness line must say so.
+   - C3, the first half: what a search in Convex may miss of this
+     computer's threads (`archive-proof.ts`), worked out in the index's
+     worker from what's stored, and one line of it in `tb status`.
+     - A thread's text is sure to be found only when its file is read as it
+       is now, all of it is in Convex with a number and none is being sent
+       again, no segment left it out, and nothing has changed in its hours
+       since their segment was put. Anything else is said, from the time it
+       may be missing. What's under three hours behind only moves the time
+       up to which all is there.
+     - So text Convex dropped for a cut, not sent again as its file can't
+       be read, is said for as long as that lasts.
+     - `gap_hour` has the earliest text each dirty hour may lack. It's a
+       table of its own as an older runner writes `dirt_hour` by position.
+       An hour an older runner touched is said whole, till it's put again.
+     - The times it needs of unsent text are kept from minute to minute
+       (`low_ts`, `firsts`), up to the first tool still going: what a tool
+       gives out as it ends goes in before what came after it. One look
+       stops after 200 ms of that, the next going on from there, or after
+       a second of looking at files; `tb status` then says it isn't worked
+       out yet. On the real index (1.55 million rows) a
+       look takes about 30 ms, with all of it sent or none.
+     - This computer's own search looks at each thread's file on disk at
+       every search (`unreadOf`), so there's no list of reasons for a
+       thread to be behind: a folder not read or a runner handing over are
+       one and the same. What's new is ruled out when all of it is from
+       other dates than asked for. A thread whose record can't be read is
+       said apart. A search is of one moment (one read transaction).
+     - What was heard of and isn't in yet is read in before a search, for
+       300 ms at the most. A thread that's behind by under 10 seconds
+       isn't named (the tool's description says it once), unless it isn't
+       being read at all. Searches that come together share one read, in
+       which no part starts after the 300 ms, so after a slow look at the
+       secrets files there's none; a due look for secrets still gets its
+       turn in between.
+     - A runner that has handed over reads the records changed since from
+       disk before each search, so threads started, moved, renamed, cut or
+       made private on the new one are as they are now.
+     - It says what it hasn't whole (`lost`), and what was left out, by
+       why. That's read from the rows themselves (the `withheld` index), so
+       it's known of old threads too; anything that has to do with secrets
+       is only "may hold secrets". A rebuild keeps the notes. An index
+       from before `withheld` gets it at the first start, in a call with 15
+       minutes of its own (about 10 seconds for 2 GB).
+     - All of it is said when nothing was found. When something was: in
+       exact mode, what's lost of the threads shown; in ranked mode, the
+       words that no event searched has, and with such a word all that's
+       lost and any tools still running, but what's left out for secrets'
+       sake only in few words. Else "but some have ..." in a few words.
+       Of twenty everyday searches with agents at work, 2 have the long
+       line (17 at first), both having found nothing; with a word that's in
+       nothing put into five more, those five have it too.
+     - Each kind of loss gets its own share of the 100 threads an answer
+       asks about, real losses first, so none is left out for there being
+       many of another. It goes on past its share till it has one that may
+       be told of, up to 1,000 threads in all; past that it says "There
+       wasn't time to check".
+     - The check is the rule itself: in the random days, and in this
+       computer's search at random (threads held, let go of, or with no
+       record to read; a rebuild; an older runner between), every word said
+       is found or covered by what's said, of that thread and that kind.
+     - What's said when something is dropped, for every return, `continue`
+       and `catch` between an event on disk and a line of the answer:
+
+       | Where | Dropped | What's said |
+       |---|---|---|
+       | `readLines` | a line over 64 MB | "too big to read"; if its start has no seq, as the next |
+       | `readLines`, `catchUp` | a line that isn't JSON, or has no seq | "at least N lines that couldn't be read" (several in a row count as one), whatever the dates, and whatever is cut before or after, as its place isn't known |
+       | `readLines` | a last line with no end yet | the thread is behind |
+       | `catchUp` | a file that can't be opened or read, or any other throw | "couldn't be indexed" |
+       | `catchUp` | a file that's gone | nothing: what was read stays, and there's no more of it |
+       | `catchUp` | what a rewind, an edit or a message held back took out (`cutOut`) | nothing: it's out on purpose |
+       | `catchUp` | a seq over 16.7 million | nothing: no thread comes near |
+       | `catchUp` | an event with no time that can be read | found, but not in a search by dates; nothing said (the runner writes the time itself) |
+       | `DocBuilder.see` | questions to the user, approval and review cards, answers to them (but what the user wrote as they refused, which is indexed), plan steps, a turn's error | the tool's description |
+       | `DocBuilder.see` | the runner's own events with no words of the thread's in them (a turn's start, a usage notice, a button's label) | nothing |
+       | `DocBuilder.see` | what `search_threads` itself printed | the tool's description |
+       | `DocBuilder.see` | a call past 200 open at once, its result and diffs | "from when over 200 were open at once" |
+       | `DocBuilder.see` | a result or diff with no call, a second result, a second call with one id | "couldn't be matched up" |
+       | `DocBuilder.see` | a call not ended yet | "tool calls still running", unless its dates rule it out, in a thread read in part too; if that thread is said to be behind, only that |
+       | `DocBuilder.see`, `retract` | withheld, for any reason: the call, its result, and each of its changes, those from before the one that touched a secret file too | by a row of its own, at its own time: "of an earlier command", "too long to check", else "may hold secrets" |
+       | `DocBuilder.finish` | text cut as it was written | "cut short as it was written" |
+       | `persistedOutput` | a long output that couldn't be copied | the same (it's written as cut) |
+       | `inputText` | what's past 4 MB of a call's input, however deep | "too long to index whole" |
+       | `inputText` | null, and a key with nothing in it | nothing: there's no text |
+       | `put` | the check for secrets throws, or a kept piece won't open | "the check for secrets failed"; when something's found, with what's left out |
+       | `blobPieces` | an output's file that's gone or can't be read | "only the start was kept" |
+       | `blobPieces` | the rest of an output that can't be cut cleanly, or has too many pieces | "too long to index whole" |
+       | `spansOf` | a row whose masks can't be read is masked whole | the runner's log only |
+       | `catchUp`, `isExcluded` | private threads | the answer's last line, always |
+       | `dropGone`, `reconcile` | a thread deleted or moved away | nothing: it isn't this computer's |
+       | `flushIds`, `hold` | a thread whose folder's secrets can't be read | the thread is behind, at once |
+       | `readIn` | not read in within 300 ms, past the first 20 threads, or a flush that fails | the thread is behind, from 10 seconds on |
+       | `freshRecords`, `known` | a record that's there and can't be read | "record can't be read" |
+       | `recordsSince` | a thread's folder with no record, after a handover | nothing till there is one; found by the index, "record can't be read" |
+       | `behindOf` | no time to look at every file | "There wasn't time to check" |
+       | `lostIn` | an index with no list of what's withheld yet (a runner handing over, while the next makes it) | "There wasn't time to check" |
+       | `search` | the index is down | said, and why |
+       | `search`, `exact` | the time ran out | "ran out of time" |
+       | `ranked` | common words, single letters, words past 32, threads past 500 | each said |
+       | `exact` | over 32 words | the search fails, and says so |
+       | `exact` | words either side of a cut in an output over about 1 MB, which is indexed in parts | the tool's description |
+       | `ranked`, `inNone` | a word that's in no event searched, beside one that's found | "No event searched has" it; one there was no time to look for isn't named |
+       | `search` | a project no one project is called | the search fails, and says so |
+       | `rankedMatch`, `exactMatch` | a query with no word in it | "no word or number in that" |
+       | `formatSearch` | a thread found that may not be shown | its record can't be read: said; gone or private: nothing |
+       | `formatSearch` | what doesn't fit | "More than fits here", with a cursor |
+       | `sifted` | threads behind past the first 100 | "at least"; none of the 100 to be told of: "There wasn't time to check" |
+       | `siftLost` | threads with a loss past its kind's share | "at least"; none to be told of in 1,000: "There wasn't time to check" |
+
+     - Left: events not whole (but those withheld) in threads read before
+       `lost` was there, or by an older runner since, aren't known, nor is
+       text nested over 8 deep in a call's input there till the index is
+       built again; a runner handing over names a thread the new one has
+       moved to another Mac as behind, till its files are put away; events cut at 16 MB as they
+       go to Convex aren't counted (for C2); a moved thread's older part
+       isn't in the line; text dated before what its file says next may be
+       missed until it's read; and the index doesn't read again what a cut
+       took out if the cut is taken back (nothing takes one back today).
    - For piece C, from S8's reviews: what of a thread other computers can't
      find yet. A first go (`notFindable`) said "nothing missing" in the
-     cases below, so it was taken out. Its tests, one each:
+     cases below, so it was taken out (C3, above, says them). Its tests, one each:
      - seqs in `confirmed.holes`, which a build skips;
      - a thread held now (`ArchiveSearch.held`), with new text or not,
        before any build has noted it;

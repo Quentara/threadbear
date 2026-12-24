@@ -961,13 +961,8 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
   if (docBytes(out) > CAP.threadDoc && withRule.some((a) => a?.rule)) {
     out.asks = withRule.map(({ rule: _rule, ...a }) => a);
   }
-  // Why each follow-up is suggested goes before the whole card too: the rows
-  // still work without it. And it only stands beside rows it can sit under.
-  if (Array.isArray(out.next) && Array.isArray(out.nextNotes)) {
-    const notes: unknown[] = out.nextNotes;
-    out.nextNotes = out.next.map((_: unknown, i: number) => (typeof notes[i] === 'string' ? notes[i] : ''));
-  } else delete out.nextNotes;
-  if (!Array.isArray(out.nextNotes) || !out.nextNotes.some((n: string) => n) || docBytes(out) > CAP.threadDoc) delete out.nextNotes;
+  // An older runner's reasons for its follow-ups (retired 23 Dec 2026) are left off.
+  delete out.nextNotes;
   // Keep nextPick/nextSuggested coherent with next (runner-key hygiene).
   if (!Array.isArray(out.next) || out.next.length < 2 || out.nextPick !== 'one') {
     delete out.nextPick;
@@ -987,7 +982,6 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
     if (f === 'next') {
       delete out.nextPick;
       delete out.nextSuggested;
-      delete out.nextNotes;
       delete out.doneTasks;
     }
   }
@@ -2033,6 +2027,10 @@ export const heartbeat = mutation({
       taskBadges: v.optional(taskBadgesValidator),
       // API 159: it answers the website's parseView commands.
       parseView: v.optional(v.boolean()),
+      // API 175: it answers the phones' and website's prStates commands.
+      prStates: v.optional(v.boolean()),
+      // API 177: it answers the phones' and website's askTask commands.
+      askTask: v.optional(v.boolean()),
       // API 161: the tasks an agent says it finished (runner/src/project-tasks-store.ts agentFinished).
       agentFinished: v.optional(agentFinishedValidator),
     }),
@@ -2115,7 +2113,7 @@ export const heartbeat = mutation({
     const { machineId, ...sent } = runner;
     runner = sent;
     if (caller.box) {
-      const { rpcUrl: _rpcUrl, taskWorkspace: _workspace, taskBadge: _badge, taskBadges: _badges, parseView: _parse, agentFinished: _finished, ...rest } = runner;
+      const { rpcUrl: _rpcUrl, taskWorkspace: _workspace, taskBadge: _badge, taskBadges: _badges, parseView: _parse, askTask: _ask, agentFinished: _finished, ...rest } = runner;
       runner = rest;
     }
     // The Tasks badge (API 148) only with Tasks on and a sane count: one
@@ -2133,6 +2131,11 @@ export const heartbeat = mutation({
     // Reading views in words (API 159) is a Tasks page's: only with Tasks on.
     if (runner.parseView && !runner.taskWorkspace) {
       const { parseView: _dropped, ...rest } = runner;
+      runner = rest;
+    }
+    // And answering a task's Ask librarian box (API 177).
+    if (runner.askTask && !runner.taskWorkspace) {
+      const { askTask: _dropped, ...rest } = runner;
       runner = rest;
     }
     // The same for "Agent finished" (API 161): kept only with Tasks on, and
@@ -2183,10 +2186,14 @@ export const heartbeat = mutation({
     if (!existing?.wakesSeeded) await seedWakes(ctx, runner.runnerId);
     // A runner from before view counts gets its count within a minute of
     // this backend, without waiting for a thread to change.
-    if (!(await ctx.db.query('viewCounts').withIndex('by_runnerId', (q) => q.eq('runnerId', runner.runnerId)).unique())) await recountViews(ctx, runner.runnerId);
+    const readCounts = () => ctx.db.query('viewCounts').withIndex('by_runnerId', (q) => q.eq('runnerId', runner.runnerId)).unique();
+    let counted = await readCounts();
+    if (!counted) {
+      await recountViews(ctx, runner.runnerId);
+      counted = await readCounts();
+    }
     // API 40: link the threads it had before projectThreads, once. Marked
     // before it runs, so the next heartbeat doesn't start a second pass.
-    const counted = await ctx.db.query('viewCounts').withIndex('by_runnerId', (q) => q.eq('runnerId', runner.runnerId)).unique();
     if (counted && !counted.projectsLinked) {
       await ctx.db.patch(counted._id, { projectsLinked: true });
       await ctx.scheduler.runAfter(0, internal.sync.linkProjects, { runnerId: runner.runnerId, cursor: null });
@@ -2194,14 +2201,15 @@ export const heartbeat = mutation({
     // API 48: every project from before projectHeads, once.
     await seedHeads(ctx);
     // 7 Nov 2026: rows from before the backend's limits, once (limitsMigration).
-    await startLimitsMigration(ctx);
+    const limitsReady = await markSet(ctx, LIMITS_DONE);
+    if (!limitsReady) await startLimitsMigration(ctx);
     // 16 Nov 2026: shared pictures' storage URLs from before /share/image
     // ended, once (shareRekey.ts).
     // Only once limitsMigration is done: before, a file's check can say in
     // use when it isn't, and a page of old rows can be too big to read whole.
     // A run that has got no further for SHARE_REKEY_STALE_MS (a failure ends
     // it) goes on from where it got to; it goes on until one gets to the end.
-    if ((await markSet(ctx, LIMITS_DONE)) && !(await markSet(ctx, SHARE_REKEY_DONE))) {
+    if (limitsReady && !(await markSet(ctx, SHARE_REKEY_DONE))) {
       const started = await ctx.db.query('backendMarks').withIndex('by_name', (q) => q.eq('name', SHARE_REKEY_STARTED)).first();
       if (!started || (started.at ?? 0) < Date.now() - SHARE_REKEY_STALE_MS) {
         if (started) await ctx.db.patch(started._id, { at: Date.now() });
@@ -2233,7 +2241,11 @@ export const heartbeat = mutation({
 async function uniqueName(ctx: MutationCtx, runnerId: string, raw: string): Promise<string> {
   const name = normalName(raw) || runnerId;
   const taken = new Set<string>();
-  for await (const r of ctx.db.query('runners')) if (r.runnerId !== runnerId) taken.add(nameSkeleton(r.name));
+  // A cloud runner that's been deleted keeps its row, for its threads, but not
+  // its name: the next one is Cloud again. There's one at a time (cloudHost.ts).
+  const cloud = (await ctx.db.query('cloudHosts').first())?.runnerId;
+  const deleted = (id: string) => id !== cloud && /^cloud-[0-9a-f]{8}$/.test(id);
+  for await (const r of ctx.db.query('runners')) if (r.runnerId !== runnerId && !deleted(r.runnerId)) taken.add(nameSkeleton(r.name));
   // The base is cut so the suffix always fits; a few tries, then the id alone
   // (unique among runners by itself), so this always ends.
   const base = (suffix: string) => `${name.slice(0, Math.max(1, NAME_CHARS - suffix.length)).trim()}${suffix}`;
@@ -4110,7 +4122,9 @@ export const upsertAccounts = mutation({
     await actAs(ctx, caller, runnerId);
     const one = (id: string) => ctx.db.query('accounts').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', id)).unique();
     // A runner key's, as setAccounts: fitted, ones too big left out, at most CAP.accounts.
-    let count = caller.owner ? 0 : (await ctx.db.query('accounts').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).take(CAP.accounts + 1)).length;
+    // Only a new login needs a free slot. Usage updates can leave the other
+    // logins and their model lists unread.
+    let slotsLeft: number | undefined;
     const now = Date.now();
     await fillReadings(ctx);
     for (const given of accounts) {
@@ -4118,10 +4132,17 @@ export const upsertAccounts = mutation({
       if (!a) continue;
       const existing = await one(a.id);
       if (existing) await ctx.db.replace(existing._id, { ...a, runnerId });
-      else if (caller.owner || count < CAP.accounts) {
+      else {
+        if (!caller.owner) {
+          if (slotsLeft === undefined) {
+            const current = await ctx.db.query('accounts').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).take(CAP.accounts + 1);
+            slotsLeft = Math.max(0, CAP.accounts - current.length);
+          }
+          if (!slotsLeft) continue;
+          slotsLeft--;
+        }
         await ctx.db.insert('accounts', { ...a, runnerId });
-        count++;
-      } else continue;
+      }
       await putReading(ctx, runnerId, a);
     }
     for (const id of removed) {
@@ -4385,11 +4406,12 @@ export const finishCommand = mutation({
     // it ended, and null is all a runner ever got back.
     if (c.commandState.kind !== 'taken' && c.commandState.kind !== 'lapsed') return null;
     // A call's answer, a slashCommands list (API 62), a design review (API 86)
-    // or a saved view read in words (API 159).
+    // a saved view read in words (API 159), PRs' states (API 175) or the
+    // librarian's answer about a task (API 177).
     // And (API 77; effort from API 112) a login, model or effort change's:
     // what that runner applied, which may not be what was asked for.
     const settings = c.kind === 'update' && (c.args?.accountId !== undefined || c.args?.model !== undefined || c.args?.effort !== undefined);
-    let kept = ok && (c.kind === 'call' || c.kind === 'slashCommands' || c.kind === 'designReviews' || c.kind === 'parseView' || settings) && result !== undefined && utf8Bytes(result) <= RESULT_MAX_BYTES ? cleanResult(result) : undefined;
+    let kept = ok && (c.kind === 'call' || c.kind === 'slashCommands' || c.kind === 'designReviews' || c.kind === 'parseView' || c.kind === 'prStates' || c.kind === 'askTask' || settings) && result !== undefined && utf8Bytes(result) <= RESULT_MAX_BYTES ? cleanResult(result) : undefined;
     if (kept !== undefined && c.kind === 'designReviews') {
       try { if (!boundedReviewResult(JSON.parse(kept))) kept = undefined; }
       catch { kept = undefined; }
@@ -5027,8 +5049,8 @@ async function markSet(ctx: QueryCtx | MutationCtx, name: string): Promise<boole
 // step is safe to run twice.
 const LIMITS_STALE_MS = 10 * 60_000;
 const limitsAt = (step: number, cursor: string | null) => JSON.stringify({ step, cursor });
+// Called by heartbeat and pruneFiles only while the completion mark is absent.
 async function startLimitsMigration(ctx: MutationCtx): Promise<void> {
-  if (await markSet(ctx, LIMITS_DONE)) return;
   const started = await ctx.db.query('backendMarks').withIndex('by_name', (q) => q.eq('name', LIMITS_STARTED)).first();
   if (started && (started.at ?? 0) > Date.now() - LIMITS_STALE_MS) return;
   // Anything but a position limitsAt wrote: from the beginning.

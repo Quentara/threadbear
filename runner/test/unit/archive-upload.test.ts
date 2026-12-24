@@ -23,7 +23,7 @@ import { partsReader, SegmentReader } from '../../src/archive-segment.ts';
 import { ArchiveUploader, IndexStopped, formatArchiveUpload, type ArchiveTextBackend, type BuiltChunk, type TextSource } from '../../src/archive-upload.ts';
 import { applySpans, clipSpans, KnownValues, unionSpans } from '../../src/secret-values.ts';
 import { redactSecrets, SCRUB_RULES_VERSION } from '../../src/redaction.ts';
-import { nullLogger } from '../../src/log.ts';
+import { nullLogger, type Logger } from '../../src/log.ts';
 import { failWords } from '../../src/archive-fail-words.ts';
 import type { PutAnswer, SegmentBackend } from '../../src/archive-put.ts';
 import { blocksOf, FakeBackend, textsOf } from '../helpers/archive-text-backend.ts';
@@ -259,14 +259,14 @@ function source(index: ArchiveIndex, excluded?: () => string[]): TextSource {
 }
 
 type Limits = { chunkChars?: number; maxFile?: number; maxEvent?: number };
-function uploader(o: { index: ArchiveIndex; backend: () => ArchiveTextBackend | 'tooOld' | undefined; on?: () => boolean; clock?: { t: number }; excluded?: () => string[]; limits?: Limits; isPrivate?: (id: string) => boolean; mine?: () => Set<string>; source?: TextSource }) {
+function uploader(o: { index: ArchiveIndex; backend: () => ArchiveTextBackend | 'tooOld' | undefined; on?: () => boolean; clock?: { t: number }; excluded?: () => string[]; limits?: Limits; isPrivate?: (id: string) => boolean; mine?: () => Set<string>; source?: TextSource; log?: Logger }) {
   const clock = o.clock ?? { t: T0 };
   return new ArchiveUploader({
     on: o.on ?? (() => true),
     backend: o.backend,
     source: o.source ?? source(o.index, o.excluded),
     sha256: (b) => crypto.createHash('sha256').update(b).digest('hex'),
-    log: nullLogger,
+    log: o.log ?? nullLogger,
     now: () => clock.t,
     ...(o.limits ? { limits: o.limits } : {}),
     ...(o.isPrivate ? { isPrivate: o.isPrivate } : {}),
@@ -534,23 +534,25 @@ test("a thread's file gone: a part-read one's read fails; a whole one with a cut
   assert.ok(index.catchUp(A, [{ from: 3, to: 3 }]).done, 'then nothing to do');
   assert.throws(() => index.catchUp(A, []), 'a cut taken back: not done with it unapplied');
   assert.throws(() => index.catchUp(A, [{ from: 3, to: 4 }]), 'a cut widened: its old range is taken back');
+  assert.equal(rows(), had - 2, 'what it adds is applied at once');
   assert.throws(() => index.catchUp(A, [{ from: 2, to: 3 }]), 'two cuts merged: the same');
+  assert.equal(rows(), had - 3);
   // The file back: read on from where it was, the cut row not made again.
   fs.renameSync(`${t.file}.away`, t.file);
   assert.ok(index.catchUp(A, [{ from: 3, to: 3 }], 60_000).done);
   assert.equal(found(), 0, 'not back');
-  assert.equal(rows(), had - 1);
+  assert.equal(rows(), had - 3);
   if (process.platform !== 'win32' && process.getuid?.() !== 0) {
     // There but unreadable: an added cut is applied, and the read fails (tried again later).
     fs.chmodSync(t.file, 0o000);
     try {
       assert.throws(() => index.catchUp(A, [{ from: 3, to: 3 }, { from: 5, to: 5 }]), /EACCES/);
-      assert.equal(rows(), had - 2, 'the added cut applied first');
+      assert.equal(rows(), had - 4, 'the added cut applied first');
       // Tried again, still unreadable: nothing applied twice.
       const x = index as unknown as { removals: number };
       const [redo, removals] = [stateOf(index, A)!.redo, x.removals];
       assert.throws(() => index.catchUp(A, [{ from: 3, to: 3 }, { from: 5, to: 5 }]), /EACCES/);
-      assert.deepEqual([stateOf(index, A)!.redo, x.removals, rows()], [redo, removals, had - 2]);
+      assert.deepEqual([stateOf(index, A)!.redo, x.removals, rows()], [redo, removals, had - 4]);
       fs.chmodSync(t.file, 0o644);
       assert.ok(index.catchUp(A, [{ from: 3, to: 3 }, { from: 5, to: 5 }], 60_000).done, 'readable again: read');
     } finally {
@@ -1609,16 +1611,16 @@ test("S5: the end reads nothing: an event with a value no one knows yet, written
   assert.ok(!localTexts(c.home).some((t) => t.includes(V)));
 });
 
-test("S5, S7: a period too big for one put is cut smaller, each piece tried once; a day that doesn't fit is given up and said so, and buildExit fails when nothing else was built", async () => {
+test("S5, S7: a period too big for one put is cut smaller, each piece tried once; an hour that doesn't fit is given up and said so, and buildExit fails when nothing else was built", async () => {
   const c = await twoUploaded({ limits: { buildMaxSegment: 1 } });
   try {
     const r = await c.s.build({ keep: c.keep });
-    // No segment is under a byte: cut down to the days with words.
-    assert.ok('periods' in r && r.gaveUp?.length && r.gaveUp.every((g) => g.tooBig && g.t1! - g.t0 === 86_400_000), JSON.stringify(r));
+    // No segment is under a byte: cut down to the hours with words.
+    assert.ok('periods' in r && r.gaveUp?.length && r.gaveUp.every((g) => g.tooBig && g.t1! - g.t0 === 3_600_000), JSON.stringify(r));
     assert.ok(r.periods.every((p) => p.empty));
     assert.ok(c.kinds.filter((k) => k === 'buildStart').length <= 9, 'its month, its week, its days');
     assert.equal(r.total!.retried, 0);
-    assert.match(formatBuild(r), /not built, its segment would be too big for one put \(the period's postings alone are past 1 bytes\), and a day isn't cut any smaller$/m);
+    assert.match(formatBuild(r), /not built, its segment would be too big for one put \(the period's postings alone are past 1 bytes\), and an hour isn't cut any smaller$/m);
     assert.equal(buildExit(r), 1);
   } finally {
     await c.s.close();
@@ -2344,10 +2346,10 @@ test('S6b: noting threads readable again failing (a full disk) never stops what 
   const warns: string[] = [];
   const c = await twoUploaded(
     { log: { ...nullLogger, warn: (m: string) => void warns.push(m) } },
-    `const unheld0 = ArchiveIndex.prototype.unheld;
-ArchiveIndex.prototype.unheld = function (ids) {
+    `const over = ArchiveIndex.prototype.leftOutOver;
+ArchiveIndex.prototype.leftOutOver = function (why, ids) {
   if (fs.existsSync(M + '/unheld-throws')) throw new Error('disk full');
-  return unheld0.call(this, ids);
+  return over.call(this, why, ids);
 };`,
   );
   try {
@@ -2360,7 +2362,7 @@ ArchiveIndex.prototype.unheld = function (ids) {
     await until(async () => (await c.inner.index.call<{ threads: UploadState[] }>({ kind: 'uploadState' }, 10_000)).threads.find((t) => t.id === A)?.seq === seq, 'read by the worker');
     w.post({ kind: 'threads', threads: [A, B].map((id) => ({ id, cuts: [] })) });
     await w.status();
-    await until(async () => warns.filter((m) => /^noting threads readable again failed \(tried again when they are next sent\): disk full$/.test(m)).length >= 2, 'said for both');
+    await until(async () => warns.filter((m) => /^noting threads a build can take again failed \(tried again when they are next listed\): disk full$/.test(m)).length >= 2, 'said for both');
   } finally {
     await c.s.close();
   }
@@ -2484,7 +2486,7 @@ test("a build call waiting behind a long catch-up is told it's going on, and its
   }
 });
 
-test("a period laid out before a UTC midnight is skipped as stale after it, never built as the period that now holds its start", async () => {
+test("a period laid out before 00:15 UTC, as the day closes, is skipped as stale after it, never built as the period that now holds its start", async () => {
   const home = tmpDir();
   const threadsDir = path.join(home, 'threads');
   new Thread(threadsDir, A).add({ ...user('october words'), ts: '2026-10-15T12:00:00Z' }, { ...turnEnd, ts: '2026-10-15T12:01:00Z' });
@@ -2503,13 +2505,13 @@ Date.now = () => now() + Number(fs.readFileSync(${JSON.stringify(clock)}, 'utf8'
       await s.uploadNow();
       return (be.stored.get(A)?.throughSeq ?? -1) >= 2 && (be.stored.get(B)?.throughSeq ?? -1) >= 2;
     }, 'uploaded');
-    // Laid out at 23:59:58 on 7 December (the open block 1-7, today the 7th), each built after midnight.
-    fs.writeFileSync(clock, String(Date.parse('2026-12-07T23:59:58Z') - Date.now()));
+    // Laid out as 7 December is still today (the open block 1-7), just before 00:15, each built after it.
+    fs.writeFileSync(clock, String(Date.parse('2026-12-08T00:14:58Z') - Date.now()));
     const kinds: string[] = [];
     const callWorker = inner.index.call.bind(inner.index);
     inner.index.call = (ask, ms) => {
       const kind = (ask as { kind: string }).kind;
-      if (kind === 'buildStart' && !kinds.includes('buildStart')) fs.writeFileSync(clock, String(Date.parse('2026-12-08T00:00:30Z') - Date.now()));
+      if (kind === 'buildStart' && !kinds.includes('buildStart')) fs.writeFileSync(clock, String(Date.parse('2026-12-08T00:15:30Z') - Date.now()));
       kinds.push(kind);
       return callWorker(ask, ms);
     };
@@ -4469,7 +4471,7 @@ test("every answer of Convex's reaches the index (confirm): an ok with its stret
   await u.run();
   assert.deepEqual(index.confirmedOf(A), { through: 3, high: 3, rev: 1, holes: [] });
   assert.equal(index.dirtyPeriods().length, 1, "the ok's stretch");
-  index.db.exec('DELETE FROM dirt');
+  index.db.exec('DELETE FROM dirt; DELETE FROM dirt_hour');
   a.add(user('four'));
   index.catchUp(A);
   lose = true;
@@ -4622,6 +4624,28 @@ test('marks cut off at MARK_PAGES vouch for nothing: a redo of a thread never se
   // A runner with more marks than the runner reads.
   await uploader({ index, backend: () => ({ ...api, marks: async () => ({ ...(await api.marks()), next: 'more' }) }) }).run();
   assert.ok(be.calls.includes('dropText 1'), be.calls.join());
+});
+
+test("Convex holding marks of more threads than are read at once is said, once in the log and in the status, until they're all read", async () => {
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('one'));
+  index.catchUp(A);
+  const { api } = new FakeBackend();
+  const clock = { t: T0 };
+  let [full, page] = [false, 0];
+  const many = async () => ({ ...(await api.marks()), marks: [{ threadId: `t${page++}`, throughSeq: 1 }], ...(full ? {} : { next: 'more' }) });
+  const said: string[] = [];
+  const u = uploader({ index, backend: () => ({ ...api, marks: many }), clock, log: { ...nullLogger, warn: (m: string) => void said.push(m) } });
+  await u.run();
+  assert.deepEqual([page, u.status().tooManyMarks, index.marksRead()], [400, 400, false]);
+  clock.t += 2 * 3600_000;
+  await u.run();
+  assert.equal(page, 800);
+  assert.equal(said.filter((m) => m.includes('more threads than are read at once')).length, 1);
+  full = true;
+  clock.t += 2 * 3600_000;
+  await u.run();
+  assert.deepEqual([u.status().tooManyMarks, index.marksRead()], [undefined, true]);
 });
 
 test("a stretch whose uploads are gone before it's recorded is that thread's fault, not the look's", async () => {
@@ -8144,6 +8168,7 @@ test("S1b: a note of ours in a kept event (the rest of a blob left out) is neith
   const rows = rowsOf(after, A).filter((r) => r.seq === 2);
   assert.equal(rows.at(-1)!.raw, note, 'put in as it was');
   assert.equal(after.search({ query: 'splitting' }).threads.length, 0, 'no words');
+  assert.deepEqual(after.search({ query: 'splitting' }).lost, [{ threadId: A, why: 'cut', n: 1 }], 'and said');
 });
 
 test("S1b: an event now withheld takes only its own kept text with it; the thread's other events keep theirs", () => {

@@ -318,7 +318,9 @@ Queries:
 - `phone:command({ token, commandId })` → `{ state: "pending" | "taken" |
   "done" | "failed", note?, threadId?, result? }`. `result` (API 62) is a
   `slashCommands` command's answer, the thread's list; (API 159) a
-  `parseView` command's, the runner's `tasks.parseView` reply.
+  `parseView` command's, the runner's `tasks.parseView` reply; (API 175) a
+  `prStates` command's, `[{ url, state, title? }]`; (API 177) an `askTask`
+  command's, the runner's `tasks.ask` reply, or `{ undo }`.
 - `phone:waiting({ token, threadId })` (API 57) → the thread's `send`
   commands not yet finished, oldest first: `{ commandId, state: "pending" |
   "taken", text, photos, videos?, createdAt }` (`videos`, API 114, only when
@@ -386,6 +388,21 @@ phone names must be one that has heartbeated (or `"any"`), else
   (docs/protocol/task-workspace.md, "Saved views on the website"). Only for a
   runner `phone:runners` marks `parseView: true`; another is refused with
   `badArgs`.
+- `phone:prStates({ token, threadId, urls })` (API 175) → commandId or
+  null: asks the thread's runner for the title and state (`open`, `draft`,
+  `merged`, `closed`) of up to 40 pull requests its replies link to, for
+  their pills. A `prStates` command for no thread, so it holds up nothing
+  sent to one; the runner answers from its own `gh`, leaving out a PR it
+  can't place. `urls` are tidy (`https://github.com/o/r/pull/1`). Null, with
+  nothing queued, unless that runner is online and `phone:runners` marks it
+  `prStates: true`; never a box, so reading a thread wakes nothing.
+- `phone:askTask({ token, runnerId, taskId, text, turns? })` and
+  `phone:applyTaskChanges({ token, runnerId, changes, undo? })` (API 177) →
+  commandId: a task's Ask librarian box, and its buttons and Undo, each an
+  `askTask` command for no thread (docs/protocol/task-workspace.md, "Asking
+  from the phone and the website"). Only for a runner `phone:runners` marks
+  `askTask: true`; another is refused with `badArgs`. `phone:cancel` takes
+  one back while its runner hasn't started it.
 - `phone:designReviews({ token, threadId, reviewId? })`,
   `phone:respondReview({ token, threadId, reviewId, revision, draft })` →
   commandId, and `phone:reviewImages({ token, threadId, sources })` (API

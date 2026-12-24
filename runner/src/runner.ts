@@ -211,7 +211,9 @@ import { unliteral, partialNote, pickButton, ruleAsks, ruleAskSettled, ruleBindi
 export type Notification =
   | { method: 'thread.updated'; params: { thread: ThreadSummary } }
   | { method: 'thread.event'; params: { threadId: string; event: AnyEvent } }
-  | { method: 'thread.deleted'; params: { threadId: string } }
+  // `movedTo`: it goes on as that one, on Cloud (cloud-starts.ts).
+  | { method: 'thread.deleted'; params: { threadId: string; movedTo?: string } }
+  | { method: 'cloudRunner.changed'; params: { state: import('./cloud-runner.ts').CloudRunnerState } }
   | { method: 'accounts.updated'; params: { accounts: Account[] } }
   | { method: 'pools.updated'; params: { pools: Pool[] } }
   | { method: 'runner.notice'; params: { level: 'info' | 'warning' | 'error'; message: string } }
@@ -600,7 +602,7 @@ export type Turn = {
   part?: number;
 };
 
-export type TurnHold = 'save' | 'setup' | 'broken' | 'token' | 'handover';
+export type TurnHold = 'save' | 'setup' | 'broken' | 'token' | 'handover' | 'cloud';
 
 export type Runtime = {
   // On its way to another runner (runner/moves.ts): no turn starts.
@@ -611,7 +613,9 @@ export type Runtime = {
   // box that can't use its folder (box-mode.ts, degraded);
   // the box is resumed or sent something; 'setup', a restored worktree's
   // setup still running; 'token', its cloud token refused, until a newer
-  // one comes (holdForToken). Messages wait in the queue meanwhile.
+  // one comes (holdForToken). Not box mode's: 'cloud', waiting to start on
+  // the owner's cloud runner (cloud-starts.ts). Messages wait in the queue
+  // meanwhile.
   holds?: Set<TurnHold>;
   // kickQueue couldn't start what's at the front of the queue (a receipt or
   // the turn's first event couldn't be written): only queueRetry tries it
@@ -812,6 +816,10 @@ export type Runtime = {
   // keeps failing stops being told to the agent after HOOK_TELL_LIMIT, so
   // two can't go round for ever; a message from anyone else resets it.
   hookTurns?: Map<string, number>;
+  // Plugins' after-turn checks waiting for a press, by id (pluginChecks).
+  waitingChecks?: ReadonlyMap<string, import('./plugin-panels.ts').PluginCheck>;
+  // How often it's gone back to an earlier message: a check queued before that isn't run.
+  rewinds?: number;
   // Turn-end hooks still running; a draining runner waits for them, since
   // one may tell the agent something and start a turn.
   hooksRunning?: number;
@@ -840,6 +848,10 @@ export type Runtime = {
   // itself but for threads it started still going: it looks again as each
   // of them finishes (runner/quiet-inbox.ts).
   quietOnceChildrenDone?: number;
+  // The card whose last ask was just settled in another thread, and the
+  // thread's last event then: Quiet inbox judges it while nothing more has
+  // happened there (runner/inbox-guess.ts, clearedCard, threadTouched).
+  settledCard?: { seq: number; lastSeq: number };
   // GitHub Actions runs (runner/ci-runs.ts): itemIds of push/workflow commands,
   // the next look timer, and whether a look is in flight.
   ciCalls?: Set<string>;
@@ -1435,6 +1447,7 @@ export class Runner {
       if (this.boxHolds.length && rec.id === this.boxThread) st.rt.holds = new Set(this.boxHolds);
       // A box's thread still waiting for a cloud token when it stopped waits again.
       if (rec.waitingForToken && rec.id === this.boxThread) (st.rt.holds ??= new Set()).add('token');
+      if (rec.cloudStart) (st.rt.holds ??= new Set()).add('cloud');
       this.threads.set(rec.id, st);
       this.promoteLegacyReview(st);
       // One thread's record that trips something here (a field another
@@ -1851,6 +1864,8 @@ export class Runner {
   // Told after each change to the login list goes out (a token made or
   // renewed, a login added, hidden or noted): login-share.ts sends again.
   onAccountsChanged?: () => void;
+  // A new thread waits here to start on Cloud (cloud-starts.ts).
+  onCloudStart?: () => void;
   formatLoginNotice(accountId: string, provider: Provider, pooled = false): string {
     const where = this.ownName ?? this.cfg.sync.name ?? this.cfg.sync.runnerId ?? 'this runner';
     const lead = `${MISSING_LOGIN_PREFIX}${where}.`;
@@ -2106,9 +2121,9 @@ export class Runner {
     // nothing sends it before then anyway, so a restart (planned or not)
     // leaves it for the wake-up to send. That includes a snooze that ended
     // while the runner was down: start() wakes it straight after loading.
-    // A queue held for saved user input is durable too; other unsent inputs
-    // were cut off.
-    if (rec.queue.length && !midTurn && (rec.snoozedUntil !== undefined || rec.archivedAt !== undefined || this.queueHeld(st))) {
+    // A queue held for saved user input is durable too, and one waiting to
+    // start on Cloud (cloud-starts.ts); other unsent inputs were cut off.
+    if (rec.queue.length && !midTurn && (rec.snoozedUntil !== undefined || rec.archivedAt !== undefined || rec.cloudStart !== undefined || this.queueHeld(st))) {
       this.markDirty(st);
       return false;
     }
@@ -2482,6 +2497,8 @@ export class Runner {
   private queueStarts(st: ThreadState): boolean {
     const { rec, rt } = st;
     if (!rec.queue.some((q) => !isAutomaticInput(q) && !q.waitForRoom)) return false;
+    // Being started on Cloud (cloud-starts.ts).
+    if (rec.cloudStart?.step === 'starting') return true;
     if (rt.holds?.size || rt.queueFailed) return false;
     const head = rec.queue[0]!;
     // A deferred schedule at the front starts only when the room timer or
@@ -3165,7 +3182,6 @@ export class Runner {
       if (!this.commandPlan(st, text) && rec.needs?.next?.length) {
         delete rec.needs.next;
         delete rec.needs.carried;
-        delete rec.needs.nextNotes;
         delete rec.needs.nextPick;
         delete rec.needs.nextSuggested;
         this.markDirty(st);
@@ -3319,6 +3335,8 @@ export class Runner {
       if (rec.queue[0]?.waitForRoom === 'message' && fromMike(text, opts)) rec.queue[0].waitForRoom = 'reset';
       rec.queue.push(msg);
       this.markDirty(st);
+      // This is all there is of it until Cloud has it (cloud-starts.ts): on disk before it's answered.
+      if (rec.cloudStart) this.store.save(rec);
       if (!this.kickQueue(st) && this.queueHeld(st)) this.scheduleIdle(st);
       return turnId;
     }
@@ -4315,10 +4333,13 @@ export class Runner {
           // For hooks and the librarian only, never trust: these include
           // previews (an edit.diff before approval) and edits that were
           // then denied or failed. Trust comes from 'wrote' alone.
-          if (ev.type === 'edit.diff') rt.turn.edited.add(ev.path);
+          // Whole paths, from where the CLI is: a thread moved to another
+          // folder mid-turn hasn't changed the file of that name there.
+          const edited = (file: string) => rt.turn!.edited.add(path.resolve(rec.moved?.fromCwd ?? rec.handoff?.fromCwd ?? rec.cwd, file));
+          if (ev.type === 'edit.diff') edited(ev.path);
           else if (ev.type === 'tool.call' && (ev.kind === 'edit' || ev.kind === 'write')) {
             const file = ev.input.file_path ?? ev.input.path ?? ev.input.notebook_path;
-            if (typeof file === 'string') rt.turn.edited.add(file);
+            if (typeof file === 'string') edited(file);
           } else if (ev.type === 'tool.call' && own && ev.kind === 'command') {
             const cmd = Array.isArray(ev.input.command) ? ev.input.command.join(' ') : ev.input.command;
             if (typeof cmd === 'string') {
@@ -4895,7 +4916,7 @@ export class Runner {
     // need from you". Only a turn it finished; a stopped one says nothing.
     const prevNext =
       rec.needs?.needs === 'nothing' && rec.needs.seq === rec.lastTurnCompletedSeq && rec.needs.next?.length
-        ? { next: rec.needs.next, ...(rec.needs.nextNotes ? { nextNotes: rec.needs.nextNotes } : {}), ...(rec.needs.nextPick ? { nextPick: rec.needs.nextPick } : {}), ...(rec.needs.nextSuggested !== undefined ? { nextSuggested: rec.needs.nextSuggested } : {}) }
+        ? { next: rec.needs.next, ...(rec.needs.nextPick ? { nextPick: rec.needs.nextPick } : {}), ...(rec.needs.nextSuggested !== undefined ? { nextSuggested: rec.needs.nextSuggested } : {}) }
         : undefined;
     const agentSaid = outcome === 'completed' ? (turn.local && turn.localCard ? { ...turn.localCard, from: 'tool' as const } : turnNeeds(turn)) : undefined;
     // The rules it proposed this turn, as asks the runner writes (rule-cards.ts).
@@ -4916,7 +4937,6 @@ export class Runner {
     const explicitNext = Boolean(turn.endTurn && typeof turn.endTurn === 'object' && 'next' in turn.endTurn && (turn.endTurn as Record<string, unknown>).next !== undefined);
     if (outcome === 'completed' && !turn.local && !turn.byMike && said?.needs === 'nothing' && !said.next?.length && !explicitNext && prevNext) {
       said.next = prevNext.next;
-      if (prevNext.nextNotes) said.nextNotes = prevNext.nextNotes;
       if (prevNext.nextPick) said.nextPick = prevNext.nextPick;
       if (prevNext.nextSuggested !== undefined) said.nextSuggested = prevNext.nextSuggested;
     }
@@ -4924,7 +4944,6 @@ export class Runner {
       body.needs = said.needs;
       if (said.asks) body.asks = said.asks;
       if (said.next) body.next = said.next;
-      if (said.next && said.nextNotes) body.nextNotes = said.nextNotes;
       if (said.nextPick) body.nextPick = said.nextPick;
       if (said.nextSuggested !== undefined) body.nextSuggested = said.nextSuggested;
       body.needsFrom = said.from;
@@ -4974,7 +4993,6 @@ export class Runner {
           needs: body.needs,
           ...(body.asks ? openAskState(body.asks) : {}),
           ...(body.next?.length ? { next: body.next } : {}),
-          ...(body.next?.length && body.nextNotes ? { nextNotes: body.nextNotes } : {}),
           ...(body.nextPick ? { nextPick: body.nextPick } : {}),
           ...(body.nextSuggested !== undefined ? { nextSuggested: body.nextSuggested } : {}),
           // The same rows carried forward keep the threads started from them (startFollowUp).
@@ -5903,6 +5921,7 @@ export class Runner {
     why?: string;
   }, internal?: { thenPark?: PlaceEvent[]; liftNote?: string }): { thread: ThreadSummary; parked?: boolean } {
     const st = this.mustGet(params.threadId);
+    this.threadTouched(params.threadId);
     this.checkControlCeiling(params.threadId, params.controlCeiling);
     const { rec, rt } = st;
     if (params.permissionMode !== undefined) this.checkRaiseOverCeiling(st, params.permissionMode);
@@ -6412,7 +6431,7 @@ export class Runner {
 
   // Stops the thread's CLI, moves its folder to trash/ in the data dir (so
   // a mistake can be undone by hand) and forgets it.
-  delete(threadId: string): Record<string, never> {
+  delete(threadId: string, movedTo?: string): Record<string, never> {
     const st = this.mustGet(threadId);
     const parentAccess = this.accessOf(threadId);
     const { rec, rt } = st;
@@ -6467,7 +6486,7 @@ export class Runner {
     this.store.trash(threadId, this.clock.now());
     this.log.info('thread deleted', { threadId, title: rec.title });
     this.armSnoozeTimer();
-    this.notify({ method: 'thread.deleted', params: { threadId } });
+    this.notify({ method: 'thread.deleted', params: { threadId, ...(movedTo ? { movedTo } : {}) } });
     return {};
   }
 
@@ -6552,7 +6571,7 @@ export class Runner {
     const unsaid = left.filter((id) => turn.ruleProposals!.some((n) => n.id === id && n.told)).length;
     if (unsaid) st.rec.ruleNews = [...(st.rec.ruleNews ?? []), `Your card had no room for ${unsaid === 1 ? 'the rule' : `${unsaid} rules`} you proposed, so ${unsaid === 1 ? 'it waits' : 'they wait'} in Librarian > Memory for the user to approve there: tell them.`];
     if (!held.length) return undefined;
-    const { next: _n, nextNotes: _w, nextPick: _p, nextSuggested: _s, ...rest } = said ?? { from: 'tool' as const };
+    const { next: _n, nextPick: _p, nextSuggested: _s, ...rest } = said ?? { from: 'tool' as const };
     return { said: { ...rest, needs: 'you', asks: [...own, ...asks] }, held };
   }
 
@@ -6685,6 +6704,7 @@ export class Runner {
     const { rec } = st;
     const last = Math.max(rec.lastSeq, this.store.log(threadId).lastSeq);
     const nextSeen = Math.max(rec.lastSeenSeq, Math.min(Math.floor(seq), last));
+    this.threadTouched(threadId);
     const changed = nextSeen !== rec.lastSeenSeq || Boolean(rec.forceUnread) || Boolean(rec.quietWake) || Boolean(rec.woke);
     rec.lastSeenSeq = nextSeen;
     rec.forceUnread = false;
@@ -7527,7 +7547,7 @@ export class Runner {
       // (docs/protocol/needs-you.md, "Needs you"). A pending design review only
       // counts once the turn ends: show_options doesn't block, and Mike
       // didn't want a "Needs you" (or a phone push) mid-turn.
-      needsYou: (!unfinished && Boolean(pendingReviews?.length)) || rec.status === 'waiting' || Boolean(rec.forceUnread) || this.quietWakeShows(rec) || (!unfinished && rec.lastTurnCompletedSeq > rec.lastSeenSeq && !cleared && !this.saidNothing(rec)),
+      needsYou: rec.cloudStart?.step === 'github' || rec.cloudStart?.step === 'failed' || (!unfinished && Boolean(pendingReviews?.length)) || rec.status === 'waiting' || Boolean(rec.forceUnread) || this.quietWakeShows(rec) || (!unfinished && rec.lastTurnCompletedSeq > rec.lastSeenSeq && !cleared && !this.saidNothing(rec)),
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
       lastActivityAt: rec.lastActivityAt,
@@ -7541,6 +7561,7 @@ export class Runner {
     if (rec.waitingForRoom) s.waitingForRoom = { ...rec.waitingForRoom };
     if (rec.carryOnAtReset === false) s.carryOnAtReset = false;
     if (rec.waitingForNetwork) s.waitingForNetwork = { since: rec.waitingForNetwork.since };
+    if (rec.cloudStart) s.cloudStart = { step: rec.cloudStart.step, ...(rec.cloudStart.message ? { message: rec.cloudStart.message } : {}), ...(rec.cloudStart.repo ? { repo: rec.cloudStart.repo } : {}) };
     const council = rec.archivedAt ? undefined : councilProgress(rec.council);
     if (council) s.council = council;
     if (card) {
@@ -7617,7 +7638,7 @@ export class Runner {
     if (rec.detached) s.detached = true;
     if (rec.asked) s.asked = rec.asked;
     if (rec.keywords) s.keywords = rec.keywords;
-    if (rec.panelRequest) s.panelRequest = { ...rec.panelRequest };
+    if (rec.panelRequest && !this.opensCommand(st, rec.panelRequest.panel)) s.panelRequest = { ...rec.panelRequest };
     // A record from 28 Oct may say "people" (sharing with specific people,
     // since dropped): that's not shared.
     if (rec.share) s.share = { access: rec.share.access === 'link' ? 'link' : 'off', slug: rec.share.slug, updatedAt: rec.share.updatedAt };
@@ -8045,7 +8066,7 @@ export class Runner {
     const st = this.threads.get(threadId);
     if (!st || st.rt.deleted || this.threadStatus(threadId) !== 'inbox') return undefined;
     const { rec } = st;
-    if (rec.queue.length || rec.interruptedMessages?.length || rec.waitingForRoom || st.rt.editing || st.rt.holds?.size || movingFreezes(st.rt.moving) || this.draining) return undefined;
+    if (this.messageOnItsWay(st)) return undefined;
     const card = rec.needs;
     if (!card?.asks?.length || card.needs !== 'you' || card.seq !== rec.lastTurnCompletedSeq) return undefined;
     const done = new Set([...(card.ticked ?? []), ...(card.resolved ?? [])]);
@@ -8067,6 +8088,13 @@ export class Runner {
           ],
     );
     return asks.length ? { seq: card.seq, asks } : undefined;
+  }
+
+  // A message waits to go to the thread, is being edited or was kept back by
+  // a Stop, or the thread is on its way to another runner.
+  messageOnItsWay(st: ThreadState): boolean {
+    const { rec, rt } = st;
+    return Boolean(rec.queue.length || rec.interruptedMessages?.length || rec.waitingForRoom || rt.editing || rt.holds?.size || movingFreezes(rt.moving) || this.draining);
   }
 
   // Whether what Mike said in a thread at `seq` still stands as his latest
@@ -8134,6 +8162,8 @@ export class Runner {
     // doesn't go unread again for losing a question.
     if (caughtUp) rec.lastSeenSeq = rec.lastSeq;
     this.markDirty(receiver);
+    // Its last question gone, Quiet inbox may put it away (clearedCard).
+    this.guessSettledCard(receiver);
     return 'settled';
   }
 
@@ -8360,7 +8390,7 @@ export class Runner {
         ? rec.needs
         : undefined;
     const nextNote = prevNext
-      ? `[Threadbear note: your previous turn left these carry-on items for the user (${prevNext.nextPick === 'one' ? 'pick one' : 'pick any'}): ${prevNext.next!.map((s, i) => `${i + 1}. "${s}"${prevNext.nextNotes?.[i] ? ` (why: ${prevNext.nextNotes[i]})` : ''}${prevNext.nextPick === 'one' && prevNext.nextSuggested === i ? ' (recommended)' : ''}`).join('; ')}. If you end with needs "nothing" and omit next, Threadbear will keep them; pass next: [...] to replace them or next: [] to clear them.]`
+      ? `[Threadbear note: your previous turn left these carry-on items for the user (${prevNext.nextPick === 'one' ? 'pick one' : 'pick any'}): ${prevNext.next!.map((s, i) => `${i + 1}. "${s}"${prevNext.nextPick === 'one' && prevNext.nextSuggested === i ? ' (recommended)' : ''}`).join('; ')}. If you end with needs "nothing" and omit next, Threadbear will keep them; pass next: [...] to replace them or next: [] to clear them.]`
       : '';
     if (nextNote && rt.turn) rt.turn.nextReminded = true;
     // What became of its rule cards (rule-cards.ts), told once.

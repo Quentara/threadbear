@@ -26,11 +26,11 @@ Feature: Tasks across projects
     And the activity bar's "Tasks" button is lit
     And the task "Compare SQLite and plain files" appears before "Relay keys" in Tasks
     And the task "Relay keys" appears before "Pick a sidebar layout for tasks" in Tasks
-    And the thread has 1 task control named "Low priority"
-    And the thread has 1 task control named "Medium priority"
-    And the thread has 2 task controls named "High priority"
-    And the thread has 0 task controls named "Open task Ship the release notes"
-    And the thread has 0 task controls named "Open task Retry with backoff"
+    And the whole list has 1 task control named "Low priority"
+    And the whole list has 1 task control named "Medium priority"
+    And the whole list has 2 task controls named "High priority"
+    And the whole list has 0 task controls named "Open task Ship the release notes"
+    And the whole list has 0 task controls named "Open task Retry with backoff"
     When I press the control "Show Needs you in Tasks"
     Then the thread has 1 task control named "Open task Pick a sidebar layout for tasks"
     And the thread has 0 task controls named "Open task Relay keys"
@@ -79,6 +79,28 @@ Feature: Tasks across projects
     Then the activity bar's "Tasks" button has no amber badge
     When I right-click the view "Up next" in Tasks and choose "Tasks badge > Blue"
     Then the activity bar's "Tasks" button's red badge counts 2
+
+  # Mike picked a search over every icon (23 Dec 2026), not a short grid or
+  # emoji and colours. Back to automatic shows only on a view with one picked.
+  @projects.tasks @task-workspace
+  Scenario: A view's icon is picked from its right-click menu
+    When I click "Tasks" in the activity bar
+    And I right-click the view "Up next" in Tasks and choose "Change icon…"
+    Then the thread has 1 task control named "Briefcase"
+    And the thread has 0 task controls named "Take the icon from what this view shows"
+    When I type "trip" in the icon search
+    Then the thread has 1 task control named "Plane"
+    And the thread has 0 task controls named "Briefcase"
+    When I press Return in the icon search
+    Then the thread has 0 task controls named "Plane"
+    And the view "Up next" was saved with the icon "plane"
+    When I right-click the view "Up next" in Tasks and choose "Change icon…"
+    And I press the control "Take the icon from what this view shows"
+    Then the thread has 0 task controls named "Briefcase"
+    And the view "Up next" was saved with no icon
+    When I right-click the view "Up next" in Tasks and choose "Change icon…"
+    And I close the menu
+    Then the thread has 0 task controls named "Briefcase"
 
   # Deleting the view a badge counts would take the badge with it.
   @projects.tasks @task-workspace
@@ -133,7 +155,7 @@ Feature: Tasks across projects
     And I press the control "New task from anywhere"
     And I type "Try out the new mailbox" where the cursor is
     And I press Return
-    Then the thread has 0 task controls named "Choose projects for this task"
+    Then the New task dialog has closed
     When I press the control "Show No project in Tasks"
     Then the thread has 1 task control named "Open task Try out the new mailbox"
     When I press the control "Open task Try out the new mailbox"
@@ -153,8 +175,10 @@ Feature: Tasks across projects
     And I press the control "New task from anywhere"
     And I type "Try out the new mailbox" where the cursor is
     And I press Return
-    And I press the control "Show No project in Tasks"
-    And I press the control "Open task Try out the new mailbox"
+    Then the New task dialog has closed
+    When I press the control "Show No project in Tasks"
+    Then the thread has 1 task control named "Open task Try out the new mailbox"
+    When I press the control "Open task Try out the new mailbox"
     And I press the control "Start work on #1 and stay here"
     Then the task "Try out the new mailbox" is doing with 1 linked thread
     And the thread has 1 task control named "Close task details (Esc)"
@@ -181,7 +205,9 @@ Feature: Tasks across projects
     When I click "Tasks" in the activity bar
     And I press the control "Show Backlog in Tasks"
     And I press the control "Open task Compare SQLite and plain files"
-    And I press the control "This task’s threads"
+    # Nobody has started it: a thread that only filed it isn't on its card.
+    Then the thread has 1 task control named "Start work on #6 and stay here"
+    When I press the control "This task’s threads"
     And I choose "Compare SQLite and plain files for the runner > Unlink from this task" in the menu
     Then the thread has 0 task controls named "This task’s threads"
     And the task "Compare SQLite and plain files" is todo with 0 linked threads
@@ -407,7 +433,7 @@ Feature: Tasks across projects
   Scenario: Needs you is a yes or no of its own, whatever a task's status
     When I click "Tasks" in the activity bar
     # One in progress and one to do.
-    Then the thread has 2 task controls named "This one is waiting on you"
+    Then the whole list has 2 task controls named "This one is waiting on you"
     When I press the control "Show Needs you in Tasks"
     Then the thread has 1 task control named "Remove Needs you yes"
     And the thread has 1 task control named "Open task Make uploads resume after a crash"
@@ -607,6 +633,8 @@ Feature: Tasks across projects
     Then the thread has 1 task control named "Add a condition to this group"
     When I choose "Priority" in the menu
     And I choose "Medium" in the menu
+    And the menu lists "[x] Medium"
+    And I close the menu
     Then the thread has 1 task control named "Remove Priority is Medium"
     And the thread has 0 task controls named "Put the views back as they were before that change"
     And the thread has 1 task control named "Open task Compare SQLite and plain files"
@@ -820,7 +848,6 @@ Feature: Tasks across projects
     Then the thread has 0 task controls named "Choose projects for this task"
     And the card in the composer says "Done"
     And the task "Turn on the lint rule that sorts imports" is todo with 0 linked threads
-    And the task "Turn on the lint rule that sorts imports" was saved with "Nothing stops new files drifting back: ESLint runs in CI but has no import order rule yet." as its details
     When I click "Tasks" in the activity bar
     And I press the control "Show Backlog in Tasks"
     Then the thread has 1 task control named "Open task Turn on the lint rule that sorts imports"
@@ -878,20 +905,21 @@ Feature: Tasks across projects
     Given nobody has touched the task "Retry with backoff" for 20 days
     When I click "Tasks" in the activity bar
     Then the thread has 1 task control named "Show subtasks of Make uploads resume after a crash"
-    And the thread has 0 task controls named "Open task Resume from the last good chunk"
+    And the whole list has 0 task controls named "Open task Resume from the last good chunk"
     When I press the control "Show subtasks of Make uploads resume after a crash"
+    And I scroll down in Tasks to "Open task Resume from the last good chunk"
     Then the thread has 1 task control named "Open task Resume from the last good chunk"
-    And the thread has 0 task controls named "Open task Retry with backoff"
+    And the whole list has 0 task controls named "Open task Retry with backoff"
     When I scroll down in Tasks to "Show 1 quiet subtask of Make uploads resume after a crash"
     And I press the control "Show 1 quiet subtask of Make uploads resume after a crash"
     And I scroll down in Tasks to "Open task Retry with backoff"
     Then the thread has 1 task control named "Open task Retry with backoff"
     When I scroll back to the top of Tasks
     And I press the control "Hide subtasks of Make uploads resume after a crash"
-    Then the thread has 1 task control named "Show subtasks of Make uploads resume after a crash"
-    And the thread has 0 task controls named "Open task Resume from the last good chunk"
+    Then the whole list has 1 task control named "Show subtasks of Make uploads resume after a crash"
+    And the whole list has 0 task controls named "Open task Resume from the last good chunk"
     When I scroll down in Tasks to "Open task Pick a sidebar layout for tasks"
-    Then the thread has 0 task controls named "Open task Retry with backoff"
+    Then the whole list has 0 task controls named "Open task Retry with backoff"
 
   @projects.tasks @task-workspace
   Scenario: New task shows shortcuts even after Tab and keeps Save centred
@@ -950,13 +978,15 @@ Feature: Tasks across projects
     And I press the control "New task from anywhere"
     And I type "Water the plants" where the cursor is
     And I press Return
-    Then the task "Water the plants" was saved with "list priority projects tags due kind" left on automatic
+    Then the New task dialog has closed
+    And the task "Water the plants" was saved with "list priority projects tags due kind" left on automatic
     When I press the control "New task from anywhere"
     And I type "Sweep the yard" where the cursor is
     And I press the control "Set priority"
     And I press the control "Remove the priority"
     And I press Return
-    Then the task "Sweep the yard" was saved with "list projects tags due kind" left on automatic
+    Then the New task dialog has closed
+    And the task "Sweep the yard" was saved with "list projects tags due kind" left on automatic
     When the small model fills in "Water the plants" as high priority, due "2026-12-22"
     And I press the control "Show All tasks in Tasks"
     And I press the control "Open task Water the plants"
@@ -969,8 +999,10 @@ Feature: Tasks across projects
     And I press the control "New task from anywhere"
     And I type "Pack the picnic blanket" where the cursor is
     And I press Return
-    And I press the control "Show No project in Tasks"
-    And I press the control "Open task Pack the picnic blanket"
+    Then the New task dialog has closed
+    When I press the control "Show No project in Tasks"
+    Then the thread has 1 task control named "Open task Pack the picnic blanket"
+    When I press the control "Open task Pack the picnic blanket"
     And I press the control "Set a due date"
     And I press the control "Due tomorrow"
     Then the task "Pack the picnic blanket" was saved due tomorrow

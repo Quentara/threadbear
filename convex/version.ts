@@ -812,6 +812,8 @@
 //    suggests each follow-up, drawn as a muted line under its row ("" for a
 //    row with none). A runner sends it only to a backend of 163 or later; an
 //    older app ignores it and ticking a row still sends only its text.
+//    Retired 23 Dec 2026: Mike had the line taken out, so no runner sends it
+//    now and no app draws it; an older runner's is still taken.
 // 164: the runner's heartbeat can carry `taskBadges` ([{ color: "red" |
 //    "amber" | "blue", count, view }]): a pill for each saved view holding a
 //    badge colour, the open tasks it matches, and the view's name
@@ -881,4 +883,23 @@
 // 174: phone:messages returns `reply` (173) too, so the phones and the
 //    website draw the message that woke a thread as its sender's, as the
 //    Mac does. The shared page still doesn't have it.
-export const API_VERSION = 174;
+// 175: phone:prStates({ token, threadId, urls }), the title and state of the
+//    pull requests a thread links to, for their pills on the phones and the
+//    website: a `prStates` command for no thread, answered with
+//    [{ url, state, title? }] as phone:command's `result`. It returns null,
+//    queueing nothing, unless the thread's runner is online and its heartbeat
+//    says `prStates: true`, which a runner sends only to 175 or later.
+// 176: a thread started on the owner's cloud runner from the Mac's Runs on
+//    (docs/protocol/cloud-start.md): the `call`s cloud.prepare,
+//    cloud.thread and github.signIn, which wake it as logins.share now does
+//    too, and `cloud` on a relay:queueCommand `create`. A runner offers Cloud only to
+//    176 or later (CLOUD_HOST_API_VERSION).
+// 177: a task's Ask librarian box on the phones and the website
+//    (docs/protocol/task-workspace.md, "Asking from the phone and the
+//    website"): phone:askTask({ token, runnerId, taskId, text, turns? }) and
+//    phone:applyTaskChanges({ token, runnerId, changes, undo? }), both an
+//    `askTask` command for no thread, answered as phone:command's `result`
+//    with tasks.ask's reply, or { undo }. phone:cancel takes one back while
+//    its runner hasn't started it. Only for a runner whose heartbeat says
+//    `askTask: true`, which it sends only to 177 or later.
+export const API_VERSION = 177;

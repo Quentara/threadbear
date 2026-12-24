@@ -36,7 +36,7 @@ export { parseWhen };
 import { RUNNER_VERSION, expandHome } from './config.ts';
 import { COUNCIL_ASK_FACTS, COUNCIL_STARTING, userAskedForCouncil } from './council.ts';
 import type { OpenPr } from './loose-ends.ts';
-import { archiveFromTool, askWhenFromTool, checksForReply, replyCheckNudge, replyCheckNudged, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, NEXT_WHY_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, dismissedProjectStep, openPrNudge, openPrNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
+import { archiveFromTool, askWhenFromTool, checksForReply, replyCheckNudge, replyCheckNudged, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, dismissedProjectStep, openPrNudge, openPrNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -286,6 +286,17 @@ function noteNumbersReadIn(threadId: string, scope: { id: string; title: string 
   numbersReadIn.delete(threadId);
   numbersReadIn.set(threadId, { id: scope.id, title: scope.title });
   if (numbersReadIn.size > NUMBERS_READ_MAX) numbersReadIn.delete(numbersReadIn.keys().next().value!);
+}
+
+// The tasks each thread's update_tasks added or edited, so it can edit one
+// again by id once the librarian has filed it in another project: a thread
+// that only wrote a task down isn't linked to it. Kept here as above.
+const wroteDown = new Map<string, Set<string>>();
+function noteWroteDown(threadId: string, taskId: string): void {
+  const ids = wroteDown.get(threadId) ?? new Set<string>();
+  wroteDown.delete(threadId);
+  wroteDown.set(threadId, ids.add(taskId));
+  if (wroteDown.size > NUMBERS_READ_MAX) wroteDown.delete(wroteDown.keys().next().value!);
 }
 
 // A promise that fails with `why` if it hasn't settled within `ms`. What it
@@ -1989,23 +2000,14 @@ export function buildThreadbearTools(
     .optional()
     .describe('Asks while a job of yours runs: "jobsEnd" holds them until it ends, "now" asks at once.');
 
-  // Each row is { text, why }, the why its muted line on the card. A bare
-  // string is still taken: a resumed session keeps the schema it first
-  // loaded, from before rows had one (needs.ts, done). A row with no why is
-  // refused like an answer with no does, never dropped.
+  // A row is a string. { text, why } is still taken: a session that loaded
+  // the schema between 21 and 23 Dec 2026, when rows had a why, keeps it when
+  // resumed (needs.ts, done). It isn't in the schema agents are shown.
   const nextArg = z
-    .array(
-      z.union([
-        z.object({
-          text: z.string().trim().min(1),
-          why: z.string({ error: NEXT_WHY_REQUIRED }).trim().min(1, NEXT_WHY_REQUIRED),
-        }, { error: NEXT_WHY_REQUIRED }),
-        z.string(),
-      ], { error: NEXT_WHY_REQUIRED }),
-    )
+    .array(z.preprocess((row) => (row && typeof row === 'object' && 'text' in row ? row.text : row), z.string()))
     .max(3)
     .optional()
-    .describe('With needs "nothing": up to 3 follow-ups as { text, why }. [] clears carried-over items. Link a PR, thread or task it names: it shows as a chip.');
+    .describe('With needs "nothing": up to 3 follow-ups in the user\'s voice (8 to 15 words). [] clears carried-over items. Link a PR, thread or task it names: it shows as a chip.');
   const nextPickArg = z
     .enum(['any', 'one'])
     .optional()
@@ -2532,7 +2534,7 @@ export function buildThreadbearTools(
         tool(
           'update_tasks',
           workspace
-            ? `Update existing work first. ${TASK_GUIDANCE} Use parent for subtasks, unfiled for no project. Short titles (max ${TASK_TITLE_MAX}), rest in details. Edits link this thread. Keep status current, comment on decisions and outcomes. Close questions only with the user's answer. In a reply, name a task as #N where you talk about it.`
+            ? `Update existing work first. ${TASK_GUIDANCE} Use parent for subtasks, unfiled for no project. Short titles (max ${TASK_TITLE_MAX}), rest in details. Adding a subtask, or setting doing, waiting or done, links this thread as the one on it. Keep status current, comment on decisions and outcomes. Close questions only with the user's answer. In a reply, name a task as #N where you talk about it.`
             : `Adds and changes a project's tasks and open questions, shared with the user and every thread in it. Titles are short and plain, like a Linear issue's (at most ${TASK_TITLE_MAX} characters, no ids or full stop); the rest goes in details. A task is work; a question is something the user has to settle about where the project goes. Close a question only with the user's own answer. Set a task doing when you start it (that links this thread) and done when it's done. Tasks nest with parent.`,
           {
             project: whichProject,
@@ -2571,7 +2573,7 @@ export function buildThreadbearTools(
                 return t.id;
               }
               const t = await taskStore.find(r.trim(), p.id);
-              if (!t || (!belongs(t, p.id) && !(workspace && !q && t.threadIds.includes(selfId)))) throw new Error(`No task ${r} in ${p.title}.`);
+              if (!t || (!belongs(t, p.id) && !(workspace && !q && (t.threadIds.includes(selfId) || (wroteDown.get(selfId)?.has(t.id) && !t.unlinkedThreadIds?.includes(selfId)))))) throw new Error(`No task ${r} in ${p.title}.${t && !q ? ' It is elsewhere: say its project.' : ''}`);
               return t.id;
             };
             // These rules, and every task the call names, are checked before
@@ -2630,6 +2632,7 @@ export function buildThreadbearTools(
               const parent = parentId ? await taskStore.find(parentId) : undefined;
               const t = await taskStore.create({ projectId: parent?.projectId ?? p.id, projectIds: a.projectIds, tags: a.tags, title: a.title, type: a.type, state: a.state as ProjectTask['state'] | undefined, owner: ownerOf(a.owner), parentId, details: a.details, options: a.options, due: a.due, list: a.list, priority: a.priority, kind: a.kind, links: a.links, threadId: selfId, by: 'agent', agent });
               made.push(t);
+              noteWroteDown(selfId, t.id);
               lines.push(`Added #${t.number} ${t.title}`);
             }
             for (const e of edit ?? []) {
@@ -2639,6 +2642,7 @@ export function buildThreadbearTools(
                 details: e.details, answer: e.answer, options: e.options, due: e.due, list: e.list, priority: e.priority, kind: e.kind, links: e.links,
                 ...(workspace ? { by: 'agent' as const, agent, comment: e.comment, tags: e.tags, projectIds: e.projectIds, addThread: selfId, userAsked: (e.state === 'done' || e.state === 'dropped') && quotesUser(e.asked, said) } : e.state === 'doing' ? { addThread: selfId } : {}),
               });
+              noteWroteDown(selfId, t.id);
               // The user's own task is theirs to close or drop, unless they
               // asked for it (project-tasks-store.ts, update).
               const theirs = workspace && (e.state === 'done' || e.state === 'dropped') && t.state !== e.state;
@@ -2680,7 +2684,7 @@ export function buildThreadbearTools(
     ? [
         tool(
           'search_threads',
-          `Searches every word of this computer's Threadbear threads, tool calls and their output included, scrubbed of secrets: for a past command, path, error, name or decision. ranked (default) gives the best threads first, each with its best events (seq, kind, snippet); exact gives every event holding all the words and "quoted phrases", newest first. Open a hit with read_thread's fromSeq. ${QUOTED}`,
+          `Searches every word of this computer's Threadbear threads, tool calls and their output included, scrubbed of secrets: for a past command, path, error, name or decision. ranked (default) gives the best threads first, each with its best events (seq, kind, snippet); exact gives every event holding all the words and "quoted phrases", newest first. Open a hit with read_thread's fromSeq. Not in it: the last few seconds, questions and cards with their answers (but a refusal's words are), plan steps, turn errors, this tool's own results. Exact can miss words together in an output over 1 MB. ${QUOTED}`,
           {
             query: z.string().min(1).max(2000).describe('Words to find. Paths, names and error text work as typed.'),
             mode: z.enum(['ranked', 'exact']).optional().describe('Default ranked.'),
@@ -3433,7 +3437,7 @@ export function pluginsLine(guide = guidePath(), exists: (p: string) => boolean 
   const how = path.join(path.dirname(guide), 'writing-plugins.md');
   if (!exists(how)) return '';
   return (
-    'When the user asks for a button above the message box (one that runs a command or sends you a message) or a panel beside the thread (a web page, or a list of rows), for this folder or a project, make it a Threadbear plugin: ' +
+    'When the user asks for a button above the message box (to run a command or message you), a panel beside the thread (a web page or rows) or a check after your turns, for this folder or a project, make it a Threadbear plugin: ' +
     `\`tb plugin new .threadbear/plugins/<name>\` in that folder, then as ${how} describes. Look at it with \`tb plugin preview\`. ` +
     'Only the user can turn it on, in Plugins on the left bar: tell them it is there and what it can reach. Not a Claude Code plugin, hook, mod or slash command, and not a pin.'
   );
