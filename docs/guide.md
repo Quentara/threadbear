@@ -153,6 +153,13 @@ ones opened. It also matches a few search words the librarian gives each
 thread, so "dentist" finds a thread called "Wisdom tooth meeting location".
 The x clears it.
 
+On the iPhone, Android and the website the search box also finds threads by a
+word in any message, yours or the agent's, and by an agent's one-line tool
+calls (not what the tools printed). It takes whole words, or the start of the
+last one. Threads that match by name come first, and there's always room for
+ten more found only by a message. Offline, Android and the website search the
+threads they have loaded and say older messages weren't searched.
+
 With the [Thread search](#experiments) experiment on, agents can search
 every word of this computer's threads, tool output included, with
 `search_threads`, and open what they find with `read_thread`. Ask one

@@ -18,8 +18,11 @@ Built 28 Oct 2026 (thread 66935d23).
   loaded only while open or while searching or filtering (`phone:counts`
   has their numbers until then). The Inbox heading sorts (needs you first,
   newest, oldest); the search looks through every section's titles, last
-  replies and places, with `phone:search` for archived threads past the
-  newest 100; the filter beside it picks needs you, unread, shared, or one
+  replies, places and the librarian's search words, and asks `phone:search`
+  once typing pauses (`web/src/search-once.ts`, not a live query) for threads
+  with the words in a message and archived ones past the newest 100, each put
+  in the section its own state gives (`placeFound`), and says so when it
+  couldn't ask; the filter beside it picks needs you, unread, shared, or one
   project or folder; and the arrow keys walk the rows. Folds, the sort and
   the width are kept in this browser's localStorage. Down the left edge
   is a rail, as on the Mac (`web/src/rail.tsx`): Threads, Scheduled and

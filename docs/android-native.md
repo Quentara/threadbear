@@ -234,8 +234,12 @@ for them to be built from source in the recipe.
    and pin tools; each mark's cut-out is uploaded fresh for every Send and
    let go if it fails, as the iPhone's.
 
-The inbox's search is always showing, and after a 300 ms pause asks Convex
-for archived threads past the newest 100 (`phone:search`). Rows swipe left
+The inbox's search is always showing. It matches titles, last replies, the
+librarian's search words and places in what the phone has, and after a 300 ms
+pause asks Convex once (`phone:search` with `everywhere`, from API 74) for
+threads with the words in a message, and archived ones past the newest 100.
+Each goes under the heading its own state gives (`ThreadSearch`); `ThreadAsk`
+asks, asks again when one moves, and says so when it couldn't. Rows swipe left
 to archive and right to hibernate (wake, a starred one that's asleep), and
 a long press has Star, Hibernate, Archive, Mark as read and Copy Thread ID.
 Archive and hibernate hide the row at once and wait for the runner

@@ -3,7 +3,8 @@
 // counts, a tick and the link to the Tasks page. A pretend client answers the
 // queries below and nothing else (the rest stay loading). ?dark=1 for the
 // dark look, ?refuse=1 to refuse a tick, ?few=1 for three tasks, ?off=1 for
-// no view ticked for the Inbox, ?quiet=1 for no threads in it. Dev only.
+// no view ticked for the Inbox, ?quiet=1 for no threads in it. Searching for
+// "dentist" finds a thread in each section by a message. Dev only.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ConvexProvider, type ConvexReactClient } from 'convex/react';
@@ -52,6 +53,14 @@ const threads = [
   thread('th4', 'Speed up the search', 1, { status: 'running', working: 'Reading the index code' }),
 ];
 
+// What phone:search finds for "dentist", a word in none of their rows but the last's.
+const said = [
+  threads.at(-1)!,
+  thread('s1', 'Friday', 60 * 24 * 9, { waitState: 'done' }),
+  thread('s2', 'Plan the week off', 60 * 30, { waitState: 'hibernating', snoozedUntil: new Date(Date.now() + 3 * 86_400_000).toISOString() }),
+  thread('s3', 'Wisdom tooth', 60 * 24 * 200, { waitState: 'archived', archivedAt: '2026-06-01T00:00:00Z', keywords: 'dentist' }),
+];
+
 const either = { any: [{ field: 'due', op: 'is', values: ['overdue', 'today'] }, { field: 'priority', op: 'is', values: ['urgent', 'high'] }] };
 const answers: Record<string, () => unknown> = {
   'phone:me': () => ({ id: 'fixture', apiVersion: 166 }),
@@ -59,6 +68,7 @@ const answers: Record<string, () => unknown> = {
   'phone:threadsSince': () => ({ rows: [], gone: [] }),
   'phone:counts': () => ({ hibernating: 0, den: 0 }),
   'phone:wakes': () => [],
+  'phone:threads': () => [],
   'phone:runners': () => [{ runnerId: 'mac', name: 'studio', lastSeenAt: Date.now(), main: true, taskWorkspace: true, taskBadges: [] }],
   'phone:projects': () => [{ runnerId: 'mac', id: 'p_app', title: 'Uploader' }, { runnerId: 'mac', id: 'p_site', title: 'Website' }],
   'phone:allTasks': () => tasks,
@@ -91,6 +101,11 @@ const client = {
     },
     journal: () => undefined,
   }),
+  query: async (query: FunctionReference<'query'>, args: { text?: string }) => {
+    await new Promise((r) => setTimeout(r, 400));
+    console.info(`asked ${getFunctionName(query)} ${JSON.stringify(args)}`);
+    return getFunctionName(query) === 'phone:search' && args.text === 'dentist' ? said : [];
+  },
   mutation: async (mutation: FunctionReference<'mutation'>, args: { taskId?: string; state?: TaskState }) => {
     await new Promise((r) => setTimeout(r, 600));
     if (getFunctionName(mutation) !== 'phone:setTaskState') return undefined;
@@ -101,6 +116,7 @@ const client = {
     return 2;
   },
   connectionState: () => ({ isWebSocketConnected: true }),
+  subscribeToConnectionState: () => () => {},
 } as unknown as ConvexReactClient;
 
 createRoot(document.getElementById('root')!).render(

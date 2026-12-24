@@ -709,9 +709,48 @@ A thread's backend row and its `threadIndex` row carry `keywords` from API
 archived ones past the den's newest 100, and after the title, keyword and
 preview matches, threads with the words in any of their `messages` rows
 (a search index on `text`, which the message caps keep to tens of MB). The
-phone keeps each thread the phone has in its own section, and puts the
-rest after its archived ones. An older phone sends no `everywhere` and gets
-what it did before.
+answer is up to 30 by name, as without it, then ones found only by a message:
+enough to make 30 in all, and always room for ten, so up to 40 (since 25 Dec
+2026; before, 30 that matched by name meant no message was searched). A thread
+that matches by name, one past the 30 included, takes only places the others
+leave, before the other names past the 30. The 30 by name are the best of every
+list, not the archived 30 a search without `everywhere` gives, so when more than 30 match by name some old archived
+ones are left out: more words find them. Accents count in Convex's search
+("cafe" doesn't find "Café"), though not in the threads an app has loaded.
+Messages are read best match first until there are threads enough, 200 rows or
+500,000 characters at most, so a long thread full of the word is mostly read
+past. Convex's search can't be told to leave threads out, so when the best 200
+are all in threads that match by name, none is found only by a message. A search
+that finds something reads about 45 to 135 rows, measured in the tests'
+in-memory Convex on 5,000 made-up threads with 835,000 messages.
+
+The iPhone, the website and Android send `everywhere`, once typing pauses (300
+ms, the website 250), one call for each search, never a live query: any message
+written anywhere would run that again. An answer to words since changed is
+dropped. All three match the librarian's words in the threads they have, and
+draw a thread they have from their own row. One they don't have goes in the
+section its own state gives on the website and Android; the iPhone puts it
+after its archived ones. An app that sends no `everywhere` gets archived
+threads by name, as before.
+
+The answer has a thread as it was when asked, so on the website and Android
+its row is used only while none of the lists has the thread. When a found
+thread leaves the lists, or a move made on that phone (archive, hibernate, wake,
+unarchive) is done, the row is hidden and the same words are asked once more:
+the new answer says where the thread is now, or leaves it out if it was
+deleted. Changes together make one question, no sooner than two seconds after
+the last, with the rest of the results on screen meanwhile. A move on its way
+wins over an answer from before it. The runner says a move is done up to two
+seconds before the thread's row reaches Convex, so an answer that doesn't show
+it yet is asked again, twice at most, and then believed. The website uses the
+open thread's own row in place of the answer's (`SearchOnce` in
+`web/src/search-once.ts`, `ThreadAsk` in Android's kit).
+
+After two seconds with no connection both show what matches among the loaded
+threads and "Offline, so older messages weren't searched", and ask once it's back. After an
+error or ten seconds with no answer it's "Couldn't search older messages"; a
+late answer still counts. Without a list that has it, a found thread that moves
+elsewhere stays where the answer had it until the words are asked again.
 
 ## Asking for a thread
 

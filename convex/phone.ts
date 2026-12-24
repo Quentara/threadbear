@@ -356,14 +356,65 @@ export const threadsSince = query({
 // ones. Convex's full-text search matches whole words, the last one as a
 // prefix, so "sett" finds "settings". Titles first, then the librarian's
 // search words (API 74), then the last reply.
-// `everywhere` (API 74, a newer phone, which puts each in its own section):
-// threads in any list, and a word said in any message of a thread, after
-// those, so "dentist" finds the thread where the agent searched the email
-// for one. Without it, archived threads as before.
+// `everywhere` (API 74, a newer phone and the website, which put each in its
+// own section): threads in any list, and a word said in any message of a
+// thread, after those, so "dentist" finds the thread where the agent searched
+// the email for one. The thirty by name are then the best of every list, so with
+// more than thirty some old archived ones give way to threads in other lists.
+// Without it, archived threads as before.
 const SEARCH_LIMIT = 30;
-// Messages read for `everywhere`: a long thread can fill this alone, so more
-// than SEARCH_LIMIT, while each is a whole row of up to 12 KB.
-const SEARCH_MESSAGES = 60;
+// Places past those for threads found only by a message, when the names fill
+// them: thirty that matched by name meant messages weren't searched at all.
+const SEARCH_SAID = 10;
+// The most read of the messages for `everywhere`. They come best match first
+// and it stops once it has threads enough, so one long thread full of the word
+// is read past. Threads already found by name can still use it all up, as a
+// search index can only be told which threads to look in, not which to leave
+// out. Each is a whole row of up to 12 KB, so its text counts too.
+const SEARCH_MESSAGES = 200;
+const SEARCH_MESSAGE_CHARS = 500_000;
+
+// Whether a thread's name, search words or last reply has every one of these
+// words, the last as a prefix: one found by name, had there been room. Accents count,
+// as they do in Convex's search (its analyzer only lowercases).
+function namedFor(words: string): (t: Doc<'threads'>) => boolean {
+  const split = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const asked = split(words);
+  const start = asked.pop();
+  return (t) => {
+    const has = new Set(split(`${t.title} ${t.keywords ?? ''} ${t.preview}`));
+    return start !== undefined && asked.every((w) => has.has(w)) && [...has].some((w) => w.startsWith(start));
+  };
+}
+
+// The threads with these words in a message, best match first, each with the
+// message that matched best: `want` of them, none that's in `has`. Those with
+// the words in their name too only get the places the others leave.
+async function threadsSaying(ctx: QueryCtx, words: string, want: number, has: ReadonlySet<string>): Promise<{ thread: Doc<'threads'>; message: Doc<'messages'> }[]> {
+  const out: { thread: Doc<'threads'>; message: Doc<'messages'> }[] = [];
+  const spare: typeof out = [];
+  const seen = new Set(has);
+  const named = namedFor(words);
+  let read = 0;
+  let chars = 0;
+  for await (const message of ctx.db.query('messages').withSearchIndex('search_text', (q) => q.search('text', words))) {
+    read++;
+    chars += message.text.length;
+    // Not a login's note (API 78): the phone doesn't show those, so a
+    // thread found by one would have nothing in it to match.
+    if (message.role !== 'note' && !seen.has(message.threadId)) {
+      seen.add(message.threadId);
+      const thread = await ctx.db
+        .query('threads')
+        .withIndex('by_threadId', (q) => q.eq('threadId', message.threadId))
+        .first();
+      if (thread) (named(thread) ? spare : out).push({ thread, message });
+    }
+    if (out.length >= want || read >= SEARCH_MESSAGES || chars >= SEARCH_MESSAGE_CHARS) break;
+  }
+  return [...out, ...spare].slice(0, want);
+}
+
 export const search = query({
   args: { token: v.string(), text: v.string(), everywhere: v.optional(v.boolean()) },
   returns: v.array(row),
@@ -377,33 +428,16 @@ export const search = query({
         .query('threads')
         .withSearchIndex(index, (q) => (everywhere ? q.search(field, words) : q.search(field, words).eq('view', 'den')))
         .take(SEARCH_LIMIT);
-    const found = [...(await byField('search_title', 'title')), ...(await byField('search_keywords', 'keywords')), ...(await byField('search_preview', 'preview'))];
-    const seen = new Set<string>();
-    const out = [];
-    for (const t of found) {
-      if (seen.has(t.threadId) || out.length >= SEARCH_LIMIT) continue;
-      seen.add(t.threadId);
-      out.push(await stripThread(t, owners));
+    const byName = new Map<string, Doc<'threads'>>();
+    for (const t of [...(await byField('search_title', 'title')), ...(await byField('search_keywords', 'keywords')), ...(await byField('search_preview', 'preview'))]) {
+      if (!byName.has(t.threadId)) byName.set(t.threadId, t);
     }
-    if (everywhere && out.length < SEARCH_LIMIT) {
-      const said = await ctx.db
-        .query('messages')
-        .withSearchIndex('search_text', (q) => q.search('text', words))
-        .take(SEARCH_MESSAGES);
-      for (const m of said) {
-        // Not a login's note (API 78): the phone doesn't show those, so a
-        // thread found by one would have nothing in it to match.
-        if (m.role === 'note') continue;
-        if (seen.has(m.threadId) || out.length >= SEARCH_LIMIT) continue;
-        seen.add(m.threadId);
-        const t = await ctx.db
-          .query('threads')
-          .withIndex('by_threadId', (q) => q.eq('threadId', m.threadId))
-          .first();
-        if (t) out.push(await stripThread(t, owners));
-      }
-    }
-    return out;
+    const named = [...byName.values()].slice(0, SEARCH_LIMIT);
+    if (!everywhere) return Promise.all(named.map((t) => stripThread(t, owners)));
+    // None of these, those past the thirty included: they'd take the places of the rest.
+    const said = await threadsSaying(ctx, words, Math.max(SEARCH_SAID, SEARCH_LIMIT - named.length), new Set(byName.keys()));
+    const rest = [...byName.values()].slice(SEARCH_LIMIT, SEARCH_LIMIT + SEARCH_SAID - said.length);
+    return Promise.all([...named, ...said.map((s) => s.thread), ...rest].map((t) => stripThread(t, owners)));
   },
 });
 
