@@ -78,9 +78,12 @@ Built 28 Oct 2026 (thread 66935d23).
   rail adds **Tasks** at `/tasks`. It lists that runner's work as the Mac's
   Tasks page does (`web/src/task-view.ts`, a port of
   `desktop/core/src/task_view.rs`): newest added first, done and dropped
-  hidden, subtasks folded under their parent with a count. Three menus
-  beside the add box sort it, group it and pick what shows, kept in the
-  browser's storage. Filter by project or tag, save a task
+  hidden, subtasks folded under their parent with a count. It's the Mac's
+  table (`web/src/task-table.ts`, `task-table-view.tsx`): a click on a heading
+  sorts by it, another turns that round, and the columns that don't fit go,
+  least missed first. With under 560 pixels for it, it's a list with a Sort
+  menu instead. Menus beside the add box group it and pick what shows. All of
+  it is kept in the browser's storage. Filter by project or tag, save a task
   to Backlog with optional projects and tags, or select a row for its
   history and comments. These go directly to Convex even if the runner
   is asleep. Saving or commenting leaves threads alone.

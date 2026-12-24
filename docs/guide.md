@@ -1976,8 +1976,7 @@ asks you about those. **Table**, **Columns** and **Calendar** lay the
 tasks out as the table, a board with a column for each status under its
 group, or a calendar (grouping is the table's own, and the other two
 have a **Sort** menu in place of the headings). A sort only the headings
-offer, such as by tag, shows on the website and phones as the nearest
-one they have. The calendar shows a month, Monday first, each task on
+offer, such as by tag, shows on the phones as the nearest one they have. The calendar shows a month, Monday first, each task on
 the day it's due, subtasks included: red once it's late, struck through
 once done. Use the arrows to change month and Today to come back. A day
 with more than four tasks shows three and **+N more**, which lists the
@@ -2151,8 +2150,10 @@ Short-lived suggestions disappear after 30 minutes and others after a week.
 With a connected runner, tap **Tasks** at the bottom of the iPhone Inbox
 or choose **Tasks** on the signed-in website. With an internet connection you can save,
 change or comment on a task there even while the Mac sleeps. Both show the same list as the
-Mac, newest added first, with the same sort, group and show choices (the
-iPhone keeps them in the filter menu at the top right). Each remembers its own.
+Mac, newest added first, with the same group and show choices (the
+iPhone keeps them in the filter menu at the top right). On the website it's
+the Mac's table: click a heading to sort by it, and again to turn that round.
+In a narrow window it's a list, with a **Sort** menu. Each remembers its own.
 
 On the iPhone, Tasks is a page of its own. The chips under its title are the
 Mac's views, each with its count of open tasks: **All**, **Needs you**,

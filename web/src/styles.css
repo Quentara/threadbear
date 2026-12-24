@@ -1195,7 +1195,7 @@ a.lab-review-head:hover { color: var(--muted); }
 .workspace header, .capture-task > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .workspace-list > header .muted, .task-history header .muted { margin-right: auto; }
 .workspace-list > header input { width: clamp(110px, 15vw, 230px); }
-.workspace input, .workspace select, .workspace textarea, .workspace button:not(.task-tick, .task-body, .task-group-head, .clear, .menu-choice, .day-cal-day, .day-cal-turn, .task-fold button, .task-quiet, .task-more, .btn, .view-chip-part, .view-joiner, .view-add, .view-edit, .view-undo, .view-title, .view-icon, .view-tool, .view-link, .view-example, .librarian-task, .librarian-send) { border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; padding: 6px 9px; border-radius: 7px; }
+.workspace input, .workspace select, .workspace textarea, .workspace button:not(.task-tick, .task-body, .task-group-head, .task-heading, .clear, .menu-choice, .day-cal-day, .day-cal-turn, .task-fold button, .task-quiet, .task-more, .btn, .view-chip-part, .view-joiner, .view-add, .view-edit, .view-undo, .view-title, .view-icon, .view-tool, .view-link, .view-example, .librarian-task, .librarian-send) { border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; padding: 6px 9px; border-radius: 7px; }
 .workspace select { max-width: 45%; }
 .workspace button:not(:disabled, .btn.primary, .menu-choice, .day-cal-day):hover { color: var(--link); }
 .workspace button.save-task:not(:disabled), .workspace button[aria-pressed=true] { color: var(--link); background: var(--accent-soft); border-color: transparent; }
@@ -1301,6 +1301,35 @@ a.lab-review-head:hover { color: var(--muted); }
   .workspace .task-title { white-space: normal; }
   .workspace .task-owner { display: none; }
 }
+
+/* The table (task-table-view.tsx): after the narrow list's rules above, as a
+   window that narrow can still have room for it. */
+.task-headings { position: sticky; top: -1px; z-index: 1; display: flex; align-items: center; gap: 10px; height: 31px; padding: 0 6px; background: var(--bg); }
+.task-cell { flex: none; min-width: 0; display: flex; align-items: center; overflow: hidden; white-space: nowrap; font-size: 12.5px; color: var(--muted); }
+.task-cell.title { flex: 1; gap: 9px; color: var(--text); }
+.task-headings .task-cell { overflow: visible; }
+.task-heading { display: inline-flex; align-items: center; gap: 3px; height: 23px; margin: 0 -6px; padding: 0 6px; border: 0; border-radius: 5px; background: none; color: var(--muted); font: inherit; }
+.workspace button.task-heading:hover { background: var(--hover); color: var(--text); }
+.task-heading.on { color: var(--text); font-weight: 600; }
+.task-arrow { font-size: 11px; opacity: 0; }
+.task-heading:hover .task-arrow, .task-heading:focus-visible .task-arrow { opacity: 1; }
+.task-heading.on .task-arrow { color: var(--accent); opacity: 1; }
+.workspace .task-table .task-body { flex-wrap: nowrap; gap: 10px; min-height: 42px; padding: 0; }
+.workspace .task-table .task-title { flex: 0 1 auto; white-space: nowrap; }
+.task-table .task-group-head { padding-top: 13px; }
+.task-cell-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.task-done-of { flex: none; font-size: 12px; color: var(--muted); }
+.task-cell .today { color: var(--orange); }
+.task-cell .late { color: var(--removed-text); }
+.task-priority { flex: none; display: inline-flex; align-items: flex-end; gap: 2px; width: 13px; height: 13px; }
+.task-priority i { width: 3px; border-radius: 1px; background: var(--text); opacity: 0.2; }
+.task-priority i.on { opacity: 0.82; }
+.task-priority i:nth-child(1) { height: 5px; }
+.task-priority i:nth-child(2) { height: 9px; }
+.task-priority i:nth-child(3) { height: 13px; }
+.task-priority.urgent { justify-content: center; align-items: center; border-radius: 3px; background: var(--red); color: #fff; font-size: 11px; font-weight: 700; }
+.task-tags { min-width: 0; display: flex; align-items: center; gap: 5px; font-size: 12px; }
+.task-tags .task-tag { min-width: 0; max-width: 84px; padding: 0 7px; border: 1px solid var(--line); border-radius: 9px; line-height: 17px; overflow: hidden; text-overflow: ellipsis; }
 
 /* A saved view's top (view-top.tsx), as the Mac's compact top: name, ⋯,
    counts and the named tools, then the chips, ＋, Edit and Undo. */
