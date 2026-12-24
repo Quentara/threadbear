@@ -724,6 +724,19 @@ are all in threads that match by name, none is found only by a message. A search
 that finds something reads about 45 to 135 rows, measured in the tests'
 in-memory Convex on 5,000 made-up threads with 835,000 messages.
 
+From API 185 `phone:search` also takes `why: true` with `everywhere`, and gives
+`hit` on each thread whose words are in a message it read:
+`{ seq, line, who?, at }`. `seq` is the message's number, the best match in that
+thread, and `at` when it was written. `line` is one line of it as plain text, up
+to about 200 characters, enough for two rows: an app with room for one cuts
+it. It starts about 36 characters before the first matching word (the
+first place with the most of them, when several were typed), with "…" where it's
+cut and no character split. `who` is `you`, `agent` (another thread's agent too)
+or `tool`, and is left out for a schedule's message and Threadbear's own. A
+thread found by name has a `hit` only when its message was among those read
+anyway, so its lack says nothing. Without `why` the answer is as before. No app
+sends it yet.
+
 The iPhone, the website and Android send `everywhere`, once typing pauses (300
 ms, the website 250), one call for each search, never a live query: any message
 written anywhere would run that again. An answer to words since changed is

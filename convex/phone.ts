@@ -14,6 +14,7 @@ import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredMod
 import { API_VERSION } from './version';
 import { carryOnArg } from './relay';
 import { pushOff } from './pushHealth';
+import { searchLine, whoSaid } from './searchLine';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
 import { commandStorageIds, countTasks, listTaskActivity, recordPhoneActivity, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, keptTaskUsage, MAX_FILES_PER_COMMAND, readEventBody, storedTask, takeBounded, taskRow, TASK_READ_BYTES, taskUsage } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
@@ -52,6 +53,7 @@ const WAITING_BYTES_PER_RUNNER = 8 * 1024 * 1024;
 const WAITING_LIMIT = 50;
 
 const row = v.object({ ...threadFields, view: v.union(...views.map((x) => v.literal(x))) });
+const foundRow = row.extend({ hit: v.optional(v.object({ seq: v.number(), line: v.string(), who: v.optional(v.union(v.literal('you'), v.literal('agent'), v.literal('tool'))), at: v.string() })) });
 const message = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant')), text: v.string(), origin: v.optional(v.string()), at: v.string() });
 const pageMessage = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant'), v.literal('tool'), v.literal('note')), text: v.string(), origin: v.optional(v.string()), toolKind: v.optional(v.string()), summary: v.optional(v.boolean()), plan: v.optional(v.boolean()), planDecision: v.optional(v.union(v.literal('go'), v.literal('revise'))), turn: v.optional(v.string()), wokeBy: v.optional(v.array(v.object({ kind: v.string(), description: v.string() }))), buttons: v.optional(v.array(messageButton)), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), wakeReason: v.optional(v.string()), noteCard: v.optional(noteCard), startedThreadId: v.optional(v.string()), reply: v.optional(mailReply), at: v.string() });
 // phone:thread's newest text messages for an old phone, and how far back it
@@ -362,6 +364,10 @@ export const threadsSince = query({
 // the email for one. The thirty by name are then the best of every list, so with
 // more than thirty some old archived ones give way to threads in other lists.
 // Without it, archived threads as before.
+// `why` (API 185, with `everywhere`): `hit` on each thread the messages read
+// had the words in: which message, a line of it, who said it and when. One
+// found by name has it too when its message was among those read, none being
+// read for it.
 const SEARCH_LIMIT = 30;
 // Places past those for threads found only by a message, when the names fill
 // them: thirty that matched by name meant messages weren't searched at all.
@@ -387,12 +393,13 @@ function namedFor(words: string): (t: Doc<'threads'>) => boolean {
   };
 }
 
-// The threads with these words in a message, best match first, each with the
-// message that matched best: `want` of them, none that's in `has`. Those with
-// the words in their name too only get the places the others leave.
-async function threadsSaying(ctx: QueryCtx, words: string, want: number, has: ReadonlySet<string>): Promise<{ thread: Doc<'threads'>; message: Doc<'messages'> }[]> {
-  const out: { thread: Doc<'threads'>; message: Doc<'messages'> }[] = [];
+// The threads with these words in a message, best match first: `want` of them, none that's in `has`. Those with
+// the words in their name too only get the places the others leave. `best`:
+// that message for every thread met on the way, those in `has` too.
+async function threadsSaying(ctx: QueryCtx, words: string, want: number, has: ReadonlySet<string>): Promise<{ threads: Doc<'threads'>[]; best: Map<string, Doc<'messages'>> }> {
+  const out: Doc<'threads'>[] = [];
   const spare: typeof out = [];
+  const best = new Map<string, Doc<'messages'>>();
   const seen = new Set(has);
   const named = namedFor(words);
   let read = 0;
@@ -402,23 +409,24 @@ async function threadsSaying(ctx: QueryCtx, words: string, want: number, has: Re
     chars += message.text.length;
     // Not a login's note (API 78): the phone doesn't show those, so a
     // thread found by one would have nothing in it to match.
+    if (message.role !== 'note' && !best.has(message.threadId)) best.set(message.threadId, message);
     if (message.role !== 'note' && !seen.has(message.threadId)) {
       seen.add(message.threadId);
       const thread = await ctx.db
         .query('threads')
         .withIndex('by_threadId', (q) => q.eq('threadId', message.threadId))
         .first();
-      if (thread) (named(thread) ? spare : out).push({ thread, message });
+      if (thread) (named(thread) ? spare : out).push(thread);
     }
     if (out.length >= want || read >= SEARCH_MESSAGES || chars >= SEARCH_MESSAGE_CHARS) break;
   }
-  return [...out, ...spare].slice(0, want);
+  return { threads: [...out, ...spare].slice(0, want), best };
 }
 
 export const search = query({
-  args: { token: v.string(), text: v.string(), everywhere: v.optional(v.boolean()) },
-  returns: v.array(row),
-  handler: async (ctx, { token, text, everywhere }) => {
+  args: { token: v.string(), text: v.string(), everywhere: v.optional(v.boolean()), why: v.optional(v.boolean()) },
+  returns: v.array(foundRow),
+  handler: async (ctx, { token, text, everywhere, why }) => {
     await checkPhoneToken(ctx, token);
     const owners = projectOwners(ctx);
     const words = text.trim();
@@ -435,9 +443,15 @@ export const search = query({
     const named = [...byName.values()].slice(0, SEARCH_LIMIT);
     if (!everywhere) return Promise.all(named.map((t) => stripThread(t, owners)));
     // None of these, those past the thirty included: they'd take the places of the rest.
-    const said = await threadsSaying(ctx, words, Math.max(SEARCH_SAID, SEARCH_LIMIT - named.length), new Set(byName.keys()));
+    const { threads: said, best } = await threadsSaying(ctx, words, Math.max(SEARCH_SAID, SEARCH_LIMIT - named.length), new Set(byName.keys()));
     const rest = [...byName.values()].slice(SEARCH_LIMIT, SEARCH_LIMIT + SEARCH_SAID - said.length);
-    return Promise.all([...named, ...said.map((s) => s.thread), ...rest].map((t) => stripThread(t, owners)));
+    return Promise.all(
+      [...named, ...said, ...rest].map(async (t) => {
+        const m = why ? best.get(t.threadId) : undefined;
+        const who = m && whoSaid(m);
+        return { ...(await stripThread(t, owners)), ...(m ? { hit: { seq: m.seq, line: searchLine(m.text, words), ...(who ? { who } : {}), at: m.at } } : {}) };
+      }),
+    );
   },
 });
 

@@ -73,6 +73,7 @@ import type * as requestStates from "../requestStates.js";
 import type * as reviewResult from "../reviewResult.js";
 import type * as runnerAccess from "../runnerAccess.js";
 import type * as sealing from "../sealing.js";
+import type * as searchLine from "../searchLine.js";
 import type * as share from "../share.js";
 import type * as shareCard from "../shareCard.js";
 import type * as shareRekey from "../shareRekey.js";
@@ -159,6 +160,7 @@ declare const fullApi: ApiFromModules<{
   reviewResult: typeof reviewResult;
   runnerAccess: typeof runnerAccess;
   sealing: typeof sealing;
+  searchLine: typeof searchLine;
   share: typeof share;
   shareCard: typeof shareCard;
   shareRekey: typeof shareRekey;

@@ -957,4 +957,8 @@
 // 184: archive:liveSegments takes `newest`: of more than it gives at once,
 //    the newest rather than the oldest, and says so in its answer. A runner
 //    asks for it only of 184 or later.
-export const API_VERSION = 184;
+// 185: phone:search takes `why`, with `everywhere`: a thread with the words in
+//    a message comes with `hit`, the message's seq, a line of it, who said it
+//    and when (docs/protocol/threads.md, "Search"). Without it the answer is as
+//    before. An app sends it only to 185 or later.
+export const API_VERSION = 185;

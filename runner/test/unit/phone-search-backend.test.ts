@@ -3,13 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { call, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
+import { searchLine } from '../../../convex/searchLine.ts';
 
 const TOKEN = 'phone-token';
 const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
 const phone = load('phone');
 
 type View = 'inbox' | 'hibernating' | 'den';
-type Said = { text: string; role?: 'user' | 'assistant' | 'tool' | 'note' };
+type Said = { text: string; role?: 'user' | 'assistant' | 'tool' | 'note'; origin?: string };
 
 async function setup() {
   const b = memoryBackend();
@@ -20,7 +21,9 @@ async function setup() {
   };
   const search = async (text: string, everywhere = true) =>
     ((await call(b.ctx, phone.search, { token: TOKEN, text, ...(everywhere ? { everywhere } : {}) })) as { threadId: string; view: string }[]).map((t) => t.threadId);
-  return { b, thread, search };
+  type Hit = { seq: number; line: string; who?: string; at: string };
+  const why = async (text: string) => (await call(b.ctx, phone.search, { token: TOKEN, text, everywhere: true, why: true })) as { threadId: string; hit?: Hit }[];
+  return { b, thread, search, why };
 }
 const filler = 'and then some more was said about something else entirely';
 
@@ -102,4 +105,68 @@ test('an older app, which sends no `everywhere`: archived threads by name, and n
   assert.equal(found.length, 30);
   assert.ok(found.every((id) => id.startsWith('named')));
   assert.deepEqual(await search('rang', false), []);
+});
+
+test('`why`: which message, a line of it, who said it and when, for no more reads', async () => {
+  const { b, thread, search, why } = await setup();
+  await thread('you', {}, [{ text: filler }, { text: 'Ring the **dentist** about [Friday](https://example.com/x)', role: 'user' }]);
+  await thread('agent', {}, [{ text: `The dentist, ${filler}` }]);
+  await thread('tool', {}, [{ text: 'Search "dentist"', role: 'tool' }]);
+  await thread('other', {}, [{ text: '[Sent by the agent in the thread "Teeth" (abc)]\n\nThe dentist rang', role: 'user' }]);
+  await thread('scheduled', {}, [{ text: '[Scheduled: Teeth]\n\nCheck the dentist rang', role: 'user', origin: 'schedule' }]);
+  await thread('named', { title: 'Dentist' }, [{ text: 'dentist at nine', role: 'user', origin: 'phone' }]);
+  await thread('nameOnly', { title: 'Dentist bill' });
+  b.resetReads();
+  const plain = await search('dentist');
+  const reads = b.reads();
+  b.resetReads();
+  const rows = await why('dentist');
+  assert.equal(b.reads(), reads);
+  assert.deepEqual(rows.map((r) => r.threadId), plain);
+  const at = '2026-12-01T00:00:00.000Z';
+  const hits = Object.fromEntries(rows.map((r) => [r.threadId, r.hit]));
+  assert.deepEqual(hits, {
+    you: { seq: 2, line: 'Ring the dentist about Friday', who: 'you', at },
+    agent: { seq: 1, line: `The dentist, ${filler}`, who: 'agent', at },
+    tool: { seq: 1, line: 'Search "dentist"', who: 'tool', at },
+    other: { seq: 1, line: 'The dentist rang', who: 'agent', at },
+    scheduled: { seq: 1, line: 'Check the dentist rang', at },
+    named: { seq: 1, line: 'dentist at nine', who: 'you', at },
+    nameOnly: undefined,
+  });
+  const before = (await call(b.ctx, phone.search, { token: TOKEN, text: 'dentist', everywhere: true })) as object[];
+  assert.ok(before.every((r) => !('hit' in r)), 'an app that does not ask gets what it did');
+});
+
+test("a search's line: about two rows, the word near its start, cut between words and never in a character", () => {
+  const long = 'lorem ipsum dolor sit amet '.repeat(20);
+  const line = searchLine(`${long}the walnut boards ${long}`, 'walnut');
+  assert.match(line, /^….{20,60}the walnut boards .*[a-z]…$/);
+  assert.ok(line.length <= 202 && line.length > 170, `${line.length}`);
+  assert.equal(searchLine('- one\n- two *walnut*\n```sh\nrun it\n```', 'walnut'), 'one two *walnut* run it');
+  // The last word is a prefix, the others whole.
+  assert.match(searchLine(`${long}dentistry ${long}dentist rang`, 'dentist ran'), /[^y] dentist rang$/);
+  assert.match(searchLine(`the ${long}the walnut`, 'the walnut'), /the walnut$/, 'where the most of the words are');
+  // Only in a link's address.
+  assert.equal(searchLine('see [it](https://example.com/walnut)', 'walnut'), 'see [it](https://example.com/walnut)');
+  // An address with brackets in it.
+  assert.equal(searchLine('see [walnut](https://example.com/Walnut_(tree)#uses) and (oak)', 'walnut'), 'see walnut and (oak)');
+  // No spaces to cut at.
+  for (const c of ['😀', '👩‍👩‍👧', '👍🏽', '🇬🇧', '🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}', 'e\u0301', '木']) {
+    for (let pad = 0; pad < 12; pad++) {
+      const cut = searchLine(`${'x'.repeat(pad)}${c.repeat(150)} walnut ${c.repeat(300)}`, 'walnut').replaceAll('…', '').replace(' walnut ', '').replace(/^x+/, '');
+      assert.equal(cut.replaceAll(c, ''), '', `${c} after ${pad}`);
+    }
+  }
+});
+
+test("a search's line takes no longer for a message of nothing but blank lines or brackets", () => {
+  for (const c of ['\n', '\r', '\u2028', ' ', ' \n', '[', '[a](', '[a](b(', '[a](b(c)', '[a](b)(', '![', '```\n', '#', '- ', '**', '🇬🇧', 'a ']) {
+    const message = `${c.repeat(Math.ceil(12_000 / c.length))} walnut`;
+    const from = performance.now();
+    assert.match(searchLine(message, 'walnut'), /walnut/);
+    const ms = performance.now() - from;
+    // It took 360 ms for blank lines.
+    assert.ok(ms < 60, `${JSON.stringify(c)}: ${Math.round(ms)} ms`);
+  }
 });

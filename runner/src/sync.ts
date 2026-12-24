@@ -282,7 +282,7 @@ const SPEND_LIMIT_API_VERSION = 139;
 // (ARCHIVE_KEYED_SEARCH_API_VERSION).
 // API 183: the heartbeat's `threadSearch` (THREAD_SEARCH_API_VERSION).
 // API 184: archive:liveSegments' `newest` (ARCHIVE_NEWEST_API_VERSION).
-export const BACKEND_API_VERSION = 184;
+export const BACKEND_API_VERSION = 185;
 // An index segment's part (up to 8 MiB) is given the time it takes at a
 // slow uplink (1 Mbit/s: a phone hotspot, hotel wifi), never less than any
 // other POST: at 15 s a part needs 4.5 Mbit/s, so a slower link could never
