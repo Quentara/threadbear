@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpDir } from '../helpers/tmp.ts';
 import { formatArchiveSearch, type IndexState } from '../../src/archive-search.ts';
 import type { IndexStatus } from '../../src/archive-progress.ts';
@@ -317,7 +318,8 @@ test("sharing switched off: Convex is told till it answers, over a restart, so n
     assert.ok((await c.cs.live()).segments.length > 0, 'what it sent stays there');
     c.sw.share = true;
     await c.uploaded(A);
-    await until(async () => (await c.find('evening')).length > 0, 'what was missed is put');
+    // The hour may have gone up before that text did (a slow computer): it goes again once it's been quiet.
+    await until(async () => (await c.pass(5 * MIN), (await c.find('evening')).length > 0), 'what was missed is put');
     await until(async () => (await c.s.uploadNow(), !c.cs.row()!.off), 'and shared again');
   }));
 
@@ -343,6 +345,76 @@ test('what was taken out while nothing was shared is out of Convex before a word
     c.sw.share = true;
     await until(async () => (await c.s.uploadNow(), before !== undefined), 'said again');
     assert.equal(before, 1);
+  }));
+
+// As a slow computer may have it, every time. `lost`: posted to a worker that stopped before it came to it.
+for (const where of ['heard, not sent on', 'nowhere heard of', 'sent and lost', 'its folder not read'] as const)
+  test(`a cut made while nothing was shared, ${where}, is out of Convex before a word of sharing again, and doesn't hold that up`, () =>
+    using({ tickMs: 20 }, async (c) => {
+      await c.say(A, 'morning');
+      await c.say(A, 'mistaken');
+      await until(() => c.reports.some((r) => r.report), 'said');
+      c.sw.share = false;
+      await until(() => c.s.status()!.unshared === 'off', 'told');
+      const s = c.s as unknown as { flush: () => Promise<void>; index: { post: (m: { kind: string }) => void } };
+      const post = s.index.post.bind(s.index);
+      // The index never hears of it by itself.
+      if (where === 'sent and lost') s.index.post = (m) => void (m.kind === 'update' || post(m));
+      else if (where === 'its folder not read') c.known.now.folderRead = () => false;
+      else s.flush = () => Promise.resolve();
+      cutTo(c, A, 3, 4);
+      if (where !== 'nowhere heard of') heard(c, A);
+      if (where === 'sent and lost') await flushed(c);
+      const drops = () => c.be.calls.filter((x) => x.startsWith('dropText')).length;
+      const was = drops();
+      let before: number | undefined;
+      const deps = (c.s as unknown as { deps: { text: { backend: () => ArchiveTextBackend } } }).deps;
+      const { backend } = deps.text;
+      deps.text.backend = () => ({ ...backend(), report: async (r, taken, after) => {
+        if (r) before ??= drops() - was;
+        return backend().report!(r, taken, after);
+      } });
+      c.sw.share = true;
+      await until(async () => (await c.s.uploadNow(), before !== undefined), 'said again');
+      assert.equal(before, 1);
+    }));
+
+test('a cut the index fails to take out as it is shared again: not a word of sharing till it can, none of it sent, and said once', () =>
+  using({ tickMs: 20 }, async (c) => {
+    await c.say(A, 'morning');
+    await c.say(A, 'mistaken');
+    await until(() => c.reports.some((r) => r.report), 'said');
+    c.sw.share = false;
+    await until(() => c.s.status()!.unshared === 'off', 'told');
+    // A build says it each time it tries.
+    c.s.scheduleNow = () => Promise.resolve();
+    await (c.s as unknown as { scheduled?: Promise<unknown> }).scheduled;
+    // None of B was ever sent.
+    c.threads[B]!.add(c.now(), user('mislaid'), turnEnd);
+    await c.s.range(B, { fromSeq: 1 });
+    const db = new DatabaseSync(path.join(c.home, 'archive-search', 'index.db'));
+    try {
+      db.exec("PRAGMA busy_timeout = 5000; CREATE TRIGGER stuck BEFORE DELETE ON rows BEGIN SELECT RAISE(ABORT, 'stuck'); END; CREATE TRIGGER stuck2 BEFORE INSERT ON dirt_hour BEGIN SELECT RAISE(ABORT, 'stuck'); END");
+      (c.s as unknown as { flush: () => Promise<void> }).flush = () => Promise.resolve();
+      cutTo(c, A, 3, 4);
+      cutTo(c, B, 1, 2);
+      const n = c.reports.length;
+      const looks = () => c.kinds.filter((k) => k === 'uploadState').length;
+      const drops = c.be.calls.filter((x) => x.startsWith('dropText')).length;
+      c.sw.share = true;
+      await until(async () => (await c.s.uploadNow(), c.s.status()!.unclean?.drops?.length === 2), 'known to be left');
+      const from = looks();
+      await until(async () => (await c.s.uploadNow(), looks() > from + 10), 'looked at');
+      assert.equal(c.be.stored.get(B), undefined);
+      assert.deepEqual(c.reports.slice(n).filter((r) => r.report), []);
+      assert.equal(c.be.calls.filter((x) => x.startsWith('dropText')).length, drops);
+      assert.equal(c.said.filter((x) => x.includes('taking what was cut out')).length, 2, 'once for each');
+      db.exec('DROP TRIGGER stuck; DROP TRIGGER stuck2');
+      await until(async () => (await c.s.uploadNow(), c.reports.slice(n).some((r) => r.report)), 'said again');
+      assert.equal(c.be.calls.filter((x) => x.startsWith('dropText')).length, drops + 1);
+    } finally {
+      db.close();
+    }
   }));
 
 test('switched on and off again while Convex is being told it is off: told once more', () =>

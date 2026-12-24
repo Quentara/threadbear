@@ -65,7 +65,7 @@ export type ArchiveRequest = { id: number } & (
   | { kind: 'changed'; since: number }
   | { kind: 'range'; threadId: string; fromSeq: number; toSeq: number; maxChars: number; charOffset: number }
   | { kind: 'status' }
-  | { kind: 'uploadState'; upTo?: number }
+  | { kind: 'uploadState'; upTo?: number; cuts?: { id: string; cuts: Cut[] }[] }
   | { kind: 'findNamed'; after: number }
   | { kind: 'takeNamed'; most: number; not: string[] }
   | { kind: 'refusal'; threadId: string; refusal?: Refusal }
@@ -636,7 +636,11 @@ export class ArchiveSearch implements ArchiveToolControl {
           state: async () => {
             const { turns, freshValues, sureOf } = this;
             this.sendValuesNow();
-            const { newest, ...s } = await this.index.call<Awaited<ReturnType<TextSource['state']>> & { newest: number }>({ kind: 'uploadState', ...(sureOf !== undefined ? { upTo: sureOf } : {}) }, 30_000);
+            // Before a word of sharing, every cut as it is now goes with the
+            // question, whatever the index was sent: a flush may be still to
+            // come, or lost with a worker that stopped.
+            const cuts = this.note.held() ? this.all().flatMap((t) => ((cuts) => (cuts.length ? [{ id: t.id, cuts }] : []))(cutsOf(t))) : undefined;
+            const { newest, ...s } = await this.index.call<Awaited<ReturnType<TextSource['state']>> & { newest: number }>({ kind: 'uploadState', ...(sureOf !== undefined ? { upTo: sureOf } : {}), ...(cuts ? { cuts } : {}) }, 30_000);
             // Not while a start waits for values it knew before (holdMs): the newest leaves those out.
             if (freshValues && turns === this.turns && s.holdMs === undefined) this.sureOf ??= newest;
             return { ...s, unread: !freshValues || turns !== this.turns };
