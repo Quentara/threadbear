@@ -1557,6 +1557,23 @@ test("a thread this runner has just handed on is told to try again (4503), never
   } finally {
     await server.close();
   }
+  // tb gets through once a runner can place it, however many quick refusals
+  // the handover gave first (its other 4503s get three tries).
+  const { connectTb } = await import('../../src/tb-connect.ts');
+  const { loadConfig } = await import('../../src/config.ts');
+  let looks = 0;
+  const next = await serve({ log, callerOf: () => (++looks <= 5 ? Promise.reject(new LeavingPeer('handing over')) : Promise.resolve({ kind: 'owner' as const })) });
+  try {
+    const cfg = loadConfig({ HOME: next.h.home, THREADBEAR_HOME: next.h.home });
+    const c = await connectTb(cfg, next.url, { hello: true, retryDelayMs: 5 }, { env: {} });
+    assert.equal(looks, 6);
+    c.close();
+    // One that never ends still stops at its time limit.
+    looks = -Infinity;
+    await assert.rejects(connectTb(cfg, next.url, { hello: true, retryMs: 300, retryDelayMs: 5 }, { env: {} }), /4503|state [23]|in time/);
+  } finally {
+    await next.server.close();
+  }
 });
 
 test("a lookup that can't read the environments above a connection can't say who it is", async () => {

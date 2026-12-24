@@ -18,7 +18,7 @@ import { MAX_BYLINE } from './needs.ts';
 import { isMoved, mergeSummaries, type Bucket } from './handover.ts';
 import { AUTH_VERSION, authProof, isNonce, isThreadId, newNonce, proofMatches, threadKey, type AuthChannel } from './rpc-auth.ts';
 import type { CallerGate } from './rpc-gate.ts';
-import { ForeignPeer, LeavingPeer, type PeerCaller, type PeerSocket } from './peer.ts';
+import { ForeignPeer, HANDING_OVER, LeavingPeer, type PeerCaller, type PeerSocket } from './peer.ts';
 import { cutSafely } from './safe-cut.ts';
 import { wellFormedJson } from './well-formed-json.ts';
 import { unsupportedResetMessage } from './reset-hint.ts';
@@ -473,7 +473,7 @@ export class RpcServer {
           if (e instanceof ForeignPeer) return this.dropConn(conn, 4403, "under another runner's thread");
           // Under a thread this runner has just handed on: the new runner
           // can place it, and peer.ts has logged it.
-          if (e instanceof LeavingPeer) return this.dropConn(conn, 4503, 'handing over to a new runner');
+          if (e instanceof LeavingPeer) return this.dropConn(conn, 4503, HANDING_OVER);
           this.opts.log.warn('could not tell which thread an RPC client is; closing it', { conn: conn.id, error: String(e) });
           this.dropConn(conn, 4503, 'could not tell which process connected');
         })

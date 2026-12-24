@@ -108,6 +108,8 @@ export class UnresolvedPeer extends Error {}
 // of (PeerDeps.leaving): refused as unresolved, so the client tries again
 // and finds the new runner, which can place it (THREADBEAR-3K).
 export class LeavingPeer extends UnresolvedPeer {}
+// The close reason it goes out with, which tb-connect.ts looks for.
+export const HANDING_OVER = 'handing over to a new runner';
 
 // Thrown when a connection this runner's registry finds under none of its
 // threads comes from under a thread of another runner on this machine (a
