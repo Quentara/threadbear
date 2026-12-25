@@ -500,6 +500,12 @@ test('a page with nothing to see until its script runs is known from its HTML', 
   assert.equal(drawsOnlyByScript('<style>body{background:red}</style><div></div>'),false,'no script to wait for');
   assert.equal(drawsOnlyByScript('<div title="a > b"></div><!-- Words --><noscript>On</noscript>&nbsp;<canvas></canvas><SCRIPT src="a.js"></SCRIPT>'),true);
   assert.equal(drawsOnlyByScript('\u0130\u0130'.repeat(20).replace(/^/,'<div title="')+'"></div><script>1</script><p>Words</p>'),false,'letters that grow when lowered');
+  // What the parser sees, and what it can't follow counts as something to see.
+  assert.equal(drawsOnlyByScript("<script>const s = '</script'; go()</script><h1>Hello</h1>"),false);
+  assert.equal(drawsOnlyByScript("<script>1</script><div title=Mike's><h1>Tasks</h1></div>"),false);
+  assert.equal(drawsOnlyByScript('<script>1</script><!--><h1>Tasks</h1>'),false);
+  assert.equal(drawsOnlyByScript('<script>1</script><p>< 5 ms</p>'),false);
+  assert.equal(drawsOnlyByScript('<div></div><script>draw()'),false);
   const start=Date.now();
   for(const bit of ['<','<script>','<!--','<div "','<script','</script']) drawsOnlyByScript(bit.repeat(500_000));
   assert.ok(Date.now()-start<3_000);
@@ -517,6 +523,8 @@ test('show_options asks once for the first state of a page only a script draws',
   assert.equal(first.isError,true);
   assert.match(JSON.stringify(first),/blank\.html has nothing to see until a script runs/);
   assert.equal(h.runner.listReviews(thread.id).reviews.length,0);
+  // The same file, however it's written.
+  input.options[0]!.path=`${h.home}/./blank.html `;
   const second=await tool.handler(input as never,{} as never);
   assert.equal(second.isError,undefined,'one only a script can draw is meant');
   assert.equal(h.runner.listReviews(thread.id).reviews.length,1);

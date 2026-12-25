@@ -1093,7 +1093,7 @@ export function buildThreadbearTools(
           for (const { picture } of shots) pagePicturesAsked.add(picture);
           throw new Error(`Not shown yet: ${shots.map(({ picture, page }) => `${picture} has ${path.basename(page)} beside it`).join(', ')}. Give the .html instead, which the user can click and try, with its size in <meta name="viewport" content="width=1280, height=800">. If the picture isn't of that page, call show_options again as it was.`);
         }
-        const blank = pagesBlankWithoutScripts(input as ReviewInput, await folder('.')).filter((page) => !blankPagesAsked.has(page));
+        const blank = pagesBlankWithoutScripts(input as ReviewInput, await folder('.'), blankPagesAsked);
         if (blank.length) {
           for (const page of blank) blankPagesAsked.add(page);
           throw new Error(`Not shown yet: ${blank.join(', ')} ${blank.length === 1 ? 'has' : 'have'} nothing to see until a script runs, and thumbnails and phones show a still made without scripts, so the user would see a blank. Write what it first shows into the HTML itself (the script can draw over it), then call show_options again. If it can only be drawn by a script, call it again as it was.`);

@@ -115,59 +115,64 @@ export function picturesOfPages(input: ReviewInput, cwd: string): { picture: str
 // Their stills (the thread's thumbnails, and all the phones show) are drawn
 // by Quick Look, which runs no scripts, so they came out blank: three black
 // ones on 25 Dec 2026.
-export function pagesBlankWithoutScripts(input: ReviewInput, cwd: string): string[] {
-  const files = (input.options ?? []).flatMap((o) => [o.path, ...(o.shots ?? []).map((s) => s.path)]);
-  const blank = new Set<string>();
-  for (const file of files) {
-    if (typeof file !== 'string' || !/\.html?$/i.test(file)) continue;
+// Each by its full path, but for those in `asked`, which were sent back once.
+export function pagesBlankWithoutScripts(input: ReviewInput, cwd: string, asked: ReadonlySet<string>): string[] {
+  const given = (input.options ?? []).flatMap((o) => [o.path, ...(o.shots ?? []).map((s) => s.path)]);
+  const pages = new Set(given.flatMap((file) => (typeof file === 'string' && /\.html?$/i.test(file.trim()) ? [path.resolve(cwd, expandHome(file.trim()))] : [])));
+  return [...pages].filter((page) => {
+    if (asked.has(page)) return false;
     // One it can't read is refused in words of its own, by reviewInput.
-    const html = readRegular(path.resolve(cwd, expandHome(file)), maxPageBytes);
-    if (html && drawsOnlyByScript(html.toString('utf8'))) blank.add(file);
-  }
-  return [...blank];
+    const html = readRegular(page, maxPageBytes);
+    return !!html && drawsOnlyByScript(html.toString('utf8'));
+  });
 }
 
 // Has a script, and no words or pictures of its own outside its scripts and
-// styles. Read tag by tag in one pass, as a page can be 10 MB.
+// styles. Read tag by tag in one pass, as a page can be 10 MB. Markup it
+// can't follow counts as something to see, so a page is only sent back when
+// it's sure (but for one drawn by CSS alone, which is given again as it was).
 const UNSEEN = new Set(['script', 'style', 'template', 'title', 'noscript']);
 const DRAWN = new Set(['img', 'svg', 'picture', 'video', 'input', 'button', 'textarea', 'select', 'hr', 'progress', 'meter', 'iframe', 'object', 'embed']);
 export function drawsOnlyByScript(html: string): boolean {
-  // A to Z only: lowering İ makes it longer, and `lower` is read at html's places.
-  const lower = html.replace(/[A-Z]+/g, (caps) => caps.toLowerCase());
   let scripted = false;
   for (let at = 0; at < html.length; ) {
     const open = html.indexOf('<', at);
     if (html.slice(at, open < 0 ? undefined : open).replace(/&nbsp;/g, ' ').trim()) return false;
     if (open < 0) break;
     if (html.startsWith('<!--', open)) {
-      const end = html.indexOf('-->', open + 4);
-      if (end < 0) break;
+      // From the dashes that open it: `<!-->` is a whole comment.
+      const end = html.indexOf('-->', open + 2);
+      if (end < 0) return false;
       at = end + 3;
       continue;
     }
-    const name = /^<\/?([a-z][a-z0-9-]*)/.exec(lower.slice(open, open + 40))?.[1];
-    if (name && lower[open + 1] !== '/' && DRAWN.has(name)) return false;
-    const end = tagEnd(html, open);
-    if (end < 0) break;
-    at = end;
-    if (name && lower[open + 1] !== '/' && UNSEEN.has(name)) {
-      scripted ||= name === 'script';
-      const close = lower.indexOf(`</${name}`, at);
-      if (close < 0) break;
-      at = close;
-    }
+    const [, closing, named] = /^<([/!?]?)([a-z][a-z0-9-]*)/i.exec(html.slice(open, open + 40)) ?? [];
+    const name = named?.toLowerCase();
+    if (!name || (!closing && DRAWN.has(name))) return false;
+    at = tagEnd(html, open);
+    if (at < 0) return false;
+    if (closing || !UNSEEN.has(name)) continue;
+    scripted ||= name === 'script';
+    const close = new RegExp(`</${name}[\\s/>]`, 'gi');
+    close.lastIndex = at;
+    const end = close.exec(html);
+    if (!end) return false;
+    at = end.index;
   }
   return scripted;
 }
 
-// Just past a tag's `>`, which a quoted attribute may hold too; -1 for one that never ends.
+// Just past a tag's `>`, which a quoted value (after an `=`) may hold too;
+// -1 for one that never ends.
 function tagEnd(html: string, open: number): number {
   let quote = '';
+  let before = '';
   for (let i = open + 1; i < html.length; i++) {
     const c = html[i]!;
     if (quote) quote = c === quote ? '' : quote;
-    else if (c === '"' || c === "'") quote = c;
     else if (c === '>') return i + 1;
+    else if ((c === '"' || c === "'") && (before === '=' || html.startsWith('<!', open))) quote = c;
+    if (c.trim()) before = c;
   }
   return -1;
 }
