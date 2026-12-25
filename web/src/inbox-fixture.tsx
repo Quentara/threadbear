@@ -11,7 +11,9 @@
 // a reply the agent woke up for, 2321 a draft sent back edited, 2381 a
 // schedule's message. In the console, fixture.reply() adds a new reply to it
 // (fixture.reply(45) that many at once) and fixture.fail() makes the next page
-// asked for fail; ?slow=1 makes each page take a second. Dev only.
+// asked for fail; ?slow=1 makes each page take a second.
+// ?council=<stage> has a council running in "Speed up the search", with
+// ?four=1 for four models. Dev only.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ConvexProvider, type ConvexReactClient } from 'convex/react';
@@ -52,13 +54,30 @@ if (on('few')) tasks = tasks.slice(0, 3);
 const thread = (threadId: string, title: string, minutesAgo: number, over: object = {}) => ({
   threadId, title, preview: '', cwd: '/code/uploader', runnerId: 'mac', status: 'idle', needsYou: false, unread: false, lastActivityMs: Date.now() - minutesAgo * 60_000, projects: [{ id: 'p_app', title: 'Uploader' }], ...over,
 });
+const council = (stage: string) => ({
+  stage,
+  startedAt: new Date(Date.now() - 7 * 60_000).toISOString(),
+  ...(stage === 'chair' ? {} : { canFinish: true }),
+  models: [
+    ...(stage === 'chair' ? [{ name: 'Claude', status: 'Claude deciding', active: true, pose: 'judging' }] : []),
+    ...['Claude', 'Codex', 'Grok', ...(on('four') ? ['Gemini'] : [])].map((name, i) => ({
+      name,
+      ...({
+        alone: i === 1 ? { status: `${name} has an answer`, pose: 'sitting' } : { status: `${name} writing its answer`, pose: 'writing', active: true },
+        measuring: i === 0 ? { status: `${name} running Evidence 1`, pose: 'measuring', active: true } : { status: `${name} waiting to attack`, pose: 'sitting' },
+        attacks: i === 2 ? { status: `${name} ran short`, pose: 'asleep', out: true } : { status: `${name} attacking the others' claims`, pose: 'arguing', active: true },
+        chair: { status: `${name} held its position`, pose: 'holding' },
+      }[stage] ?? { status: name }),
+    })),
+  ],
+});
 const threads = [
   ...(on('quiet') ? [] : [
     thread('th1', 'Uploads that survive a crash', 4, { needsYou: true, unread: true }),
     thread('th2', 'Why the thumbnails are blurry', 50, { unread: true }),
     thread('th3', 'Tidy the settings page', 300),
   ]),
-  thread('th4', 'Speed up the search', 1, { status: 'running', working: 'Reading the index code' }),
+  thread('th4', 'Speed up the search', 1, { status: 'running', working: 'Reading the index code', ...(params.get('council') ? { council: council(params.get('council')!) } : {}) }),
 ];
 
 // What phone:search finds for "dentist", a word in none of their rows but the last's.

@@ -3356,12 +3356,18 @@ measured, checked by the chair, claimed by a seat or argument only, and
 keeps what the others still disagree with.
 
 While this goes on the thread sits under Running, with the threads that
-are working listed under it. Open one to watch it work. Over the message
-box is a stage bar, on the Mac, the iPhone, Android and the website: four
-dots for **Alone**, **Measuring**, **Attacks** and **Chair** with the one
-it's at lit, a line for what each model is doing ("Grok running Evidence
-1"), how many minutes so far, and two buttons, **Finish now** and
-**Stop**.
+are working listed under it. Open one to watch it work. On the Mac, the
+iPhone, Android and the website, a bear for each model sits behind the
+message box with its lab's logo on its head, and beside it (over it on a
+phone) what it's doing ("Grok running Evidence 1"). They scribble while they
+write, get out a ruler and a stopwatch to measure, and throw paper planes
+at each other while they attack. One that held its position folds its arms,
+one that dropped out sleeps, and the chair wears a wig and bangs a gavel.
+With Reduce Motion on they sit still.
+
+In the top of the message box are four dots for **Alone**, **Measuring**,
+**Attacks** and **Chair** with the one it's at lit, how many minutes so
+far, and two buttons, **Finish now** and **Stop**.
 
 When the chair is done the thread comes to Needs you with **Council's
 answer**: the decision, what decided it, what is worth taking from the
@@ -3399,7 +3405,7 @@ Or write your own question or instruction on the card, as on any other.
   had a whole answer written keeps it, and the answer says which stages
   were left out. With only one answer in, you get that answer as it
   came. Once the chair is deciding there is nothing left to cut short.
-- **Stopping.** Stop on the stage bar, `/council stop`, or Stop on the thread
+- **Stopping.** Stop in the message box, `/council stop`, or Stop on the thread
   ends it at any stage with no answer and puts its threads away. So does
   archiving or deleting the thread.
 - **Writing to the thread meanwhile.** Your message is kept as a fact

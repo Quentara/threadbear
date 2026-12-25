@@ -21,6 +21,7 @@ import { ReplyButton } from './reply-button';
 import { OutLink } from './link-confirm';
 import { CommandNote, useCommand } from './command-state';
 import { CouncilStageBar } from './council-bar-view';
+import { CouncilBears } from './council-bears-view';
 import { doneTaskRows, type TaskTick } from './done-tasks';
 import { DoneTasksStrip } from './done-tasks-view';
 import { canCarryOn, followUpMessage, giveBackRow, mayCarryOnFrom, takeRow, type TakenRow } from './project-tasks';
@@ -541,7 +542,6 @@ function ThreadView({ token, threadId, at }: { token: string; threadId: string; 
       ) : null}
       <div className="dock">
         <CommandNote command={change} sending />
-        {t.council ? <CouncilStageBar token={token} threadId={threadId} bar={t.council} /> : null}
         <Dock token={token} thread={t} cardSeq={cardSeq} onSend={toLatest} onArchive={() => act({ archive: true })} archiving={change.busy} linkTo={linkTo} startedIn={startedRows(t.next ?? [], rows, cardSeq)} />
       </div>
       {reviewShown !== undefined ? (
@@ -934,7 +934,9 @@ function Dock({ token, thread: t, cardSeq, onSend, onArchive, archiving, linkTo,
         }}
       />
     ) : null}
+    {t.council ? <CouncilBears key={t.council.startedAt} bar={t.council} /> : null}
     <div className={`box ${t.pendingApproval || asks.length ? 'asking' : ''}`}>
+      {t.council ? <CouncilStageBar token={token} threadId={t.threadId} bar={t.council} /> : null}
       {card}
       <form
         className="composer"

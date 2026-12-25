@@ -18,7 +18,7 @@ import { scrubText } from '../../src/redaction.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods } from '../../src/memory-vault.ts';
 import { ruleProposalHost } from '../../src/rule-cards.ts';
-import { COUNCIL_BAR_API_VERSION, KEEP_WAITING_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, NOTE_CARD_FULL_API_VERSION, STARTED_THREAD_API_VERSION, sendFrom } from '../../src/sync.ts';
+import { COUNCIL_BAR_API_VERSION, COUNCIL_POSE_API_VERSION, KEEP_WAITING_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, NOTE_CARD_FULL_API_VERSION, STARTED_THREAD_API_VERSION, sendFrom } from '../../src/sync.ts';
 import { noteCard } from '../../src/note-card.ts';
 import { makePng } from '../helpers/png.ts';
 import { ConvexUseTally } from '../../src/convex-use.ts';
@@ -246,12 +246,15 @@ test('view follows hibernate and den; cost is to the cent; working comes from ba
   assert.ok(!('waitingForNetwork' in forBackend(offline, NETWORK_WAIT_API_VERSION - 1, now)));
   assert.equal(forBackend(offline, NETWORK_WAIT_API_VERSION, now), offline);
   // A running council's stage bar (API 157), and none on an archived thread.
-  const bar = { stage: 'alone' as const, startedAt: '2026-11-03T03:50:00.000Z', canFinish: true as const, models: [{ name: 'Claude', status: 'Claude working alone', active: true as const }] };
+  const bar = { stage: 'alone' as const, startedAt: '2026-11-03T03:50:00.000Z', canFinish: true as const, models: [{ name: 'Claude', status: 'Claude working alone', pose: 'writing' as const, active: true as const }] };
   const councilDoc = toThreadDoc({ ...base, council: bar }, 'r', now);
   assert.deepEqual(councilDoc.council, bar);
   assert.ok(!('council' in toThreadDoc({ ...base, council: bar, archivedAt: '2026-11-03T03:59:00.000Z' }, 'r', now)));
   assert.ok(!('council' in forBackend(councilDoc, COUNCIL_BAR_API_VERSION - 1, now)));
-  assert.equal(forBackend(councilDoc, COUNCIL_BAR_API_VERSION, now), councilDoc);
+  // Its bears' poses only from API 186: an older validator would refuse the row.
+  const noPoses = forBackend(councilDoc, COUNCIL_POSE_API_VERSION - 1, now).council;
+  assert.deepEqual(noPoses, { ...bar, models: bar.models.map(({ pose: _pose, ...m }) => m) });
+  assert.equal(forBackend(councilDoc, COUNCIL_POSE_API_VERSION, now), councilDoc);
   // Whose reply woke it, while another Mac may put its wait back (API 173).
   const woken = toThreadDoc({ ...base, keepWaiting: { id: 'm1', from: 'Priya', app: 'Slack' } }, 'r', now);
   assert.deepEqual(woken.keepWaiting, { id: 'm1', from: 'Priya', app: 'Slack' });

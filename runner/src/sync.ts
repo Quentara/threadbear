@@ -282,7 +282,8 @@ const SPEND_LIMIT_API_VERSION = 139;
 // (ARCHIVE_KEYED_SEARCH_API_VERSION).
 // API 183: the heartbeat's `threadSearch` (THREAD_SEARCH_API_VERSION).
 // API 184: archive:liveSegments' `newest` (ARCHIVE_NEWEST_API_VERSION).
-export const BACKEND_API_VERSION = 185;
+// API 186: a council's models carry `pose` (COUNCIL_POSE_API_VERSION).
+export const BACKEND_API_VERSION = 186;
 // An index segment's part (up to 8 MiB) is given the time it takes at a
 // slow uplink (1 Mbit/s: a phone hotspot, hotel wifi), never less than any
 // other POST: at 15 s a part needs 4.5 Mbit/s, so a slower link could never
@@ -544,6 +545,12 @@ export const NETWORK_WAIT_API_VERSION = 34;
 // stage bar's state while a council runs, for the phone and the website. An
 // older backend's validator would turn the row down, so it goes without.
 export const COUNCIL_BAR_API_VERSION = 157;
+// From this one each of its models carries `pose`, for its bear. An older
+// backend's validator would turn the row down, so it goes without.
+export const COUNCIL_POSE_API_VERSION = 186;
+function withoutPoses(council: NonNullable<ThreadDoc['council']>): NonNullable<ThreadDoc['council']> {
+  return { ...council, models: council.models.map(({ pose: _pose, ...m }) => m) };
+}
 // From this one an account's row carries its models (each with its effort
 // levels) and its own effort, for the phone's new thread pickers. An older
 // backend's validator would turn the list down, so it goes without.
@@ -1805,7 +1812,7 @@ export const THREAD_DOC_SHAPE = {
   pendingReviews: 1,
   waitingForRoom: { until: 1, accountId: 1 },
   waitingForNetwork: { since: 1 },
-  council: { stage: 1, startedAt: 1, round: 1, finishing: 1, canFinish: 1, models: [{ name: 1, status: 1, active: 1, out: 1 }] },
+  council: { stage: 1, startedAt: 1, round: 1, finishing: 1, canFinish: 1, models: [{ name: 1, status: 1, pose: 1, active: 1, out: 1 }] },
   keepWaiting: { id: 1, from: 1, app: 1 },
   wakeWhen: { said: 1, topic: 1, person: 1, agent: 1, watched: 1 },
   waitState: 1,
@@ -1844,6 +1851,7 @@ function threadSchemaFor(v: number, archived: boolean): { sid: string; shape: Fi
   if (v < SHARE_API_VERSION) delete out.share;
   if (v < NETWORK_WAIT_API_VERSION) delete out.waitingForNetwork;
   if (v < COUNCIL_BAR_API_VERSION) delete out.council;
+  else if (v < COUNCIL_POSE_API_VERSION) out.council = { stage: 1, startedAt: 1, round: 1, finishing: 1, canFinish: 1, models: [{ name: 1, status: 1, active: 1, out: 1 }] };
   if (v < KEEP_WAITING_API_VERSION) {
     delete out.keepWaiting;
     delete out.wakeWhen;
@@ -1995,7 +2003,7 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   const asks = d.asks !== undefined || d.asksSeq !== undefined || d.next !== undefined;
   const sections = d.needs !== undefined || d.pendingReviews !== undefined || d.waitingForRoom !== undefined;
   const mobilePicker = d.poolId !== undefined || d.modelInUse !== undefined || d.effort !== undefined || d.effortInUse !== undefined;
-  if ((v >= MOBILE_PICKER_API_VERSION || !mobilePicker) && (v >= NEXT_PICK_API_VERSION || (!d.nextPick && d.nextSuggested === undefined)) && (v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= ASK_RULE_API_VERSION || !d.asks?.some((a) => a.rule)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= DONE_TASKS_API_VERSION || !d.doneTasks) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= COUNCIL_BAR_API_VERSION || !d.council) && (v >= KEEP_WAITING_API_VERSION || (!d.keepWaiting && !d.wakeWhen)) && (v >= WAIT_STATE_API_VERSION || !d.waitState) && (v >= TURN_START_API_VERSION || !d.turnStartedAt) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined) && (v >= APPROVAL_REASON_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.reason === undefined)) return d;
+  if ((v >= MOBILE_PICKER_API_VERSION || !mobilePicker) && (v >= NEXT_PICK_API_VERSION || (!d.nextPick && d.nextSuggested === undefined)) && (v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= ASK_RULE_API_VERSION || !d.asks?.some((a) => a.rule)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= DONE_TASKS_API_VERSION || !d.doneTasks) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= COUNCIL_POSE_API_VERSION || !d.council) && (v >= KEEP_WAITING_API_VERSION || (!d.keepWaiting && !d.wakeWhen)) && (v >= WAIT_STATE_API_VERSION || !d.waitState) && (v >= TURN_START_API_VERSION || !d.turnStartedAt) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined) && (v >= APPROVAL_REASON_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.reason === undefined)) return d;
   const out = { ...d };
   if (v < MOBILE_PICKER_API_VERSION) {
     delete out.poolId;
@@ -2011,6 +2019,7 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   if (v < SHARE_API_VERSION) delete out.share;
   if (v < NETWORK_WAIT_API_VERSION) delete out.waitingForNetwork;
   if (v < COUNCIL_BAR_API_VERSION) delete out.council;
+  else if (v < COUNCIL_POSE_API_VERSION && out.council) out.council = withoutPoses(out.council);
   if (v < KEEP_WAITING_API_VERSION) {
     delete out.keepWaiting;
     delete out.wakeWhen;

@@ -3562,6 +3562,17 @@ async function dispatch(client, method, p) {
       broadcastSummary(s.id);
       return { thread: s };
     }
+    // A council in a thread, at a stage (docs/protocol/threads.md, "A
+    // council"): `models` as the summary has them, or none to end it.
+    case 'mock.council': {
+      const entry = [...threads.values()].find((t) => t.summary.title === p.title);
+      if (!entry) throw rpcError(-32602, `No thread called "${p.title}"`);
+      const s = entry.summary;
+      if (!p.models) delete s.council;
+      else s.council = { stage: p.stage ?? 'alone', startedAt: s.council?.startedAt ?? new Date(Date.now() - 7 * 60_000).toISOString(), ...(p.round ? { round: p.round } : {}), ...(p.stage === 'chair' ? {} : { canFinish: true }), models: p.models };
+      broadcastSummary(s.id);
+      return { thread: s };
+    }
     // A thread hibernating until a person writes (docs/protocol/
     // hibernation.md, "Waiting on a person"), as its agent's end_turn snooze
     // leaves one. `unwatched`: with the email watcher off.

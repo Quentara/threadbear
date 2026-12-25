@@ -279,8 +279,12 @@ export type CouncilProgress = {
   round?: number;
   finishing?: true;
   canFinish?: true;
-  models: { name: string; status: string; active?: true; out?: true }[];
+  models: { name: string; status: string; pose?: CouncilPose; active?: true; out?: true }[];
 };
+// What a model's bear is doing over the message box (docs/protocol/threads.md,
+// "A council"): each names a picture in shared/art/council, but `arguing`,
+// which goes between `sitting` and `talking`.
+type CouncilPose = 'writing' | 'sitting' | 'arguing' | 'holding' | 'measuring' | 'judging' | 'asleep';
 
 export type CloudStartStep = 'setup' | 'starting' | 'github' | 'failed';
 export type ThreadSummary = {

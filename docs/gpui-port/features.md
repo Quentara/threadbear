@@ -268,6 +268,7 @@ It comes from reading code, not from running anything, so "(unverified)" means n
 | `composer.actionchips` | Action chips | Patch shelves on the top edge, badge, "+2" overflow | Drawn. | build | M | `ActionChips` |
 | `composer.patchtrust` | Patch to trust chip | Chip above the composer | Drawn. | build | S | `ActionChips` (`WaitingPatchesChip`) |
 | `composer.askformore` | Ask-for-more guard | `threadbear` no-pictures rules for other Macs | Port the rule. | build | S | `AppModel+ThreadActions` |
+| `composer.council` | A running council | A bear per model sits behind the box, its lab's logo on its head, doing what its model is doing; the box's top has the stages, the minutes, Finish now and Stop | Drawn by the window's own layer (`council_bears.rs`, `spinner.rs`), so an hour of it lays nothing out; rules in `core/src/council_bar.rs`, looks and motion in `docs/council-design/bears/`. | build | M | none (GPUI only) |
 
 ## 8. Cards in the composer
 

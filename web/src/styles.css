@@ -819,9 +819,43 @@ a.task-body:hover { text-decoration: none; }
 .dock > * { max-width: 780px; margin-left: auto; margin-right: auto; }
 .box { background: var(--composer-bg); border: 1px solid var(--card-border); border-radius: 20px; overflow: hidden; }
 .box.asking { border-color: var(--accent); }
-/* A running council's stage bar, over the box (council-bar.ts). */
-.council-bar { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; padding: 12px 16px; margin-bottom: 8px; font-size: 13px; }
-.council-steps { display: flex; align-items: center; color: var(--faint); }
+/* A running council (council-bar.ts): its bears stand on the box's edge, and
+   the stages are the box's top. Sizes: docs/council-design/bears/README.md. */
+.council-bears { container: council / inline-size; position: relative; display: flex; align-items: flex-end; padding: 0 6px; font-size: 13px; line-height: 17px; pointer-events: none; }
+.council-seat { container: seat / inline-size; flex: 1 1 0; min-width: 0; }
+.council-seat > div { display: flex; align-items: flex-end; }
+.council-bear { position: relative; flex: none; width: var(--bear); aspect-ratio: 240 / 236; margin-bottom: -1.5px; }
+.council-bear-art { will-change: transform; }
+.council-bear img { display: block; width: 100%; height: auto; user-select: none; }
+.council-bear .mouth { position: absolute; inset: 0; visibility: hidden; }
+.council-bear-art.open img { visibility: hidden; }
+.council-bear-art.open .mouth { visibility: visible; }
+.council-bubble { position: absolute; left: 76%; top: -6px; z-index: 1; visibility: hidden; }
+.council-bear.talking .council-bubble { visibility: visible; }
+.council-plane { position: absolute; left: 0; top: 0; z-index: 2; visibility: hidden; overflow: visible; }
+.council-z { position: absolute; left: 78%; top: 10%; opacity: 0; font-size: 11px; line-height: 1; font-weight: 700; color: #9aa6bd; animation: council-z 2.6s linear infinite; }
+.council-z.late { font-size: 14px; animation-delay: 1.1s; }
+@keyframes council-z { 25% { opacity: 0.9; } to { opacity: 0; transform: translate(14px, -26px); } }
+.council-words { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 0 0 8px 4px; }
+.council-name { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text); }
+.council-name > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.council-doing { color: var(--muted); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+@container seat (width < 180px) {
+  .council-seat > div { flex-direction: column-reverse; align-items: center; }
+  .council-bear { width: min(var(--over, 96px), 100%); }
+  .council-words { flex: none; width: 100%; align-items: center; padding: 0 3px 4px; font-size: 11px; line-height: 14px; text-align: center; }
+  .council-name { max-width: 100%; }
+  .council-doing { -webkit-line-clamp: 2; }
+  .council-bubble { display: none; }
+}
+/* A box under 560, less the row's own padding. */
+@container council (width < 548px) {
+  .council-seat { --over: 76px; }
+}
+@media (max-height: 440px) { .council-bears { display: none; } }
+.council-bar { container-type: inline-size; border-bottom: 1px solid var(--line); padding: 9px 12px; font-size: 13px; }
+.council-row { display: flex; align-items: center; gap: 16px; }
+.council-steps { flex: 1; min-width: 0; display: flex; align-items: center; color: var(--faint); }
 .council-step { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; min-width: 0; }
 .council-label { overflow: hidden; text-overflow: ellipsis; }
 .council-step.done { color: var(--muted); }
@@ -831,15 +865,17 @@ a.task-body:hover { text-decoration: none; }
 .council-step.now .council-dot { background: var(--orange); border-color: var(--orange); }
 .council-line { flex: 1 1 0; min-width: 6px; height: 2px; margin: 0 8px; background: var(--line-strong); }
 .council-line.lit { background: var(--added-text); }
-.council-meta { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
-.council-who { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 10px; color: var(--muted); }
-.council-model { display: inline-flex; align-items: center; gap: 6px; }
+.council-meta { display: flex; align-items: center; gap: 8px; }
 .council-mark { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--added-text); }
 .council-mark.run { background: var(--orange); }
 .council-mark.off { background: var(--red); }
-.council-when { flex: 1; min-width: 0; color: var(--faint); }
+.council-when { flex: 1; min-width: 0; color: var(--faint); white-space: nowrap; }
 .council-btn { padding: 3px 10px; }
-@media (max-width: 640px) { .council-step { font-size: 12px; } .council-line { margin: 0 5px; min-width: 8px; } }
+@container (width < 536px) {
+  .council-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .council-step { font-size: 12px; }
+  .council-line { margin: 0 5px; min-width: 8px; }
+}
 .card { padding: 14px 16px 12px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; max-height: 52vh; overflow-y: auto; }
 .card h2 { display: flex; align-items: center; gap: 7px; font-size: 14px; margin: 0; }
 .card h2 .of { margin-left: auto; font-weight: 400; color: var(--faint); font-size: 12.5px; }

@@ -961,4 +961,6 @@
 //    a message comes with `hit`, the message's seq, a line of it, who said it
 //    and when (docs/protocol/threads.md, "Search"). Without it the answer is as
 //    before. An app sends it only to 185 or later.
-export const API_VERSION = 185;
+// 186: a council's models on a thread row (157) each carry `pose`, what its
+//    bear over the message box is doing. A runner sends it only to 186 or later.
+export const API_VERSION = 186;

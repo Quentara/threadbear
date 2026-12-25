@@ -365,7 +365,7 @@ Claude, Codex and Gemini are working on it alone, ..."), then
   access than the thread has now) or the council gave no answer, and
   only "Write the plan" when it ran short. No CLI turn runs. A client
   that draws an agent's card and a runner's wake reason needs nothing new.
-- **A stage bar while it runs.** The asking thread's summary carries
+- **Its bears and stages while it runs.** The asking thread's summary carries
   `council` from the start until the council ends (and never on an
   archived thread), on the backend's thread row from API 157 and on a
   watched remote thread's summary through the relay:
@@ -380,10 +380,15 @@ Claude, Codex and Gemini are working on it alone, ..."), then
   `canFinish: true` while Finish now would do something (before the
   chair, not yet taken). `models` is a line per seat, in seat order, and
   one for the chair (or the session picking the measurement) while it
-  works: `{ name, status, active?, out? }`, `status` the runner's own
-  words ("Grok running Evidence 1", "Codex held its position"),
+  works: `{ name, status, pose?, active?, out? }`, `status` the runner's own
+  words ("Grok running Evidence 1", "Codex held its position"), `pose`
+  (API 186) what its bear is doing: `writing`, `sitting`, `arguing`,
+  `holding` (its position), `measuring`, `judging` or `asleep`,
   `active: true` while it works, `out: true` for one that dropped out,
-  ran short or gave no reply. The bar has Finish now (while
+  ran short or gave no reply. Each model is a bear sitting behind the
+  message box, with the stages in the top of the box: how they look and
+  move, and what a client does with no `pose` or one it doesn't know, is
+  docs/council-design/bears/README.md. The box also has Finish now (while
   `canFinish`) and Stop, which send `/council finish` and `/council
   stop` as ordinary messages, as typing them would; a press shows at
   once (the button off, the bar saying "Finishing early…" or
