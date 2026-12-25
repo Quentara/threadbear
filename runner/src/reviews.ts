@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { rewritePictureMarkers } from './pictures.ts';
 import { expandHome } from './config.ts';
+import { readRegular } from './fsutil.ts';
 import { pageSizeIn } from './review-media.ts';
 import { readAudioInfo, readImageInfo, readVideoInfo } from './media.ts';
 import type { AgentMark, DesignReview, ImageRef, MarkBox, ReviewDraft, ReviewUserMark } from './protocol.ts';
@@ -108,6 +109,67 @@ export function picturesOfPages(input: ReviewInput, cwd: string): { picture: str
     if (page && !given.has(at(page))) found.set(picture, page);
   }
   return [...found].map(([picture, page]) => ({ picture, page }));
+}
+
+// Pages given to show_options with nothing in them until their script runs.
+// Their stills (the thread's thumbnails, and all the phones show) are drawn
+// by Quick Look, which runs no scripts, so they came out blank: three black
+// ones on 25 Dec 2026.
+export function pagesBlankWithoutScripts(input: ReviewInput, cwd: string): string[] {
+  const files = (input.options ?? []).flatMap((o) => [o.path, ...(o.shots ?? []).map((s) => s.path)]);
+  const blank = new Set<string>();
+  for (const file of files) {
+    if (typeof file !== 'string' || !/\.html?$/i.test(file)) continue;
+    // One it can't read is refused in words of its own, by reviewInput.
+    const html = readRegular(path.resolve(cwd, expandHome(file)), maxPageBytes);
+    if (html && drawsOnlyByScript(html.toString('utf8'))) blank.add(file);
+  }
+  return [...blank];
+}
+
+// Has a script, and no words or pictures of its own outside its scripts and
+// styles. Read tag by tag in one pass, as a page can be 10 MB.
+const UNSEEN = new Set(['script', 'style', 'template', 'title', 'noscript']);
+const DRAWN = new Set(['img', 'svg', 'picture', 'video', 'input', 'button', 'textarea', 'select', 'hr', 'progress', 'meter', 'iframe', 'object', 'embed']);
+export function drawsOnlyByScript(html: string): boolean {
+  // A to Z only: lowering İ makes it longer, and `lower` is read at html's places.
+  const lower = html.replace(/[A-Z]+/g, (caps) => caps.toLowerCase());
+  let scripted = false;
+  for (let at = 0; at < html.length; ) {
+    const open = html.indexOf('<', at);
+    if (html.slice(at, open < 0 ? undefined : open).replace(/&nbsp;/g, ' ').trim()) return false;
+    if (open < 0) break;
+    if (html.startsWith('<!--', open)) {
+      const end = html.indexOf('-->', open + 4);
+      if (end < 0) break;
+      at = end + 3;
+      continue;
+    }
+    const name = /^<\/?([a-z][a-z0-9-]*)/.exec(lower.slice(open, open + 40))?.[1];
+    if (name && lower[open + 1] !== '/' && DRAWN.has(name)) return false;
+    const end = tagEnd(html, open);
+    if (end < 0) break;
+    at = end;
+    if (name && lower[open + 1] !== '/' && UNSEEN.has(name)) {
+      scripted ||= name === 'script';
+      const close = lower.indexOf(`</${name}`, at);
+      if (close < 0) break;
+      at = close;
+    }
+  }
+  return scripted;
+}
+
+// Just past a tag's `>`, which a quoted attribute may hold too; -1 for one that never ends.
+function tagEnd(html: string, open: number): number {
+  let quote = '';
+  for (let i = open + 1; i < html.length; i++) {
+    const c = html[i]!;
+    if (quote) quote = c === quote ? '' : quote;
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === '>') return i + 1;
+  }
+  return -1;
 }
 
 // Marks on the pictures (docs/protocol/events.md, "Marks: the canvas"):
