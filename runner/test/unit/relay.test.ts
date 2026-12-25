@@ -2553,24 +2553,23 @@ test("a watched remote thread's council stage bar reaches the app as it changes,
 
 test("the user's access change goes to another runner on its own, shows at once and goes back if refused; an agent's never leaves", async () => {
   const old = harness({ apiVersion: 186 });
-  await assert.rejects(old.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full' }), /once your Convex backend is updated/);
+  await assert.rejects(old.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full' }), /once your Convex backend is updated/);
   const h = harness({ apiVersion: 187 });
   h.remote.threads.find((t) => t.threadId === T)!.permissionMode = 'ask';
   const shown = () => h.relay.overlay(h.remote).threads.find((t) => t.threadId === T)!.permissionMode;
   const queued = () => h.calls.filter((c) => c.fn === 'relay:queueCommand');
   for (const mark of [{ byAgent: true }, { unconfine: false }, { agentThreadId: 'x' }]) {
-    for (const permissionMode of ['full', 'ask']) await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, permissionMode, ...mark }), /Only the user changes the access/);
+    for (const permissionMode of ['full', 'ask']) await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode, ...mark }), /Only the user changes the access/);
   }
-  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'plan' }), /Plan first/);
-  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'root' }), /permissionMode must be one of/);
-  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full', title: 'x' }), /on its own/);
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'plan' }), /Plan first/);
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'root' }), /permissionMode must be one of/);
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full', title: 'x' }), /on its own/);
   assert.equal(queued().length, 0, 'none of those left this Mac');
 
   const states = () => h.subs.get('relay:commandState')!;
-  const raise = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full' });
+  const raise = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full' });
   await new Promise((r) => setImmediate(r));
-  const first = queued().at(-1)!.args.args as { permissionMode: string; pickedAt: number };
-  assert.equal(first.permissionMode, 'full');
+  assert.deepEqual(queued().at(-1)!.args.args, { permissionMode: 'full' });
   assert.equal(shown(), 'full', 'shown while it is on its way');
   states().at(-1)!.onUpdate({ state: 'done', result: { permissionMode: 'full' } });
   assert.equal(((await raise) as { thread: { permissionMode?: string } }).thread.permissionMode, 'full');
@@ -2579,7 +2578,7 @@ test("the user's access change goes to another runner on its own, shows at once 
   assert.equal(shown(), 'full');
 
   for (const [note, says] of [['nothing to change', /works once Threadbear on .* is updated/], ['An email is holding this thread back', /An email is holding/]] as const) {
-    const refused = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'ask', runnerId: 'mac-mini' });
+    const refused = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'ask' });
     refused.catch(() => undefined);
     await new Promise((r) => setImmediate(r));
     assert.equal(shown(), 'ask');
@@ -2587,15 +2586,29 @@ test("the user's access change goes to another runner on its own, shows at once 
     await assert.rejects(refused, says);
     assert.equal(shown(), 'full');
   }
-  const picks = queued().map((c) => (c.args.args as { pickedAt: number }).pickedAt);
-  assert.ok(picks.every((at, i) => i === 0 || at > picks[i - 1]!), 'each pick is later than the last, even in one millisecond');
-  const unanswered = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'ask' });
+  // Two quick picks: the second shows at once, and waits for the first to settle.
+  const sent = queued().length;
+  const one = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'auto' });
+  const two = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full' });
+  one.catch(() => undefined);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(queued().length, sent + 1);
+  assert.equal(shown(), 'full');
+  states().at(-1)!.onUpdate({ state: 'failed', note: 'no' });
+  await assert.rejects(one, /no/);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(queued().slice(sent).map((c) => c.args.args), [{ permissionMode: 'auto' }, { permissionMode: 'full' }]);
+  assert.equal(shown(), 'full');
+  states().at(-1)!.onUpdate({ state: 'done', result: { permissionMode: 'full' } });
+  await two;
+  for (const runnerId of [undefined, null, 'studio']) await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, runnerId, permissionMode: 'ask' }), /not where it was shown/);
+  const unanswered = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'ask' });
   unanswered.catch(() => undefined);
   await new Promise((r) => setImmediate(r));
-  h.clock.advance(20_000);
+  h.clock.advance(25_000);
   await assert.rejects(unanswered, /hasn't answered, so its access may not have changed/);
   assert.equal(shown(), 'full');
   // Queued with no live connection to hear back on: not taken as done.
   const deaf = harness({ apiVersion: 187, noSubscribe: true });
-  await assert.rejects(deaf.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full' }), /hasn't answered/);
+  await assert.rejects(deaf.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full' }), /hasn't answered/);
 });

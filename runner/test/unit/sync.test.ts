@@ -5817,9 +5817,9 @@ test("the user's access change from the main Mac is applied; an agent's, the pho
   s.result('completed');
   await tick();
   let n = 0;
-  const send = async (args: Record<string, unknown>, old = 0) => {
+  const send = async (args: Record<string, unknown>) => {
     const commandId = `access${++n}`;
-    push([{ commandId, kind: 'update', threadId: t.id, args: { pickedAt: n, ...args }, createdAt: h.clock.now() - old }]);
+    push([{ commandId, kind: 'update', threadId: t.id, args, createdAt: n }]);
     await tick(20);
     return calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => c.args).find((f) => f.commandId === commandId);
   };
@@ -5832,11 +5832,6 @@ test("the user's access change from the main Mac is applied; an agent's, the pho
   const raised = await send({ permissionMode: 'full', from: 'mac' });
   assert.deepEqual([raised?.ok, JSON.parse(String(raised?.result)), mode()], [true, { permissionMode: 'full' }, 'full']);
   assert.equal((await send({ permissionMode: 'auto', from: 'mac' }))?.ok, true);
-  assert.equal(mode(), 'auto');
-  // Left waiting while this runner was offline, overtaken by a later pick, or not saying when.
-  assert.match(String((await send({ permissionMode: 'full', from: 'mac' }, 30_001))?.note), /picked a while ago/);
-  assert.match(String((await send({ permissionMode: 'full', from: 'mac', pickedAt: 1 }))?.note), /newer pick/);
-  assert.match(String((await send({ permissionMode: 'full', from: 'mac', pickedAt: undefined }))?.note), /newer pick/);
   assert.equal(mode(), 'auto');
   h.runner.threads.get(t.id)!.rec.outside = { source: 'email', since: '2026-12-25T00:00:00.000Z' } as never;
   const held = await send({ permissionMode: 'full', from: 'mac' });

@@ -214,14 +214,17 @@ impl Composer {
         }
     }
 
+    #[cfg(feature = "automation")]
     pub(crate) fn set_permission(&mut self, mode: &'static str, cx: &mut App) {
-        self.set_permission_lifting(mode, None, cx);
+        let shown_on = self.chip_data(cx).summary.and_then(|t| t.runner_id);
+        self.set_permission_lifting(mode, None, shown_on, cx);
     }
 
     fn set_permission_lifting(
         &mut self,
         mode: &'static str,
         lift_outside_since: Option<String>,
+        shown_on: Option<String>,
         cx: &mut App,
     ) {
         let mut params = json!({ "permissionMode": mode });
@@ -235,14 +238,10 @@ impl Composer {
         if let Some(since) = lift_outside_since.filter(|s| !s.is_empty()) {
             params["liftOutsideSince"] = json!(since);
         }
-        // The machine it's shown on, so a thread that has just moved isn't
-        // changed on the one it moved to (rpc.ts, mustReachShown).
-        if let Some(thread) = self
-            .chip_data(cx)
-            .summary
-            .filter(|_| self.thread_id.is_some())
-        {
-            params["runnerId"] = json!(thread.runner_id);
+        // The machine it was on when the menu was drawn, so a thread that has
+        // moved since isn't changed on the one it moved to (rpc.ts, mustReachShown).
+        if self.thread_id.is_some() {
+            params["runnerId"] = json!(shown_on);
         }
         self.change_thread(
             move |t| {
@@ -262,7 +261,13 @@ impl Composer {
     /// hold while a turn is active (`starting`, `running`, `waiting`) asks first
     /// via a cross-platform dialog and sends `liftOutsideSince` scoped to that
     /// hold's `since` timestamp only on confirm.
-    fn pick_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_permission(
+        &mut self,
+        mode: &'static str,
+        shown_on: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if mode == "full" {
             let data = self.chip_data(cx);
             if let Some(summary) = data.summary.as_ref() {
@@ -281,7 +286,8 @@ impl Composer {
                             .unwrap_or_else(|| outside.since.clone());
                         let entity = cx.entity().downgrade();
                         window.open_alert_dialog(cx, move |alert, _, _| {
-                            let (entity, since) = (entity.clone(), since.clone());
+                            let (entity, since, shown_on) =
+                                (entity.clone(), since.clone(), shown_on.clone());
                             alert
                                 .title(title)
                                 .description(detail)
@@ -291,10 +297,15 @@ impl Composer {
                                         .show_cancel(true),
                                 )
                                 .on_ok(move |_, _, cx| {
-                                    let since = since.clone();
+                                    let (since, shown_on) = (since.clone(), shown_on.clone());
                                     entity
                                         .update(cx, move |this, cx| {
-                                            this.set_permission_lifting("full", Some(since), cx)
+                                            this.set_permission_lifting(
+                                                "full",
+                                                Some(since),
+                                                shown_on,
+                                                cx,
+                                            )
                                         })
                                         .ok();
                                     true
@@ -305,7 +316,7 @@ impl Composer {
                 }
             }
         }
-        self.set_permission(mode, cx);
+        self.set_permission_lifting(mode, None, shown_on, cx);
     }
 
     #[cfg(feature = "automation")]
@@ -867,6 +878,7 @@ impl Composer {
             .into_any_element();
         }
         let elsewhere = !data.is_new && data.away.is_some();
+        let shown_on = data.summary.as_ref().and_then(|t| t.runner_id.clone());
         style::menu::popover(Popover::new("composer-permission"), cx)
             // Its chip's title may shrink to fit a narrow box.
             .trigger_style(StyleRefinement::default().min_w_0())
@@ -890,6 +902,7 @@ impl Composer {
                     .children(modes.iter().map(|m| {
                         let m = *m;
                         let (popover, composer) = (popover.clone(), composer.clone());
+                        let shown_on = shown_on.clone();
                         let subtitle = match (m, outside.as_ref()) {
                             ("full", Some(o)) => outside_full_help(o),
                             _ => permission_help(m),
@@ -912,7 +925,9 @@ impl Composer {
                             move |window, cx| {
                                 popover.update(cx, |s, cx| s.dismiss(window, cx));
                                 if let Some(c) = composer.upgrade() {
-                                    c.update(cx, |c, cx| c.pick_permission(m, window, cx));
+                                    c.update(cx, |c, cx| {
+                                        c.pick_permission(m, shown_on.clone(), window, cx)
+                                    });
                                 }
                             },
                         )

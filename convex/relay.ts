@@ -455,9 +455,8 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
       if (a.permissionMode !== undefined) {
         if (a.by !== undefined) throw bad("only the user changes the access of another machine's thread");
         if (!REMOTE_ACCESS_MODES.includes(a.permissionMode as never)) throw bad(`permissionMode must be one of ${REMOTE_ACCESS_MODES.join(', ')}`);
-        if (Object.keys(a).some((k) => k !== 'permissionMode' && k !== 'pickedAt' && a[k] !== undefined)) throw bad('an update changes one thing');
-        if (typeof a.pickedAt !== 'number' || !Number.isFinite(a.pickedAt)) throw bad('an access change says when it was picked');
-        out = { permissionMode: a.permissionMode, pickedAt: a.pickedAt };
+        if (Object.keys(a).some((k) => k !== 'permissionMode' && a[k] !== undefined)) throw bad('an update changes one thing');
+        out = { permissionMode: a.permissionMode };
         break;
       }
       // A login, model or effort change (API 77; effort from API 112): the

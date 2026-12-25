@@ -349,9 +349,8 @@ only way the app opens another runner's thread.
   main Mac's commands, `from: "mac"`, can carry them; an older backend's
   runner says it works once the backend is updated; or, on its own,
   `permissionMode` (`full`, `auto` or `ask`) from backend API 187, the
-  user's pick in the app, with `pickedAt` (ms) and finishing with
-  `{ permissionMode }`: that runner drops one over 30 seconds old or picked
-  before the last it applied; this
+  user's pick in the app, which finishes with `{ permissionMode }` and fails
+  if it isn't taken within 15 seconds. This
   runner, the backend and that runner each refuse an agent's, and that
   runner takes it only `from: "mac"` and refuses `full` while outside
   content holds the thread back; a folder or pool

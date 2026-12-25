@@ -108,6 +108,9 @@ const FORGET_MS = 30 * 60_000;
 const SWEEP_MS = 15_000;
 // How long an action waits to hear the other runner took it.
 const TAKE_MS = 20_000;
+// Longer than the backend lets an access change wait to be taken (convex/sync.ts
+// ACCESS_TAKE_MS), so one this gave up on is never applied after.
+const ACCESS_WAIT_MS = 25_000;
 const CALL_MS = 30_000;
 // A hibernate in words waits for that runner's model to say when (the app waits 150 s).
 const HIBERNATE_MS = 120_000;
@@ -2184,7 +2187,9 @@ export class Relay {
     throw new RpcError(ErrorCode.other, `${what} isn't possible through Convex yet. Do it on ${name}.`);
   }
 
-  private accessPickedAt = 0;
+  // Each thread's access changes, one at a time: two quick picks sent at once
+  // could reach Convex, and so apply, in either order.
+  private accessTurn = new Map<string, Promise<unknown>>();
 
   /**
    * The user switching another runner's thread's access in the app. Never an
@@ -2199,21 +2204,35 @@ export class Relay {
     }
     if (p.permissionMode === 'plan') this.unsupported(w, 'Putting it on Plan first');
     if (!isRemoteAccessMode(p.permissionMode)) throw new RpcError(ErrorCode.badParams, `permissionMode must be one of ${REMOTE_ACCESS_MODES.join(', ')}`);
-    // runnerId: where the app showed it, checked in rpc.ts (mustReachShown).
+    // Where the menu it was picked from showed it, always said.
+    if (p.runnerId !== w.runnerId) throw new RpcError(ErrorCode.notShownThere, `That thread is on ${name}, not where it was shown, so its access is as it was. Pick it again.`);
     if (Object.keys(p).some((k) => !['threadId', 'permissionMode', 'runnerId'].includes(k) && p[k] !== undefined)) {
       throw new RpcError(ErrorCode.badParams, `Change ${name}'s thread's access on its own, not with anything else.`);
     }
     this.needsBackend(w, ACCESS_API, 'Changing its access');
     const change = { permissionMode: p.permissionMode };
-    // Two quick picks can reach Convex in either order: that runner goes by this.
-    this.accessPickedAt = Math.max(this.accessPickedAt + 1, this.deps.clock.now());
-    const pickedAt = this.accessPickedAt;
+    const before = this.accessTurn.get(threadId);
+    const turn = this.sendAccess(w, change, before);
+    const settled = turn.then(() => undefined, () => undefined);
+    this.accessTurn.set(threadId, settled);
+    void settled.then(() => {
+      if (this.accessTurn.get(threadId) === settled) this.accessTurn.delete(threadId);
+    });
+    return await turn;
+  }
+
+  /** One access change, once the one before it (`before`) has settled. */
+  private async sendAccess(w: Watch, change: { permissionMode: (typeof REMOTE_ACCESS_MODES)[number] }, before: Promise<unknown> | undefined): Promise<{ thread: Record<string, unknown> }> {
+    const { threadId } = w;
+    const name = this.runnerName(w.runnerId);
     return await this.withMutation(threadId, async (stale) => {
       const tokens = this.beginOverrides(threadId, change);
       const late = `${name} hasn't answered, so its access may not have changed. Look again in a minute before picking it again.`;
       let done: { state: string; result?: unknown };
       try {
-        done = await this.command(w.runnerId, threadId, 'update', { ...change, pickedAt }, { done: true, late });
+        await before;
+        if (stale()) throw new RpcError(ErrorCode.threadNotFound, `Thread ${threadId} is no longer relayed.`);
+        done = await this.command(w.runnerId, threadId, 'update', change, { done: true, late, ms: ACCESS_WAIT_MS });
         // Queued with no live connection to hear back on.
         if (done.state !== 'done') throw new RpcError(ErrorCode.other, late);
       } catch (e) {

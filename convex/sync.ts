@@ -4183,7 +4183,7 @@ const ATTEMPT = /^[A-Za-z0-9_-]{8,64}$/;
 // A pending command its runner won't run, failed with a note for the phone.
 // Its words go, and its photos and videos once nothing else names them, as
 // a finished one's. False if the machine refused (it isn't pending now).
-export async function failUntaken(ctx: MutationCtx, c: Doc<'commands'>, type: 'THREAD_ELSEWHERE' | 'SENDER_GONE', note: string): Promise<boolean> {
+export async function failUntaken(ctx: MutationCtx, c: Doc<'commands'>, type: 'THREAD_ELSEWHERE' | 'SENDER_GONE' | 'TOO_LATE', note: string): Promise<boolean> {
   if ((await command.send(ctx, c._id, { type })).status !== 'done') return false;
   await cleanUntaken(ctx, c, note);
   if (type === 'SENDER_GONE' && c.kind === 'create' && c.threadId && c.issuerTokenId === undefined) {
@@ -4253,6 +4253,12 @@ async function mayConsume(ctx: QueryCtx | MutationCtx, caller: Caller, c: { runn
   return mayTake(caller, c) && !(await ownerFenced(ctx, caller, c.runnerId));
 }
 
+// The user's change to a thread's access (API 187) is taken within this or
+// never. The main Mac gives up later than this (relay.ts ACCESS_WAIT_MS) and
+// shows the old access again, so a runner that was away can't raise a thread
+// nobody is looking at. Timed here, by one clock, not by either machine's.
+const ACCESS_TAKE_MS = 15_000;
+
 export const takeCommand = mutation({
   // attempt (API 85): the runner's id for this take, the same each time it
   // asks again after an error. Without one (an older runner) a second ask
@@ -4268,13 +4274,14 @@ export const takeCommand = mutation({
     if (attempt !== undefined && !ATTEMPT.test(attempt)) throw new ConvexError({ kind: 'badArgs', message: 'attempt must be 8 to 64 letters, digits, - or _' });
     const c = await ctx.db.get(commandId);
     if (!c) return false;
+    const tooLate = c.kind === 'update' && c.args?.permissionMode !== undefined && Date.now() - c.createdAt > ACCESS_TAKE_MS;
     const cantStitch = Array.isArray(c.args?.videos) && c.args.videos.length > 0 && videos !== true;
     // This same take, asked again: it committed, but its answer never reached
     // the runner (a dropped connection), which would otherwise drop the
     // command and leave it taken with nobody running it. The machine's
     // sameAttempt guard says yes, and nothing changes.
     if (c.state === 'taken' && attempt !== undefined) {
-      if (cantStitch) return false;
+      if (cantStitch || tooLate) return false;
       if (!(await mayConsume(ctx, caller, c))) throw forbidden("take that command: it isn't for its runner");
       return (await command.send(ctx, commandId, { type: 'TAKE', attempt })).status === 'done';
     }
@@ -4285,6 +4292,10 @@ export const takeCommand = mutation({
     const gone = await senderGone(ctx, c);
     if (gone) {
       await failUntaken(ctx, c, 'SENDER_GONE', gone);
+      return false;
+    }
+    if (tooLate) {
+      await failUntaken(ctx, c, 'TOO_LATE', "It wasn't there to take it in time, so its access is as it was.");
       return false;
     }
     // After that check, so an older runner asking still settles a dead sender's video.
