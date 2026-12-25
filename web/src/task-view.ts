@@ -2,13 +2,10 @@
 // which tasks show, in what order, under which headings, and how subtasks
 // fold under their parent. Newest added first with no headings until the
 // sort or group menu says otherwise. No React here, so the tests run it bare.
-import { MENU_SORTS, columnOf, isReversed, isTaskSort, nameSort, type TaskSort } from './task-table.ts';
+import { columnOf, isReversed, isTaskSort, type TaskSort } from './task-table.ts';
 import { HEADED_GROUPS, isClosed, isToDo, type ProjectTask, type Shown } from './project-tasks.ts';
 
 export type TaskGroup = 'none' | 'status' | 'project' | 'priority';
-
-// What the Sort menu offers. The table's headings give more (task-table.ts).
-export const SORTS: { sort: TaskSort; label: string }[] = MENU_SORTS.map((sort) => ({ sort, label: nameSort(sort) }));
 
 export const GROUPS: { group: TaskGroup; label: string }[] = [
   { group: 'none', label: 'No grouping' },

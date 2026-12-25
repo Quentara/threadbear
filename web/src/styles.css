@@ -1379,6 +1379,13 @@ a.lab-review-head:hover { color: var(--muted); }
 .task-arrow { font-size: 11px; opacity: 0; }
 .task-heading:hover .task-arrow, .task-heading:focus-visible .task-arrow { opacity: 1; }
 .task-heading.on .task-arrow { color: var(--accent); opacity: 1; }
+/* Over the narrow list they slide sideways, out to the page's edges. */
+.task-headings.sliding { gap: 0; height: auto; margin: 0 calc(-1 * clamp(14px, 2vw, 32px)); padding: 0 clamp(4px, calc(2vw - 10px), 22px); overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; border-bottom: 1px solid var(--line); }
+.task-headings.sliding .task-heading { flex: none; height: 40px; margin: 0; padding: 0 10px; border-radius: 0; font-size: 13px; }
+.task-headings.sliding .task-heading:not(.on) .task-arrow { display: none; }
+.task-headings.sliding::-webkit-scrollbar { display: none; }
+.workspace .task-sorted { color: var(--text); font-weight: 600; }
+.task-labels .task-priority { margin-right: 6px; vertical-align: -1px; }
 .workspace .task-table .task-body { flex-wrap: nowrap; gap: 10px; min-height: 42px; padding: 0; }
 .workspace .task-table .task-title { flex: 0 1 auto; white-space: nowrap; }
 .task-table .task-group-head { padding-top: 13px; }

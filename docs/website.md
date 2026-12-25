@@ -81,8 +81,9 @@ Built 28 Oct 2026 (thread 66935d23).
   hidden, subtasks folded under their parent with a count. It's the Mac's
   table (`web/src/task-table.ts`, `task-table-view.tsx`): a click on a heading
   sorts by it, another turns that round, and the columns that don't fit go,
-  least missed first. With under 560 pixels for it, it's a list with a Sort
-  menu instead. Menus beside the add box group it and pick what shows. All of
+  least missed first. With under 560 pixels for it, it's a list with the
+  headings in a row over it that slides sideways (`SlidingHeadings`), as in the
+  phone apps, and what it's sorted by in bold on each row. Menus beside the add box group it and pick what shows. All of
   it is kept in the browser's storage. Filter by project or tag, save a task
   to Backlog with optional projects and tags, or select a row for its
   history and comments. These go directly to Convex even if the runner
@@ -97,7 +98,7 @@ Built 28 Oct 2026 (thread 66935d23).
   menu lists All tasks, the views, **＋ New view**, then the projects. A
   picked view gets the Mac's compact top (`web/src/view-top.tsx`): its
   name as the title (click to rename; Return saves, Escape cancels), a ⋯
-  menu (Rename, Duplicate, Delete), its counts and the Mac's named Sort,
+  menu (Rename, Duplicate, Delete), its counts and the Mac's named
   Group and Show tools, then its conditions as chips, edited as on the Mac
   (docs/protocol/task-workspace.md, "Saved views (desktop)", editing by hand): the op ▾ for the
   field's ops (is, is not, contains, is empty..., and for Due date is on,

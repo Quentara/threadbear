@@ -11,9 +11,9 @@ import { errorText } from './command';
 import { useTicks } from './project-tasks-view';
 import { Mark, NeedsYou, StatusWord } from './task-mark';
 import { cleanTitle, isClosed, memberships, projectLabel, shownOf, STATUS_LABELS, threadLive, withTicks, TASK_TITLE_MAX, type ProjectTask, type Shown } from './project-tasks';
-import { counts, GROUPS, lines, loadView, quietKey, rows, saveView, sections, SORTS, VIEW_DEFAULT, when, type Line, type Section, type Show, type View } from './task-view';
-import { fitColumns, nameSort, TABLE_MIN } from './task-table';
-import { TaskCells, TaskHeadings } from './task-table-view';
+import { counts, GROUPS, lines, loadView, quietKey, rows, saveView, sections, VIEW_DEFAULT, when, type Line, type Section, type Show, type View } from './task-view';
+import { columnOf, fitColumns, TABLE_MIN } from './task-table';
+import { Priority, SlidingHeadings, TaskCells, TaskHeadings } from './task-table-view';
 import { MenuChoice, Pop } from './menu';
 import { useClock } from './clock';
 import { go, threadPath, viewPath } from './route';
@@ -228,8 +228,6 @@ export function TasksPage({ token, runnerId, live, names, threads, saved: source
   ) : null;
   const applied = applySavedView(view, saved);
   const sortBy = (sort: View['sort']) => (saved && raw ? changeOpen(setOrder(raw, { sort })) : setView({ ...view, sort }));
-  // With no room for the table its rows are a list, and a menu sorts them.
-  const table = width >= TABLE_MIN;
   // What the view asks for, which the Show switches can't turn off here.
   const forced = saved ? applySavedView({ ...view, show: { closed: false, subtaskRows: false, agentAdded: false } }, saved).show : VIEW_DEFAULT.show;
   const pressing = saved?.builtin === 'pressing';
@@ -297,7 +295,6 @@ export function TasksPage({ token, runnerId, live, names, threads, saved: source
                 switches={view.show}
                 forced={forced}
                 setShow={(show) => setView({ ...view, show })}
-                sort={table ? undefined : sortBy}
                 group={(group) => changeOpen(setOrder(raw, { group }))}
               />
               <div className="view-top-find">{picker}{finder}</div>
@@ -333,7 +330,7 @@ export function TasksPage({ token, runnerId, live, names, threads, saved: source
         )}
         <div ref={rowsRef} className="task-capture-row">
           <Capture token={token} runnerId={runnerId} projects={names} saved={(id) => { setFilter(''); setSearch(''); select(id); }} />
-          {saved ? null : <ViewMenus view={view} setView={setView} headed={table} />}
+          {saved ? null : <ViewMenus view={view} setView={setView} />}
         </div>
         {shown.length ? (
           <WorkspaceList token={token} runnerId={runnerId} now={now} all={live} shown={shown} show={show} view={applied} width={width} sortBy={sortBy} showClosed={() => setView({ ...view, show: { ...view.show, closed: true } })} projects={names} selected={selected} select={select} finished={new Set(finished?.map((f) => f.taskId))} />
@@ -405,11 +402,10 @@ const SWITCHES: { key: keyof Show; label: string }[] = [
   { key: 'agentAdded', label: 'Tasks agents added' },
 ];
 
-// The three small menus beside the add box: which tasks show, their order,
-// and their headings. Each is blue while it's off its default. A saved view
-// has the Mac's named ones in its top instead (view-top.tsx). A table's
-// headings sort it, so with one (`headed`) there's no Sort.
-function ViewMenus({ view, setView, headed }: { view: View; setView: (v: View) => void; headed: boolean }) {
+// The two small menus beside the add box: which tasks show, and their groups.
+// Each is blue while it's off its default. A saved view has the Mac's named
+// ones in its top instead (view-top.tsx).
+function ViewMenus({ view, setView }: { view: View; setView: (v: View) => void }) {
   const showing = SWITCHES.some(({ key }) => view.show[key] !== VIEW_DEFAULT.show[key]);
   return (
     <div className="task-tools">
@@ -420,15 +416,6 @@ function ViewMenus({ view, setView, headed }: { view: View; setView: (v: View) =
           ))
         }
       </Pop>
-      {headed ? null : (
-        <Pop title={`Sort tasks: ${nameSort(view.sort)}`} icon={<Icon.Sort />} lit={view.sort !== VIEW_DEFAULT.sort}>
-          {(close) =>
-            SORTS.map(({ sort, label }) => (
-              <MenuChoice key={sort} icon={<Icon.Sort />} label={label} on={view.sort === sort} pick={() => { setView({ ...view, sort }); close(); }} />
-            ))
-          }
-        </Pop>
-      )}
       <Pop title={`Group tasks: ${GROUPS.find((g) => g.group === view.group)?.label}`} icon={<Icon.Stack />} lit={view.group !== VIEW_DEFAULT.group}>
         {(close) =>
           GROUPS.map(({ group, label }) => (
@@ -456,8 +443,9 @@ type ListProps = Runner & {
 };
 
 // The tasks, newest added first and in no groups until told otherwise: a table
-// whose headings sort it, or with no room for one, a list of two-line rows. A
-// row with subtasks folds them, with a count, and opens them in place; agent
+// whose headings sort it, or with no room for one, a list of two-line rows
+// under headings that slide, with what it's sorted by in bold on each. A row
+// with subtasks folds them, with a count, and opens them in place; agent
 // subtasks nobody has touched for two weeks sink into one dim line.
 function WorkspaceList({ token, runnerId, now, all, shown, show, view, width, sortBy, showClosed, projects, selected, select, finished }: ListProps) {
   const { ticks, sending, problem, setProblem, tick } = useTicks(token, runnerId);
@@ -482,11 +470,16 @@ function WorkspaceList({ token, runnerId, now, all, shown, show, view, width, so
     const t = line.task;
     const busy = sending.has(t.id);
     const note = t.details?.trim().split('\n')[0];
+    const by = columnOf(view.sort);
+    // What it's sorted by leads, in bold, when it's one of these.
+    const names = memberships(t).length ? projectLabel(t, projects) : '';
+    const tagged = t.tags?.join(', ');
+    const lead = by === 'project' ? names : by === 'tags' ? tagged : undefined;
     const secondary: string[] = [];
     if (depth > 0) {
       if (note) secondary.push(t.by && t.by !== 'you' ? `Why: ${note.replace(/^Why:\s*/, '')}` : note);
     } else {
-      secondary.push(labels(t, projects));
+      secondary.push(lead ? (by === 'tags' ? names : (t.tags ?? []).join(' · ')) : labels(t, projects));
       const parent = parentOf(t);
       if (parent) secondary.push(`Subtask of ${parent.title}`);
       else if (note) secondary.push(note);
@@ -517,14 +510,18 @@ function WorkspaceList({ token, runnerId, now, all, shown, show, view, width, so
           <button className="task-body" onClick={() => select(t.id)} title={`Open task ${t.title}`}>
             <span className="task-text">
               <span className={`task-title ${isClosed(t.state) ? 'closed' : ''}`}>{t.title}</span>
-              <span className="task-labels">{secondary.filter(Boolean).join(' · ')}</span>
+              <span className="task-labels">
+                {by === 'priority' ? <Priority priority={t.priority} /> : null}
+                {lead ? <b className="task-sorted">{lead}</b> : null}
+                {(lead && secondary.some(Boolean) ? ' · ' : '') + secondary.filter(Boolean).join(' · ')}
+              </span>
             </span>
             {line.needsYou ? <NeedsYou /> : null}
-            <StatusWord label={STATUS_LABELS[line.status]} heading={byStatus ? section.title : undefined} />
+            <StatusWord label={STATUS_LABELS[line.status]} heading={byStatus ? section.title : undefined} strong={by === 'status' && !line.needsYou} />
             {line.subtasks ? <span className="task-chip" title={`${line.subtasks[0]} of ${line.subtasks[1]} subtasks done`}><Icon.TurnDownRight />{line.subtasks[0]} of {line.subtasks[1]}</span> : null}
-            {t.threadIds.length ? <span className="task-chip" title={`${t.threadIds.length} linked ${t.threadIds.length === 1 ? 'thread' : 'threads'}`}><Icon.Bubbles />{t.threadIds.length}</span> : null}
+            {t.threadIds.length ? <span className={`task-chip ${by === 'threads' ? 'task-sorted' : ''}`} title={`${t.threadIds.length} linked ${t.threadIds.length === 1 ? 'thread' : 'threads'}`}><Icon.Bubbles />{t.threadIds.length}</span> : null}
             {finished.has(t.id) && !isClosed(t.state) ? <span className="task-agent-finished" title="An agent says this is finished. Tick it to mark it done">Agent finished</span> : null}
-            <span className="task-when">{when(t, view.sort, now)}</span>
+            <span className={`task-when ${by === 'added' || by === 'changed' || (by === 'due' && t.due) ? 'task-sorted' : ''}`}>{when(t, view.sort, now)}</span>
           </button>
         )}
       </li>
@@ -533,7 +530,7 @@ function WorkspaceList({ token, runnerId, now, all, shown, show, view, width, so
 
   return (
     <div className={`task-sections ${columns ? 'task-table' : ''}`}>
-      {columns ? <TaskHeadings columns={columns} sort={view.sort} sortBy={sortBy} /> : null}
+      {columns ? <TaskHeadings columns={columns} sort={view.sort} sortBy={sortBy} /> : <SlidingHeadings sort={view.sort} sortBy={sortBy} />}
       {problem ? (
         <div className="tasks-problem" role="alert">
           {problem}

@@ -1982,8 +1982,7 @@ parent, **N quiet for over two weeks**. Click it to see them. Nothing
 asks you about those. **Table**, **Columns** and **Calendar** lay the
 tasks out as the table, a board with a column for each status under its
 group, or a calendar (grouping is the table's own, and the other two
-have a **Sort** menu in place of the headings). A sort only the headings
-offer, such as by tag, shows on the phones as the nearest one they have. The calendar shows a month, Monday first, each task on
+have a **Sort** menu in place of the headings). The calendar shows a month, Monday first, each task on
 the day it's due, subtasks included: red once it's late, struck through
 once done. Use the arrows to change month and Today to come back. A day
 with more than four tasks shows three and **+N more**, which lists the
@@ -2160,7 +2159,11 @@ change or comment on a task there even while the Mac sleeps. Both show the same 
 Mac, newest added first, with the same group and show choices (the
 iPhone keeps them in the filter menu at the top right). On the website it's
 the Mac's table: click a heading to sort by it, and again to turn that round.
-In a narrow window it's a list, with a **Sort** menu. Each remembers its own.
+In a narrow window, and in the phone apps' **List**, the headings are a row
+over the tasks that slides sideways: **Due**, **Priority**, **Status**,
+**Name**, **Project**, **Tags**, **Threads**, **Added** and **Changed**. Tap
+one to sort by it, and again to turn that round. What you sorted by stands
+out in bold on each task. Each device remembers its own.
 
 On the iPhone, Tasks is a page of its own. The chips under its title are the
 Mac's views, each with its count of open tasks: **All**, **Needs you**,
@@ -2175,7 +2178,10 @@ chips, ＋, **Edit**, **Undo** and its ⋯ menu (Rename, Duplicate, Delete) work
 as on the Mac, and each change saves at once. Saying a view in your own words
 needs your Mac's Threadbear online and up to date, since its model reads the
 sentence; picking filters by hand works without it. Reordering views is on
-the Mac. A view's own sort and grouping hold while it's picked, and one
+the Mac. A view's own sort and grouping hold while it's picked. On the
+phones you can still tap a heading to sort a view another way: that leaves
+the view itself alone and lasts until you close the app, or pick **Use the
+view's own order** in the filter menu. A view
 that asks for done tasks, or tasks agents added, shows them whatever the
 filter menu says. The phone and the website only have open tasks and ones
 finished lately, so a view of done tasks shows the recent ones. The search

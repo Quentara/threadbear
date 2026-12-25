@@ -1,11 +1,11 @@
 // The Tasks page's table, as the Mac's (desktop/gpui/src/task_workspace/
 // table.rs): headings that sort when clicked, and each row's cells lined up
 // under them. Which columns there are, and which fit, is task-table.ts.
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { getToday, sayDay } from './days';
 import { memberships, projectLabel, STATUS_LABELS, type ProjectTask } from './project-tasks';
 import { NeedsYou } from './task-mark';
-import { clickHeading, columnOf, describeSort, getColumnWidth, HEADINGS, pointsUp, type TaskColumn, type TaskSort } from './task-table';
+import { clickHeading, columnOf, describeSort, getColumnWidth, HEADINGS, LIST_COLUMNS, pointsUp, type TaskColumn, type TaskSort } from './task-table';
 import { when, type Line } from './task-view';
 
 const layCell = (column: TaskColumn) => {
@@ -13,31 +13,55 @@ const layCell = (column: TaskColumn) => {
   return { className: `task-cell ${column}`, style: width === undefined ? undefined : { width } };
 };
 
+type SortProps = { sort: TaskSort; sortBy: (sort: TaskSort) => void };
+
 // A click on one sorts by it, another turns that round. Its tip says the
 // order a click gives.
-export function TaskHeadings({ columns, sort, sortBy }: { columns: TaskColumn[]; sort: TaskSort; sortBy: (sort: TaskSort) => void }) {
+function TaskHeading({ column, name, sort, sortBy }: SortProps & { column: TaskColumn; name: string }) {
+  const on = columnOf(sort) === column;
+  const next = clickHeading(column, sort);
+  const tip = `Sort by ${describeSort(next)}`;
+  return (
+    <button type="button" className={`task-heading ${on ? 'on' : ''}`} title={tip} aria-label={on ? `${name}, sorted by ${describeSort(sort)}. ${tip}` : `${name}. ${tip}`} onClick={() => sortBy(next)}>
+      {name}
+      <span className="task-arrow" aria-hidden="true">{pointsUp(on ? sort : next) ? '↑' : '↓'}</span>
+    </button>
+  );
+}
+
+export function TaskHeadings({ columns, ...rest }: SortProps & { columns: TaskColumn[] }) {
   return (
     <div className="task-headings">
-      {columns.map((column) => {
-        const on = columnOf(sort) === column;
-        const next = clickHeading(column, sort);
-        const tip = `Sort by ${describeSort(next)}`;
-        return (
-          <span key={column} {...layCell(column)}>
-            <button type="button" className={`task-heading ${on ? 'on' : ''}`} title={tip} aria-label={on ? `${HEADINGS[column]}, sorted by ${describeSort(sort)}. ${tip}` : `${HEADINGS[column]}. ${tip}`} onClick={() => sortBy(next)}>
-              {HEADINGS[column]}
-              <span className="task-arrow" aria-hidden="true">{pointsUp(on ? sort : next) ? '↑' : '↓'}</span>
-            </button>
-          </span>
-        );
-      })}
+      {columns.map((column) => <span key={column} {...layCell(column)}><TaskHeading column={column} name={HEADINGS[column]} {...rest} /></span>)}
+    </div>
+  );
+}
+
+// The same over a list with no room for the table, in one row that slides
+// sideways, as the phones have it (Mike picked it over a sort button and a
+// real table, 25 Dec 2026).
+export function SlidingHeadings({ sort, sortBy }: SortProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  // The one it's sorted by, when it's past the edge. Not for newest added, how
+  // the page starts: that would hide the first ones.
+  useLayoutEffect(() => {
+    const row = ref.current;
+    const on = row?.querySelector<HTMLElement>('.on');
+    if (!row || !on || sort === 'added') return;
+    const [left, right] = [on.offsetLeft, on.offsetLeft + on.offsetWidth];
+    if (left < row.scrollLeft) row.scrollLeft = left;
+    else if (right > row.scrollLeft + row.clientWidth) row.scrollLeft = right - row.clientWidth;
+  }, [sort]);
+  return (
+    <div ref={ref} className="task-headings sliding">
+      {LIST_COLUMNS.map((column) => <TaskHeading key={column} column={column} name={column === 'title' ? 'Name' : HEADINGS[column]} sort={sort} sortBy={sortBy} />)}
     </div>
   );
 }
 
 const BARS: Partial<Record<string, number>> = { high: 3, medium: 2, low: 1 };
 
-function Priority({ priority }: { priority: ProjectTask['priority'] }) {
+export function Priority({ priority }: { priority: ProjectTask['priority'] }) {
   if (!priority) return null;
   const tip = `${priority.charAt(0).toUpperCase()}${priority.slice(1)} priority`;
   if (priority === 'urgent') return <span className="task-priority urgent" role="img" aria-label={tip} title={tip}>!</span>;

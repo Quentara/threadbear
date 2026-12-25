@@ -59,6 +59,8 @@ shot save-task -ThreadbearOpen a4 -ThreadbearTaskWorkspace -ThreadbearSaveTask
 shot saved-task -ThreadbearOpen a4 -ThreadbearTaskWorkspace -ThreadbearSavedTask
 shot project -ThreadbearProject p_garden
 shot tasks -ThreadbearTasks -ThreadbearTasksLayout list
+shot tasks-sorted -ThreadbearTasks -ThreadbearTasksLayout list -taskSort due
+shot tasks-sorted-tags -ThreadbearTasks -ThreadbearTasksLayout list -taskSort tagsReversed
 shot tasks-board -ThreadbearTasks -ThreadbearTasksLayout board
 shot tasks-month -ThreadbearTasks -ThreadbearTasksLayout month
 shot tasks-month-undated -ThreadbearTasks -ThreadbearTasksLayout month -ThreadbearTasksUndated

@@ -57,8 +57,7 @@ import {
 } from './task-view-edit';
 import { STATUS_LABELS, type ProjectTask } from './project-tasks';
 import { Mark } from './task-mark';
-import { nameSort } from './task-table';
-import { GROUPS, SORTS, VIEW_DEFAULT, type Show, type View } from './task-view';
+import { GROUPS, VIEW_DEFAULT, type Show, type View } from './task-view';
 import { BADGE_COLORS, isDateOp, otherJoin, readClause, type BadgeColor, type Join, type ViewClause } from './task-views';
 import type { ViewParser } from './view-parse';
 
@@ -986,8 +985,7 @@ const SWITCHES: { key: keyof Show; label: string }[] = [
 // the view's own and saved on it; the Show switches are this browser's, and
 // one the view asks for is ticked and fixed. With no `sort` a table's headings
 // do it, and there's no Sort.
-export function OrderTools({ shown, switches, forced, sort, group, setShow }: { shown: View; switches: Show; forced: Show; sort?: (s: View['sort']) => void; group: (g: View['group']) => void; setShow: (s: Show) => void }) {
-  const sortMenu = useOpen();
+export function OrderTools({ shown, switches, forced, group, setShow }: { shown: View; switches: Show; forced: Show; group: (g: View['group']) => void; setShow: (s: Show) => void }) {
   const groupMenu = useOpen();
   const showMenu = useOpen();
   const groupLabel = shown.group === 'none' ? 'None' : (GROUPS.find((g) => g.group === shown.group)?.label ?? '');
@@ -1001,13 +999,6 @@ export function OrderTools({ shown, switches, forced, sort, group, setShow }: { 
   );
   return (
     <div className="view-tools">
-      {sort ? (
-        <Hung open={sortMenu.open} close={sortMenu.close} trigger={tool('Sort', nameSort(shown.sort), shown.sort !== VIEW_DEFAULT.sort, 'Sort tasks', sortMenu)}>
-          {SORTS.map(({ sort: s, label }) => (
-            <MenuChoice key={s} icon={<Icon.Sort />} label={label} on={shown.sort === s} pick={() => { sort(s); sortMenu.close(); }} />
-          ))}
-        </Hung>
-      ) : null}
       <Hung open={groupMenu.open} close={groupMenu.close} trigger={tool('Group', groupLabel, shown.group !== VIEW_DEFAULT.group, 'Group tasks', groupMenu)}>
         {GROUPS.map(({ group: g, label }) => (
           <MenuChoice key={g} icon={<Icon.Stack />} label={label} on={shown.group === g} pick={() => { group(g); groupMenu.close(); }} />

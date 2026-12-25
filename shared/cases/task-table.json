@@ -1,6 +1,6 @@
 {
-  "about": "The orders the Tasks table's headings give. `expect` is the tasks' numbers in the order `sort`, with the ones in `needsYou` waiting on the user, and `menu` the nearest order an app from before the table knows (a saved view's `sort`, beside its `order`).",
-  "platforms": ["desktop", "web"],
+  "about": "The orders the headings of the Tasks table, and of the phones' list, give. `expect` is the tasks' numbers in the order `sort`, with the ones in `needsYou` waiting on the user, and `menu` the nearest order an app from before the table knows (a saved view's `sort`, beside its `order`).",
+  "platforms": ["desktop", "web", "ios", "android"],
   "projects": [["p1", "Walkies"], ["p2", "blog"]],
   "needsYou": ["t2"],
   "tasks": [
