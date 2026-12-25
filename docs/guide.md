@@ -1141,7 +1141,10 @@ narrows it by title or folder, or by the start of a thread's id (a number
 is only looked for in titles until it's six digits long), and archived
 threads show once you've typed something, after the rest. Up and
 Down move, Return, Tab or a click puts the thread in as its chip, and Esc
-closes the list. A Markdown heading or a search with no matches leaves it shut.
+closes the list until you start another `#`. The search can have spaces in
+it, as titles do (`#photo sync`), and while it matches something, Return
+picks from the list rather than sending. A Markdown heading, a space after a
+number (`#27 `) or a search with no matches leaves it shut.
 
 With **Tasks** on, the same list includes tasks. Type `#27` or part of a
 title like `#upload`, then press Return or Tab, or click a result. An exact
