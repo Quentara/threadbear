@@ -43,6 +43,8 @@ const RETRY_MAX_MS = 3600_000;
 const role: 'index' | 'query' = (workerData as { role?: 'index' | 'query' } | undefined)?.role ?? 'index';
 let index: ArchiveIndex | undefined;
 let known: KnownValues | undefined;
+// Set to 1 by the runner once nobody waits for the answer being made (said).
+let stopped: Int32Array | undefined;
 // Each thread's newest cuts (rewinds and withheldSeqs), as the last message
 // that carried them said (update, threads, catchUp: the runner reads a
 // thread's record just as it posts, so a later message is never older).
@@ -397,7 +399,7 @@ function open(req: Extract<ArchiveRequest, { kind: 'init' }>): void {
   threadsDir = req.threadsDir;
   // A rebuild carries its old rows' masked text a slice at a time, one a
   // message (excludeSome's openMore): until it's open, nothing else touches it.
-  index = new ArchiveIndex({ dbFile: req.dbFile, threadsDir: req.threadsDir, scrub, maskSpans, maskedBy, readOnly: role === 'query', sliced: true, warn: (log) => post({ log }), asked });
+  index = new ArchiveIndex({ dbFile: req.dbFile, threadsDir: req.threadsDir, scrub, maskSpans, maskedBy, readOnly: role === 'query', sliced: true, warn: (log) => post({ log }), asked: () => asked() || (stopped !== undefined && Atomics.load(stopped, 0) === 1) });
   if (index.open) opened();
 }
 
@@ -546,6 +548,14 @@ function answer(req: ArchiveRequest): unknown {
       return undefined;
     case 'search':
       return index.search(req.options);
+    case 'said':
+      // Another of its asker's came since: it's stopped where it is, or before it's begun.
+      stopped = req.stop;
+      try {
+        return index.said(req.options);
+      } finally {
+        stopped = undefined;
+      }
     case 'changed':
       return index.recordsSince(req.since);
     case 'range':

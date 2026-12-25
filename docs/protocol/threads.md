@@ -813,6 +813,53 @@ stops, and never left behind by an ask that used it. With none warm,
 `ask.threads` starts one and waits. Each ask is one line in the model
 ledger (`feature: "ask"`).
 
+## Searching what was said
+
+With thread search on (the `archiveSearch` experiment, docs/experiments.md),
+the app can ask for the threads some words were said in: `threads.said`
+over the index on the runner's own computer. This computer's threads
+only, and nothing goes to the backend. A runner without the experiment
+answers `{ threads: [], off: "experiment" }`, and one from before the
+method `-32601`: the app shows nothing extra for either.
+
+```ts
+type SaidThread = {
+  threadId: string
+  seq: number                       // the event to open the thread at (threads.events)
+  who?: "you" | "agent" | "tool"    // tolerate others; missing for a schedule's message and Threadbear's own notes
+  line: string                      // one line around the first matching word, up to about 200 characters, "…" where cut
+  at?: string                       // ISO 8601, when it was said
+}
+```
+
+- One event a thread, the best match, best thread first (as
+  `search_threads` ranks them), 30 unless `limit` says otherwise. What
+  tools were asked and what they answered count too.
+- The last word is taken as the start of one, from three letters: "waln"
+  finds "walnut". Accents and case don't matter. When that finds too much
+  to go through in time, the words as they stand are looked for as well.
+  Common words are left out beside a rarer one, or the start of one.
+- A newer question from the same connection replaces the one before it,
+  which ends at once with `{ threads: [], replaced: true }`. Another
+  window's are its own.
+- It stops after 1.5 seconds with what it has and `partial: true`: there
+  may be more threads, or better ones. A question can also wait for
+  another window's to end, and the first in a while for its worker to
+  start (about 0.1 s), so the app goes by the answer, not a clock.
+- It has a worker of its own, so an agent's `search_threads` and the
+  index's writer never wait for it.
+- It doesn't wait for the index to catch up, so what was said in the last
+  few seconds can be missing. Right after thread search is switched on, so
+  can threads not indexed yet.
+- Private threads and ones no longer here are left out as `search_threads`
+  leaves them out, and so is a message that's been edited away or withheld,
+  at once. A line is masked again with the secret values known now.
+- For the user's own app. Any thread's key is refused, at every access
+  mode: an agent has `search_threads`, with its own rules.
+
+A message Threadbear itself wrote to a thread can say `"you"`: the index
+doesn't keep who sent a message, only its words.
+
 ## Searching Agent Archive
 
 With the `archive` experiment on (docs/experiments.md) and Agent Archive

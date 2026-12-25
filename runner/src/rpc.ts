@@ -1407,7 +1407,7 @@ export class RpcServer {
           return this.opts.relay.logins(reqString(p, 'runnerId'));
         }
         const methods = this.opts.methods;
-        if (methods && Object.hasOwn(methods, method)) return methods[method](p, { user: conn.caller === undefined && conn.owner === true && !conn.ownJob });
+        if (methods && Object.hasOwn(methods, method)) return methods[method](p, { user: conn.caller === undefined && conn.owner === true && !conn.ownJob, conn: conn.id });
         throw new RpcError(ErrorCode.methodNotFound, `Unknown method ${method}`);
       }
     }

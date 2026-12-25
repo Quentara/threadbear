@@ -14,13 +14,13 @@ import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredMod
 import { API_VERSION } from './version';
 import { carryOnArg } from './relay';
 import { pushOff } from './pushHealth';
-import { searchLine, whoSaid } from './searchLine';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
 import { commandStorageIds, countTasks, listTaskActivity, recordPhoneActivity, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, keptTaskUsage, MAX_FILES_PER_COMMAND, readEventBody, storedTask, takeBounded, taskRow, TASK_READ_BYTES, taskUsage } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
 import { HEADS_MARK } from './projectHeads';
 import { describeTaskChanges, listTaskChanges } from '../runner/src/task-changes';
 import { badProjectTask, findAskTaskProblem, findTaskChangesProblem, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_RUNNER, TASK_AUTO_FIELDS, TASK_DOC_MAX, TASK_NUMBER_MAX, TASK_TEXT_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
+import { searchLine, whoSaid } from '../runner/src/search-line';
 import { findParseViewProblem } from '../runner/src/task-view-limits';
 import { notesOf } from './projectNotes';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';

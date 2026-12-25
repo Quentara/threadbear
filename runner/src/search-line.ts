@@ -1,5 +1,6 @@
-// The line of a message a search shows under the thread it found (phone:search
-// with `why`): pure, so a test can run it.
+// The line of a message a search shows under the thread it found: for the
+// website and the phones in Convex (phone:search with `why`), for the desktop
+// here (threads.said, archive-index.ts). Pure, so a test can run it.
 
 // Two rows of a phone or the website's sidebar hold about this much, with the
 // matched word near the start, so an app with room for one can cut the rest.
@@ -17,13 +18,26 @@ const JOINS = /^[\p{M}\u200d\u{1f3fb}-\u{1f3ff}\u{e0020}-\u{e007f}]/u;
 // Other flags are two of these.
 const FLAG_HALF = /^[\u{1f1e6}-\u{1f1ff}]/u;
 
+/**
+ * What a search matched, so the line is found by the same: these words whole,
+ * and `start` as the beginning of one. `word` and `fold`: what it takes for a
+ * word, and how it compares two (the thread index's: archive-snippet.ts).
+ */
+export type Matched = { whole: string[]; start?: string; word: RegExp; fold: (word: string) => string };
+
 // Words as Convex's search has them: whole, lowercase, the last one a prefix.
-function wordTest(words: string): (word: string) => string | undefined {
-  const terms = (words.toLowerCase().match(WORD) ?? []).slice(0, 16);
-  const last = terms.pop();
+function asConvex(words: string): Matched {
+  const whole = (words.toLowerCase().match(WORD) ?? []).slice(0, 16);
+  const start = whole.pop();
+  return { whole, ...(start === undefined ? {} : { start }), word: WORD, fold: (word) => word.toLowerCase() };
+}
+
+function wordTest({ whole, start, fold }: Matched): (word: string) => string | undefined {
+  const terms = new Set(whole.map(fold));
+  const last = start === undefined ? undefined : fold(start);
   return (word) => {
-    const w = word.toLowerCase();
-    return terms.includes(w) ? w : last !== undefined && w.startsWith(last) ? last : undefined;
+    const w = fold(word);
+    return terms.has(w) ? w : last !== undefined && w.startsWith(last) ? last : undefined;
   };
 }
 
@@ -65,10 +79,10 @@ function plain(md: string): string {
 // Where the line should be: the first matched word, or with more than one
 // asked for, the first with the most of them beside it ("the walnut", not the
 // first "the").
-function matchAt(text: string, words: string): number | undefined {
-  const test = wordTest(words);
+function matchAt(text: string, matched: Matched): number | undefined {
+  const test = wordTest(matched);
   const hits: { at: number; term: string }[] = [];
-  for (const m of text.matchAll(WORD)) {
+  for (const m of text.matchAll(matched.word)) {
     const term = test(m[0]);
     if (term !== undefined) hits.push({ at: m.index, term });
   }
@@ -82,13 +96,14 @@ function matchAt(text: string, words: string): number | undefined {
   return best;
 }
 
-export function searchLine(message: string, words: string): string {
+export function searchLine(message: string, words: string | Matched): string {
+  const matched = typeof words === 'string' ? asConvex(words) : words;
   let text = plain(message);
-  let at = matchAt(text, words);
+  let at = matchAt(text, matched);
   // Only in what's left out, a link's address say.
   if (at === undefined) {
     const raw = message.replace(/\s+/g, ' ').trim();
-    at = matchAt(raw, words);
+    at = matchAt(raw, matched);
     if (at !== undefined) text = raw;
   }
   const from = at === undefined || at <= BEFORE + TO_SPACE ? 0 : cutAt(text, at - BEFORE, 1);

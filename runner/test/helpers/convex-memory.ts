@@ -28,6 +28,7 @@ import * as archiveSegment from '../../src/archive-segment.ts';
 import * as archiveFind from '../../src/archive-find.ts';
 import * as archiveSaid from '../../src/archive-said.ts';
 import * as archiveTexts from '../../src/archive-texts.ts';
+import * as searchLine from '../../src/search-line.ts';
 import { objectProblem, problem } from './convex-validate.ts';
 
 const CONVEX = path.join(import.meta.dirname, '../../../convex');
@@ -107,6 +108,7 @@ const fakes: Record<string, Record<string, unknown>> = {
   '../runner/src/archive-find': archiveFind,
   '../runner/src/archive-said': archiveSaid,
   '../runner/src/archive-texts': archiveTexts,
+  '../runner/src/search-line': searchLine,
   'convex/values': { v, ConvexError },
   // An http.ts's router keeps its routes, so a test can call one's handler
   // (relay-clear.test.ts plays the relay's /clear).

@@ -20,12 +20,12 @@ export function findNext(rows: ReadonlyMap<number, unknown>, hasMore: boolean, s
 
 const WORD = /[\p{L}\p{N}]+/gu;
 
-/** The words of a search it looks for: 16 at most, as the search itself takes (convex/searchLine.ts). */
+/** The words of a search it looks for: 16 at most, as the search itself takes (runner/src/search-line.ts). */
 export function searchWords(words: string): string[] {
   return (words.toLowerCase().match(WORD) ?? []).slice(0, 16);
 }
 
-/** Where the words searched for are in a stretch of text: whole words, the last a prefix, as the search matches them (convex/searchLine.ts). */
+/** Where the words searched for are in a stretch of text: whole words, the last a prefix, as the search matches them (runner/src/search-line.ts). */
 export function wordSpans(text: string, words: string): [number, number][] {
   const terms = searchWords(words);
   const last = terms.pop();

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { call, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
-import { searchLine } from '../../../convex/searchLine.ts';
+import { searchLine } from '../../src/search-line.ts';
 
 const TOKEN = 'phone-token';
 const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
