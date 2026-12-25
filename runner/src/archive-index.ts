@@ -26,13 +26,15 @@ import zlib from 'node:zlib';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { openSqlite } from './sqlite.ts';
 import type { PersistedEvent } from './protocol.ts';
-import { DocBuilder, exactMatch, inputText, rankedMatch, RECENCY_BOOST, recencyFactor, snippet, type RawDoc } from './archive-docs.ts';
+import { DocBuilder, exactMatch, inputText, rankedMatch, RECENCY_BOOST, recencyFactor, type RawDoc } from './archive-docs.ts';
 import { ftsTokens } from './archive-segment.ts';
 import { SCRUB_RULES_VERSION, scrubEveryString } from './redaction.ts';
 import { firstOwnSeq, MAX_BLOCK_TEXT, type ArchiveBlock } from './archive-format.ts';
 import { dayStart, layout, periodOf, UNDATED_END, type Period } from './archive-periods.ts';
 import { NAMES, type LeftOut } from './archive-progress.ts';
+import { allListed, MOST_REPLACED, replacesFor, type Live } from './archive-put.ts';
 import type { DirtOf, PeriodState, Last } from './archive-schedule.ts';
+import { snippet } from './archive-snippet.ts';
 import { prove, type Firsts, type Proof } from './archive-proof.ts';
 import { EARLIER, TOO_LONG } from './withhold.ts';
 import { applySpans, clipSpans, mergeSpans, sameSpans, unionSpans, type Span } from './secret-values.ts';
@@ -137,10 +139,11 @@ export type Confirm = { id: string; through: number; high?: number; rev?: number
 // takes, below that of anything sent after (archive-build.ts, guard 6).
 // `dseq`: the last touch's as the snapshot was taken (guard 7: a build put
 // clears only its periods' days touched at or before it, buildDone).
-// `left`: the threads it left out, or some of, and noted.
+// `left`: the threads it left out, or some of, and noted. `lacks`: those or others
+// changed since they went up, so what it's put in place of may have text it hasn't.
 // `last`: with a period that has no end, the time of the last row there was, from its start on.
 type BuildThread = { n: number; id: string; from: number; through: number; holes: Hole[]; num?: number };
-export type BuildSnapshot = { left: string[]; buildGen: number; newestKnown: number; mark: string; buildSeq: number; builtRev: number; dseq: number; at: number; last?: number; periods: (Period & { threads: BuildThread[] })[] };
+export type BuildSnapshot = { left: string[]; lacks: boolean; buildGen: number; newestKnown: number; mark: string; buildSeq: number; builtRev: number; dseq: number; at: number; last?: number; periods: (Period & { threads: BuildThread[] })[] };
 
 /** The UTC hour a row's time is dirt for (dirt_hour table): -1 for undated, before 2024. */
 function dirtHour(ts: number): number {
@@ -238,7 +241,7 @@ type State = { n: number; builder: DocBuilder; pos: number; rewound: Cut[]; move
 // `settled`: the last seq whose documents are as they'll stay (nothing
 // before it still waits on a tool), or -1. `redo`: the lowest seq whose
 // documents changed after they were in (a tool withheld at last, a rewind,
-// other cuts, the file rewritten), until the upload has seen it. `movedIn`:
+// other cuts, the file rewritten), until the upload has seen it. `movedAt`: when it came here in a move, near enough (its first row since). `movedIn`:
 // the seq of the last "Moved from" note, so the events before it are
 // another runner's and never uploaded from here, or -1.
 // `redo`: what changed from that seq on since it was uploaded. `again`: its
@@ -258,7 +261,7 @@ export type Refusal = { seq: number; tries: number; at: number; until: number; d
 function wholeFile(size: number): boolean {
   return size >= 0;
 }
-export type UploadState = { id: string; settled: number; redo?: number; again?: number; movedIn: number; lastTs: number; whole: boolean; seq: number; sent: number; refusal?: Refusal };
+export type UploadState = { id: string; settled: number; redo?: number; again?: number; movedIn: number; movedAt?: number; lastTs: number; whole: boolean; seq: number; sent: number; refusal?: Refusal };
 // Where a scan is (scanStep): the thread, the next row, the `cov` it started
 // from and the epoch it looks up to, the piece before (for a value across
 // two), and whether it's done with this thread.
@@ -334,8 +337,12 @@ export class ArchiveIndex {
   // Said once an index (the worker's log): a row whose spans can't be read.
   private warn: (message: string) => void;
   private warned = false;
+  // Whether its worker is to go (worker-end.ts): looked at in everything
+  // here that may go on for more than a second or so and isn't one
+  // statement of SQLite's.
+  private asked: () => boolean;
 
-  constructor(o: { dbFile: string; threadsDir: string; scrub: (text: string) => string; maskSpans?: MaskSpans; maskedBy?: () => number; readOnly?: boolean; sliced?: boolean; holdMs?: number; now?: () => number; clock?: () => number; warn?: (message: string) => void }) {
+  constructor(o: { dbFile: string; threadsDir: string; scrub: (text: string) => string; maskSpans?: MaskSpans; maskedBy?: () => number; readOnly?: boolean; sliced?: boolean; holdMs?: number; now?: () => number; clock?: () => number; warn?: (message: string) => void; asked?: () => boolean }) {
     this.threadsDir = o.threadsDir;
     // The wall clock periods are laid out by (archive-periods.ts).
     this.clock = o.clock ?? Date.now;
@@ -350,6 +357,7 @@ export class ArchiveIndex {
     this.maskSpans = o.maskSpans ?? (() => []);
     this.maskedBy = o.maskedBy ?? (() => 0);
     this.warn = o.warn ?? (() => {});
+    this.asked = o.asked ?? (() => false);
     const want = `${FORMAT}/${SCRUB_RULES_VERSION}`;
     if (o.readOnly) {
       this.db = openSqlite(o.dbFile, { readOnly: true });
@@ -439,7 +447,7 @@ export class ArchiveIndex {
    * A rebuild's next slice, for about `maxMs`: true once the index is open
    * (its old rows' masked text kept, the old tables dropped, the new ones
    * made). Each slice is kept as it ends, so a start stopped in one loses
-   * only it.
+   * only it. One asked to go ends it early.
    */
   openMore(maxMs: number): boolean {
     const want = this.rebuilding;
@@ -631,7 +639,9 @@ export class ArchiveIndex {
     // Spans whose segment was too big for one put: laid out smaller from then on (archive-periods.ts, layout).
     this.db.exec('CREATE TABLE IF NOT EXISTS seg_big(t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, PRIMARY KEY(t0, t1))');
     // When it was found so (a try, for the wait between joins: lastTried).
-    if (!(this.db.prepare('PRAGMA table_info(seg_big)').all() as { name: string }[]).some((c) => c.name === 'at')) this.db.exec('ALTER TABLE seg_big ADD COLUMN at INTEGER');
+    // `many`: cut for how many live segments it had, not its size (noteBig).
+    const has = (this.db.prepare('PRAGMA table_info(seg_big)').all() as { name: string }[]).map((c) => c.name);
+    for (const c of ['at', 'many']) if (!has.includes(c)) this.db.exec(`ALTER TABLE seg_big ADD COLUMN ${c} INTEGER`);
     // Two counters that only go up: a touch's (`dseq`) and a build's (`buildSeq`).
     this.db.exec("INSERT OR IGNORE INTO meta(key, value) VALUES('dseq', '0'); INSERT OR IGNORE INTO meta(key, value) VALUES('buildSeq', '0')");
     // Threads a snapshot left out whole that it would otherwise have built
@@ -646,6 +656,13 @@ export class ArchiveIndex {
     // have gone up): dropped from Convex once, then 0 (archive-upload.ts).
     this.db.exec('CREATE TABLE IF NOT EXISTS excluded(id TEXT PRIMARY KEY, maybe INTEGER NOT NULL DEFAULT 1)');
     if (!(this.db.prepare('PRAGMA table_info(excluded)').all() as { name: string }[]).some((c) => c.name === 'maybe')) this.db.exec('ALTER TABLE excluded ADD COLUMN maybe INTEGER NOT NULL DEFAULT 1');
+    // Threads Convex holds text of from before a command given as a tool's
+    // name was left out of what goes up (archive-format.ts toolName), each
+    // with the first seq with one: listed once (findNamed), sent again a few
+    // at a time (takeNamed), and here until Convex has dropped it (clearRedo).
+    // -1: not read in when they were listed, so looked at once it is (catchUp).
+    // By id, as `kept` is, so a rebuild leaves it.
+    this.db.exec('CREATE TABLE IF NOT EXISTS named(id TEXT PRIMARY KEY, seq INTEGER NOT NULL)');
     // The secret values the archive's upload has known, by keyed hash (never
     // the values), each with the epoch it was learned in (noteValues).
     this.db.exec('CREATE TABLE IF NOT EXISTS vals(h TEXT PRIMARY KEY, epoch INTEGER NOT NULL, present INTEGER NOT NULL)');
@@ -686,7 +703,7 @@ export class ArchiveIndex {
   private stopwatch(): void {
     this.db.function('tb_live', { deterministic: false, varargs: false }, () => {
       if (this.late) return 0;
-      if (Date.now() <= this.deadline) return 1;
+      if (Date.now() <= this.deadline && !this.asked()) return 1;
       this.late = true;
       return 0;
     });
@@ -885,7 +902,7 @@ export class ArchiveIndex {
       return undefined;
     };
     const started = Date.now();
-    const over = () => maxMs !== Infinity && Date.now() - started >= maxMs;
+    const over = () => this.asked() || (maxMs !== Infinity && Date.now() - started >= maxMs);
     // How far the scan got, and the next piece of an event part carried.
     const [scanned, partAt] = (at ?? '-1').split(':');
     let from = Number(scanned);
@@ -1130,6 +1147,7 @@ export class ArchiveIndex {
       if (r) this.dropThread(r);
       this.write('DELETE FROM left_out WHERE id = ?', id);
       this.write('DELETE FROM kept WHERE id = ?', id);
+      this.write('DELETE FROM named WHERE id = ?', id);
       this.dropKept(id);
       this.write('DELETE FROM refusals WHERE id = ?', id);
       this.write('INSERT OR IGNORE INTO excluded(id, maybe) VALUES (?, ?)', id, maybe);
@@ -1513,6 +1531,7 @@ export class ArchiveIndex {
         // Read to its end: whole now, so a build takes it; one a snapshot
         // left out for being part read has its days there touched.
         if (done) this.touchLeftOut(id, 'part');
+        if (done) this.lookNamed(id);
         this.saveCount();
         this.flushTouch();
         this.db.exec('COMMIT');
@@ -1551,6 +1570,13 @@ export class ArchiveIndex {
 
   private noteLost(base: number, seq: number, ts: number, kind: Lost): void {
     this.write('INSERT OR REPLACE INTO lost(id, ts) VALUES (?, ?)', base + Math.max(0, Math.min(MAX_SEQ, seq)) * PIECES + LOST.indexOf(kind), ts);
+  }
+
+  // Between two pieces of one event, which may have a file of any size to
+  // read: asked to go, the read of its thread is thrown away (catchUp's
+  // ROLLBACK), as half an event can't be kept.
+  private goOn(): void {
+    if (this.asked()) throw new Error('its worker was asked to go');
   }
 
   private put(id: string, base: number, doc: RawDoc): void {
@@ -1597,6 +1623,7 @@ export class ArchiveIndex {
       let i = 0;
       // Each piece is scrubbed as it's given out, so what was masked since it last asked is that piece's.
       for (const p of pieces) {
+        this.goOn();
         const vm = this.maskedBy();
         if (typeof p === 'string') this.insert(at + i++, p, doc.ts, doc.kind, doc.tool, p, vm);
         else {
@@ -1604,7 +1631,9 @@ export class ArchiveIndex {
           this.insert(at + i++, p.note, doc.ts, doc.kind, doc.tool, '');
         }
       }
-    } catch {
+    } catch (e) {
+      // Asked to go (goOn).
+      if (this.asked()) throw e;
       // The check itself failed: nothing of it goes in.
       this.dropSeqs(base, doc.seq, doc.seq);
       this.insert(at, '', doc.ts, 'withheld:the secret check failed', doc.tool);
@@ -1634,7 +1663,10 @@ export class ArchiveIndex {
   private putKept(at: number, doc: RawDoc, kept: KeptPiece[]): void {
     const count = kept[0]!.count;
     if (kept.length !== count || kept.some((k, i) => k.bad || k.piece !== i)) throw new Error('a kept piece is missing or would not inflate');
-    const pieces = kept.map((k) => ({ text: k.text ? zlib.inflateRawSync(k.text).toString('utf8') : '', note: k.note === 1, vm: k.vm === -1 ? this.gen : k.vm }));
+    const pieces = kept.map((k) => {
+      this.goOn();
+      return { text: k.text ? zlib.inflateRawSync(k.text).toString('utf8') : '', note: k.note === 1, vm: k.vm === -1 ? this.gen : k.vm };
+    });
     const out: typeof pieces = [];
     for (let i = 0; i < pieces.length; ) {
       if (pieces[i]!.note) {
@@ -1648,6 +1680,7 @@ export class ArchiveIndex {
     }
     this.maskedBy();
     out.forEach((p, i) => {
+      this.goOn();
       if (p.note) {
         this.noteLost(at - (at % THREAD), doc.seq, doc.ts, 'cut');
         this.insert(at + i, p.text, doc.ts, doc.kind, doc.tool, '', 0, true);
@@ -2177,11 +2210,12 @@ export class ArchiveIndex {
 
   /** Every thread in the index, newest first, as the upload needs it. */
   uploadState(): UploadState[] {
-    const rows = this.read('SELECT t.id, t.settled, t.redo, t.again, t.moved_in, t.size, t.seq, t.sent, coalesce(t.last_ts, 0) AS last, f.seq AS fseq, f.tries, f.at, f.until, f.fordrop FROM threads t LEFT JOIN refusals f ON f.id = t.id ORDER BY last DESC').all() as { id: string; settled: number; redo: number | null; again: number; moved_in: number; size: number; seq: number; sent: number; last: number; fseq: number | null; tries: number | null; at: number | null; until: number | null; fordrop: number | null }[];
+    const rows = this.read(`SELECT t.id, t.settled, t.redo, t.again, t.moved_in, CASE WHEN t.moved_in > 0 THEN coalesce((SELECT r.ts FROM rows r WHERE r.id >= t.n * ${THREAD} + t.moved_in * ${PIECES} AND r.id < (t.n + 1) * ${THREAD} ORDER BY r.id LIMIT 1), t.last_ts) END AS moved_ts, t.size, t.seq, t.sent, coalesce(t.last_ts, 0) AS last, f.seq AS fseq, f.tries, f.at, f.until, f.fordrop FROM threads t LEFT JOIN refusals f ON f.id = t.id ORDER BY last DESC`).all() as { id: string; moved_ts: number | null; settled: number; redo: number | null; again: number; moved_in: number; size: number; seq: number; sent: number; last: number; fseq: number | null; tries: number | null; at: number | null; until: number | null; fordrop: number | null }[];
     return rows.map((r) => ({
       id: r.id,
       settled: r.settled,
       movedIn: r.moved_in,
+      ...(r.moved_ts !== null ? { movedAt: r.moved_ts } : {}),
       lastTs: r.last,
       whole: wholeFile(r.size),
       seq: r.seq,
@@ -2198,6 +2232,85 @@ export class ArchiveIndex {
     else this.write('DELETE FROM refusals WHERE id = ?', id);
   }
 
+  /**
+   * How many threads Convex still holds, or may hold, a tool's name of that
+   * isn't one (`named`), or 'unlisted' before they've all been looked for.
+   * One not here counts while Convex says it has text of it: once deleted
+   * or moved away it hasn't, and it stays listed, for if it comes back.
+   */
+  namedLeft(): number | 'unlisted' {
+    if (!this.metaValue('named')) return 'unlisted';
+    return (this.read('SELECT count(*) AS c FROM named m LEFT JOIN threads t ON t.id = m.id LEFT JOIN confirmed c ON c.id = m.id WHERE t.id IS NOT NULL OR c.through >= 0').get() as { c: number }).c;
+  }
+
+  /**
+   * Lists the threads that Convex may hold such a name of, from the one
+   * numbered after `after` on, for about `maxMs`: where to go on from, or
+   * undefined once all are listed. Stopped before that, it's begun again.
+   * One Convex has text of that isn't read in as far (held, or its read
+   * failed) is noted at the end, to be looked at when it is (lookNamed).
+   */
+  findNamed(after: number, maxMs: number): number | undefined {
+    const started = Date.now();
+    const next = this.read('SELECT n, id, sent, moved_in FROM threads WHERE n > ? AND sent >= 0 ORDER BY n LIMIT 1');
+    for (let at = after; ; ) {
+      const t = next.get(at) as { n: number; id: string; sent: number; moved_in: number } | undefined;
+      if (!t) {
+        // Together, as one read in between would be missed for good.
+        this.db.exec(`BEGIN;
+          INSERT OR IGNORE INTO named(id, seq) SELECT c.id, -1 FROM confirmed c LEFT JOIN threads t ON t.id = c.id WHERE c.through >= 0 AND (t.id IS NULL OR (t.size < 0 AND t.seq < t.sent)) AND c.id NOT IN (SELECT id FROM excluded);
+          INSERT OR REPLACE INTO meta(key, value) VALUES('named', 'listed');
+          COMMIT`);
+        return undefined;
+      }
+      at = t.n;
+      const seq = this.firstNamed(t);
+      if (seq !== undefined) this.write('INSERT OR REPLACE INTO named(id, seq) VALUES (?, ?)', t.id, seq);
+      if (this.asked() || Date.now() - started >= maxMs) return at;
+    }
+  }
+
+  // The first seq of a thread's own that went up with such a tool: toolName's rule, but for '', which hides nothing.
+  private firstNamed(t: { n: number; sent: number; moved_in: number }): number | undefined {
+    const row = this.read(`SELECT id FROM rows WHERE id BETWEEN ? AND ? AND (length(tool) > 100 OR tool GLOB '[^A-Za-z_]*' OR tool GLOB '*[^A-Za-z0-9_.:-]*' OR instr(tool, char(0))) ORDER BY id LIMIT 1`).get(
+      t.n * THREAD + firstOwnSeq(t.moved_in) * PIECES,
+      t.n * THREAD + t.sent * PIECES + PIECES - 1,
+    ) as { id: number } | undefined;
+    return row && seqOf(row.id);
+  }
+
+  // A thread read to its end that wasn't in when they were listed: looked
+  // at now, once. One listed or gone again since has no such note, so
+  // nothing read in again is ever listed again. In the caller's transaction.
+  private lookNamed(id: string): void {
+    if (!this.read('SELECT 1 AS x FROM named WHERE id = ? AND seq < 0').get(id)) return;
+    const seq = this.firstNamed(this.read('SELECT n, sent, moved_in FROM threads WHERE id = ?').get(id) as { n: number; sent: number; moved_in: number });
+    if (seq === undefined) this.write('DELETE FROM named WHERE id = ?', id);
+    else this.write('UPDATE named SET seq = ? WHERE id = ?', seq, id);
+  }
+
+  /**
+   * The next `most` of them, but none of `not`, nor one part read or taken
+   * already: what Convex holds of each from its first such name on (its
+   * own: one moved away and back since has another runner's before that) is
+   * to be redone, as for any other change (`redo`). It stays listed until
+   * that's dropped (clearRedo).
+   */
+  takeNamed(most: number, not: ReadonlySet<string>): { id: string; redo: number }[] {
+    const all = this.read('SELECT id, at AS redo FROM (SELECT t.id, t.redo, t.last_ts, max(m.seq, t.moved_in) AS at FROM named m JOIN threads t ON t.id = m.id WHERE t.size >= 0 AND m.seq >= 0) WHERE redo IS NULL OR redo > at ORDER BY last_ts DESC').all() as { id: string; redo: number }[];
+    const take = all.filter((t) => !not.has(t.id)).slice(0, most).map(({ id, redo }) => ({ id, redo }));
+    if (!take.length) return take;
+    this.db.exec('BEGIN');
+    try {
+      for (const t of take) this.write('UPDATE threads SET redo = ? WHERE id = ?', t.redo, t.id);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw e;
+    }
+    return take;
+  }
+
   private upload(n: number): Upload | undefined {
     return this.read('SELECT redo, again, sent, cov FROM threads WHERE n = ?').get(n) as Upload | undefined;
   }
@@ -2210,6 +2323,8 @@ export class ArchiveIndex {
   clearRedo(id: string, redo: number | undefined, again = 0): void {
     this.db.exec('BEGIN');
     try {
+      // Dropped from there (or, `again`, from its own start): no such tool's name is left there (`named`).
+      this.write('DELETE FROM named WHERE id = ? AND seq >= 0 AND (? OR ? <= max(seq, coalesce((SELECT moved_in FROM threads WHERE id = named.id), -1)))', id, again ? 1 : 0, redo ?? Number.MAX_SAFE_INTEGER);
       let cleared = false;
       if (redo !== undefined) cleared = Number(this.write('UPDATE threads SET redo = NULL WHERE id = ? AND redo >= ?', id, redo).changes) > 0;
       if (again) cleared = Number(this.write('UPDATE threads SET again = 0 WHERE id = ? AND again = ?', id, again).changes) > 0 || cleared;
@@ -2472,7 +2587,7 @@ export class ArchiveIndex {
       const builtRev = (this.read('SELECT coalesce(max(rev), 0) AS r FROM confirmed').get() as { r: number }).r;
       // Guard 7: every touch so far is at or below it, every later one above.
       const dseq = meta('dseq');
-      const snap: BuildSnapshot = { buildGen: this.gen, newestKnown: this.newestKnown, mark: this.buildMark(), buildSeq, builtRev, dseq, at, left: [], periods: [] };
+      const snap: BuildSnapshot = { buildGen: this.gen, newestKnown: this.newestKnown, mark: this.buildMark(), buildSeq, builtRev, dseq, at, left: [], lacks: this.read('SELECT 1 AS x FROM threads t WHERE t.sent >= 0 AND (t.redo IS NOT NULL OR t.again != 0) AND NOT EXISTS (SELECT 1 FROM refusals f WHERE f.id = t.id) LIMIT 1').get() !== undefined, periods: [] };
       const open = periods.find((p) => p.t1 === null);
       const { last } = open ? (this.read('SELECT max(ts) AS last FROM rows WHERE ts >= ?').get(open.t0) as { last: number | null }) : { last: null };
       if (last !== null) snap.last = last;
@@ -2516,6 +2631,7 @@ export class ArchiveIndex {
               why,
             );
             snap.left.push(t.id);
+            snap.lacks = true;
           }
           if (upTo < from) continue;
           threads.push({ n, id: t.id, from, through: upTo, holes: t.holes ? (JSON.parse(t.holes) as Hole[]) : [], ...(t.num !== null ? { num: t.num } : {}) });
@@ -2847,11 +2963,20 @@ export class ArchiveIndex {
    * A period's segment came out too big for one put: laid out smaller from
    * now on. False: it can't be. The tail isn't noted: it has more than its
    * hour, so what's too big of it now needn't be once that's closed.
+   * `many`: not too big, but with more live segments than one put may
+   * replace, so only till its pieces' own puts have left few enough (fewer).
    */
-  noteBig(p: Period): boolean {
+  noteBig(p: Period, many?: boolean): boolean {
     if (p.t1 === null) return false;
-    this.write('INSERT OR IGNORE INTO seg_big(t0, t1, at) VALUES (?, ?, ?)', p.t0, p.t1, this.clock());
+    if (many) this.write('INSERT OR IGNORE INTO seg_big(t0, t1, many) VALUES (?, ?, 1)', p.t0, p.t1);
+    else this.write('INSERT INTO seg_big(t0, t1, at) VALUES (?, ?, ?) ON CONFLICT(t0, t1) DO UPDATE SET at = coalesce(at, excluded.at), many = NULL', p.t0, p.t1, this.clock());
     return !this.periods().some((q) => q.t0 === p.t0 && q.t1 === p.t1);
+  }
+
+  /** Periods cut only for how many live segments they had, laid out whole again once Convex holds few enough. */
+  fewer(live: Live): void {
+    for (const p of this.read('SELECT t0, t1 FROM seg_big WHERE many = 1').all() as { t0: number; t1: number }[])
+      if (allListed(live, p) && replacesFor(live.segments, p).length <= MOST_REPLACED) this.write('DELETE FROM seg_big WHERE t0 = ? AND t1 = ?', p.t0, p.t1);
   }
 
   /** The periods laid out now with a dirty hour. */
@@ -2902,6 +3027,11 @@ export class ArchiveIndex {
   private metaMap(key: string): BuiltAt {
     const r = this.read('SELECT value FROM meta WHERE key = ?').get(key) as { value: string } | undefined;
     return r ? (JSON.parse(r.value) as BuiltAt) : {};
+  }
+
+  /** Whether a thread was left out of a build of some of these hours, and nothing has built them with it since. */
+  lacksIn(p: { t0: number; t1: number | null }): boolean {
+    return this.read('SELECT 1 AS x FROM left_out WHERE t0 < ? AND (t1 IS NULL OR t1 > ?) LIMIT 1').get(p.t1 ?? Number.MAX_SAFE_INTEGER, p.t0) !== undefined;
   }
 
   /** Threads Convex holds text of that a segment built now lacks, by why, or that one before did and nothing has built since; `unread`: those the worker couldn't read; `uncut`: those with a cut it couldn't apply. */
@@ -2964,10 +3094,21 @@ export class ArchiveIndex {
     // already looked at for it (`cov` at or past its epoch) is looked at.
     this.forgetGone();
     const floor = this.holdLeft() !== undefined ? Math.max(...this.gone.values()) : 0;
+    // The one furthest behind first, so values that keep arriving keep none waiting.
     // All of its file read (`size` set), so every row up to `sent` is in as it will be.
-    const t = this.read('SELECT n, id, cov FROM threads WHERE sent >= 0 AND cov < ? AND cov >= ? AND size >= 0 ORDER BY n LIMIT 1').get(this.newestKnown, floor) as { n: number; id: string; cov: number } | undefined;
+    const t = this.read('SELECT n, id, cov FROM threads WHERE sent >= 0 AND cov < ? AND cov >= ? AND size >= 0 ORDER BY cov, n LIMIT 1').get(this.newestKnown, floor) as { n: number; id: string; cov: number } | undefined;
     if (!t) return undefined;
     return { n: t.n, id: t.id, next: t.n * THREAD, cov: t.cov, epoch: this.gen };
+  }
+
+  /** The epoch of the newest value known now. */
+  newest(): number {
+    return this.newestKnown;
+  }
+
+  /** How many threads Convex may hold text of that a value known now, of those learned by `upTo` (an epoch; all, if none), wasn't looked for in yet, those scanNext can't take up now too. */
+  owing(upTo = Infinity): number {
+    return (this.read('SELECT count(*) AS c FROM threads WHERE sent >= 0 AND cov < ?').get(Math.min(upTo, this.newestKnown)) as { c: number }).c;
   }
 
   /** One step of a thread's look (scanNext): where it got to, `done` once it's through. */

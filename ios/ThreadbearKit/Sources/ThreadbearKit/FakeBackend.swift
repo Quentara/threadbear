@@ -678,7 +678,11 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             view("v_garden", "Garden", [clause("project", ["p_garden"]), clause("status", ["todo", "doing", "waiting"])], ["group": .string("status")].merging(ticked) { a, _ in a }),
             view("v_done", "Done lately", [clause("status", ["done"])], ["sort": .string("changed")]),
         ]))
-        mutate { s in s.userPrefsSnapshot = UserPrefsSnapshot(taskViews: views, revs: ["taskViews": 1]) }
+        mutate { s in
+            s.userPrefsSnapshot = UserPrefsSnapshot(taskViews: views, revs: ["taskViews": 1])
+            // One a thread in the Inbox is on, so its row says so instead.
+            if inInbox, let i = s.taskList.firstIndex(where: { $0.id == "t_work2" }) { s.taskList[i].threadIds = ["a4"] }
+        }
     }
 
     /// The running sample thread's turn ends by itself after a while, to watch
@@ -1796,7 +1800,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                 PhoneMessage(seq: 120, role: .user, text: "The date picker gets cut off on small phones, like this [Picture 1]. Can you fix it?", at: ago(50)),
                 PhoneMessage(seq: 121, role: .tool, text: "Read src/DatePicker.tsx", toolKind: "read", at: ago(48)),
                 PhoneMessage(seq: 122, role: .tool, text: "Edited src/DatePicker.tsx", toolKind: "edit", at: ago(40)),
-                PhoneMessage(seq: 123, role: .assistant, text: "That fits now. Checking the other sizes.", at: ago(38)),
+                PhoneMessage(seq: 123, role: .assistant, text: "That fits now, with `maxWidth` set. Checking the **other sizes** against [Apple's list](https://developer.apple.com/design/human-interface-guidelines/layout).", at: ago(38)),
                 PhoneMessage(seq: 124, role: .tool, text: "Screenshot at three phone sizes", toolKind: "command", at: ago(30)),
                 PhoneMessage(seq: 125, role: .tool, text: "threadbear: end_turn", toolKind: "mcp", at: ago(25)),
                 PhoneMessage(seq: 126, role: .assistant, text: "- Fixed in `4700e57`: the [picker fits](work:Edited src/DatePicker.tsx) on the smallest iPhone now\n- [Checked it in the simulator](work:Screenshot at three phone sizes) at three sizes\n- The [nightly build](thread:a8) is still green", summary: true, at: ago(25)),

@@ -690,6 +690,17 @@ export function buildThreadbearTools(
 
   // Full ids, or any unique prefix of one (the list shows 8 characters),
   // here or on another runner. `other` is set for another runner's thread.
+  const isWhole = (id: string) => id.length >= 36;
+  // Whether this runner has a thread, by its whole id. Only "not found" says
+  // it hasn't: anything else (the primary's link failing) is thrown.
+  const hasHere = async (id: string): Promise<boolean> => {
+    try {
+      return (await control.get(id))?.id === id;
+    } catch (e) {
+      if (e instanceof RpcError && e.code === ErrorCode.threadNotFound) return false;
+      throw e;
+    }
+  };
   const find = async (id: string): Promise<{ id: string; other?: { t: RemoteThread; runner: string } }> => {
     // A whole id is looked up by itself. Listing every thread for it cost a
     // draining runner 2.8 MB from the primary per call, and parallel calls
@@ -697,7 +708,7 @@ export function buildThreadbearTools(
     // One that isn't here can only be another runner's (no id is longer than
     // a whole one), so this runner's list isn't fetched for it either: on a
     // draining runner that's the same list from the primary, per call.
-    const whole = id.length >= 36;
+    const whole = isWhole(id);
     // In a handover a thread can be in neither runner's list for a few
     // seconds (the other runner's link not answering yet, or a thread a
     // draining runner left that isn't taken in yet), so a miss or a failed
@@ -706,14 +717,7 @@ export function buildThreadbearTools(
     for (let tries = 1; ; tries++) {
       const last = !again || tries >= ID_LIST_TRIES;
       if (whole) {
-        // In an async function so a get that throws rather than rejects is caught
-        // too. Only "not found" means look elsewhere: anything else (the
-        // primary's link failing) says so, rather than "No thread".
-        const t = await (async () => control.get(id))().catch((e: unknown) => {
-          if (e instanceof RpcError && e.code === ErrorCode.threadNotFound) return undefined;
-          throw e;
-        });
-        if (t?.id === id) return { id };
+        if (await hasHere(id)) return { id };
       }
       let hits: ThreadSummary[] = [];
       if (!whole) {
@@ -2603,7 +2607,8 @@ export function buildThreadbearTools(
               if (!workspace) continue;
               if (a.state === 'done' || a.state === 'dropped') throw new Error(`"${a.title}": a task can't start ${a.state}. Finished work goes in your reply, not a task. Nothing was changed.`);
               if (!given(a.parent) && !quotesUser(a.asked, said)) {
-                throw new Error(`"${a.title}": a new top-level task is the user's to add. Offer it in end_turn.next (they save it with one click) or nest it under an existing task with parent. Only when the user asked this turn to track it, quote their words in asked. Nothing was changed.`);
+                const quoting = turn ? 'Only when the user asked this turn to track it, quote their words in asked.' : "Quoting them in asked doesn't count in this thread, as text from outside has reached it or its log couldn't be read, so don't try again.";
+                throw new Error(`"${a.title}": a new top-level task is the user's to add. Offer it in end_turn.next (they save it with one click) or nest it under an existing task with parent. ${quoting} Nothing was changed.`);
               }
               if (a.type === 'question') throw new Error(`"${a.title}": ${NOT_A_TASK} Nothing was changed.`);
               if (given(a.parent) && !a.details?.trim()) throw new Error(`"${a.title}": a subtask needs details, one line on why it matters to its parent. Nothing was changed.`);
@@ -2661,9 +2666,8 @@ export function buildThreadbearTools(
   // each call (switched off since, or this thread is one outside text or
   // another runner started, which reads no other thread's tool output).
   const archive = opts.archive?.();
-  const archiveNow = async (): Promise<ArchiveToolControl> => {
-    const a = opts.archive?.();
-    if (!a) throw new Error(ARCHIVE_OFF);
+  // What holds this thread back from it, if anything does; Convex is told the same as each call goes (archive-elsewhere.ts Held).
+  const heldBack = async (a: ArchiveToolControl): Promise<string | undefined> => {
     const me = await control.get(selfId);
     // A draining runner has let go of most threads, so who started one may only be on disk.
     const starter = async (id: string): Promise<unknown> => {
@@ -2675,7 +2679,12 @@ export function buildThreadbearTools(
         throw e;
       }
     };
-    if (me.outside || (await threadTaint(me.startedBy, starter, me))) {
+    return me.outside ? (me.outside.source ?? 'outside') : threadTaint(me.startedBy, starter, me);
+  };
+  const archiveNow = async (): Promise<ArchiveToolControl> => {
+    const a = opts.archive?.();
+    if (!a) throw new Error(ARCHIVE_OFF);
+    if (await heldBack(a)) {
       throw new Error("This thread was started from outside (an email, say) or at another runner's request, so it can't search or read other threads' tool calls. read_thread without fromSeq still shows their messages.");
     }
     return a;
@@ -2684,18 +2693,25 @@ export function buildThreadbearTools(
     ? [
         tool(
           'search_threads',
-          `Searches every word of this computer's Threadbear threads, tool calls and their output included, scrubbed of secrets: for a past command, path, error, name or decision. ranked (default) gives the best threads first, each with its best events (seq, kind, snippet); exact gives every event holding all the words and "quoted phrases", newest first. Open a hit with read_thread's fromSeq. Not in it: the last few seconds, questions and cards with their answers (but a refusal's words are), plan steps, turn errors, this tool's own results. Exact can miss words together in an output over 1 MB. ${QUOTED}`,
+          `Searches every word of Threadbear threads, here and on other computers that share them, tool calls and their output included, scrubbed of secrets: for a past command, path, error, name or decision. ranked (default) gives the best threads first, each with its best events (seq, kind, snippet); exact gives every event holding all the words and "quoted phrases", newest first. Open a hit with read_thread's fromSeq. Not in it: the last few seconds, questions and cards with their answers (but a refusal's words are), plan steps, turn errors, this tool's own results. Exact can miss words together in an output over 1 MB. ${QUOTED}`,
           {
             query: z.string().min(1).max(2000).describe('Words to find. Paths, names and error text work as typed.'),
             mode: z.enum(['ranked', 'exact']).optional().describe('Default ranked.'),
-            folder: z.string().optional().describe("Only threads in this folder or under it."),
-            project: z.string().optional().describe('Only threads in this project (id or title).'),
+            folder: z.string().optional().describe("Only this computer's threads in this folder or under it."),
+            project: z.string().optional().describe("Only this computer's threads in this project (id or title)."),
+            here: z.boolean().optional().describe("Only this computer's threads."),
             since: z.string().optional().describe('Only events from this date or time on (2026-12-01, or ISO).'),
             until: z.string().optional().describe('Only events before this time, or up to the end of this date.'),
             limit: z.number().int().min(1).max(50).optional().describe('Threads (ranked, default 10) or events (exact, default 20).'),
             cursor: z.string().optional().describe('From the last answer, for the next page.'),
           },
-          handle(async (args) => (await archiveNow()).search(selfId, args)),
+          handle(async (args) => {
+            const a = await archiveNow();
+            const text = await a.search(selfId, args, () => heldBack(a));
+            // Marked by outside content while it waited on Convex: not given.
+            await archiveNow();
+            return text;
+          }),
           { annotations: { readOnlyHint: true } },
         ),
       ]
@@ -2764,7 +2780,7 @@ export function buildThreadbearTools(
       ? [
           tool(
             'ask_council',
-            'Puts one design question to a council: models from other labs each work on it alone in a copy of this folder, one claim is measured, they attack each other\'s answers, and a chair picks one design. Takes 5 to 20 minutes. Use it when the user asks for a council in words ("run a council on this", "ask the council", or /council written partway through a message). On your own, sparingly: only for a design decision that is costly to reverse and where you see real rival designs; the runner allows one of those between the user\'s messages. Then end your turn: you are woken with the answer.',
+            'Puts one design question to a council: models from other labs each work on it alone in a copy of this folder, one claim is measured, they attack each other\'s answers, and a chair picks one design. Takes 5 to 20 minutes. Use it when the user asks for a council in words ("run a council on this", "ask the council", or /council written partway through a message). On your own, sparingly: only for a design decision that is costly to reverse and where you see real rival designs; the runner allows one of those between the user\'s messages. About code in another repo? move_thread there first, then ask: seats get a copy of this thread\'s folder only, and measure in it. Then end your turn: you are woken with the answer.',
             {
               question: z.string().min(10).max(4000).describe('The question, neutrally worded, with the real options and constraints. Never which option you favour: seats must not be led.'),
               facts: z.array(z.string().max(500)).max(COUNCIL_ASK_FACTS).optional().describe('Things you have checked that the seats need (measurements, file paths, constraints the user gave). Not opinions.'),
@@ -2822,13 +2838,46 @@ export function buildThreadbearTools(
       },
       handle(async ({ threadId, id: alias, messages, ...more }: { threadId?: string; id?: string; messages?: number; fromSeq?: number; toSeq?: number; charOffset?: number }) => {
         const asked = threadId ?? alias;
+        if (archive && more.fromSeq !== undefined) {
+          // Refused before anything's asked for.
+          const a = await archiveNow();
+          const far = (id: string): Promise<string | undefined> => a.far?.(selfId, id, range, () => heldBack(a)) ?? Promise.resolve(undefined);
+          // One this computer can't read at all, and lists: its messages still show.
+          const said = (e: unknown, listed: boolean) => (listed && (e as { cant?: true }).cant ? new Error(`${(e as Error).message} Leave fromSeq out to read its messages.`) : e);
+          const range = { fromSeq: more.fromSeq, ...(more.toSeq !== undefined ? { toSeq: more.toSeq } : {}), ...(more.charOffset !== undefined ? { charOffset: more.charOffset } : {}) };
+          // Asked again of each answer just before it's given: marked by outside content while it waited, it gets none.
+          const give = async (text: string): Promise<string> => {
+            await archiveNow();
+            return text;
+          };
+          // A whole id that isn't here goes straight there (a hit's, as a
+          // search gives it), whatever this runner knows of the others'.
+          const straight = asked !== undefined && isWhole(asked) && !(await hasHere(asked));
+          // No thread's id is anything else (convex/runnerAccess.ts THREAD_ID).
+          if (straight && !/^[\w-]{1,64}$/.test(asked)) throw new Error(`No thread with id ${asked}. list_threads shows them.`);
+          let failed: unknown;
+          const text = straight ? await far(asked).catch((e: unknown) => void (failed = e)) : undefined;
+          if (text !== undefined) return give(text);
+          // Refused is refused, wherever the thread is by now. Any other failure too, unless it's here now or may be on its way (a handover).
+          if (failed && ((failed as { refused?: true }).refused || !(control.listEverywhere || (await hasHere(asked!))))) {
+            const rt = (failed as { cant?: true }).cant ? await inTime(others(), ID_REMOTE_TIMEOUT_MS, '').catch(() => undefined) : undefined;
+            throw said(failed, rt?.threads.some((t) => t.threadId === asked) === true);
+          }
+          // None there: it may be on its way between two runners here.
+          const hit = await (asked ? find(asked) : Promise.resolve({ id: selfId, other: undefined })).catch((e: unknown) => {
+            throw failed ?? e;
+          });
+          if (!hit.other) return give(await a.range(hit.id, range));
+          if (failed) throw said(failed, true);
+          const other = straight ? undefined : await far(hit.id).catch((e: unknown) => {
+            throw said(e, true);
+          });
+          if (other !== undefined) return give(other);
+          throw new Error(`"${hit.other.t.title}" runs on ${hit.other.runner}, and none of its tool calls can be read from here: that computer doesn't share its threads for search, or hasn't sent this one yet. Leave fromSeq out to read its messages.`);
+        }
         const hit = asked ? await find(asked) : { id: selfId };
         const id = hit.id;
         const far = hit.other;
-        if (archive && more.fromSeq !== undefined) {
-          if (far) throw new Error(`"${far.t.title}" runs on ${far.runner}: reading its tool calls works on this computer's threads only for now. Leave fromSeq out to read its messages.`);
-          return (await archiveNow()).range(id, { fromSeq: more.fromSeq, ...(more.toSeq !== undefined ? { toSeq: more.toSeq } : {}), ...(more.charOffset !== undefined ? { charOffset: more.charOffset } : {}) });
-        }
         const remote = opts.remote?.();
         // Another runner's thread pages through the backend, in relay seqs
         // (relay.ts), and says when there's nothing older.

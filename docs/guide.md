@@ -135,15 +135,16 @@ On desktop, right-click the list, open **Tasks in the Inbox** and tick the views
 open tasks you want there, or right-click a view in Tasks and choose **Show in
 Inbox**. None are ticked to begin with. A task in several of those views is
 listed once, and one that a thread in the Inbox is already working on isn't
-listed again when it's that thread's most pressing task. The most pressing
+listed again when it's that thread's most pressing task: that thread's row
+shows the task's number and due date instead. The most pressing
 come first, past the first few there's a line to show the rest, and they
 count in the Inbox's number. Click a task to open it beside the thread, click
 its circle to mark it done, or right-click it for its menu.
 
-The iPhone app and the website list the same tasks in their Inboxes, from the
-views you ticked on desktop. On the iPhone, tap one to open it, tap its circle or
-swipe it left to mark it done, or hold it for its menu. On the website, click one
-to open it on the Tasks page, or its circle to mark it done.
+The iPhone and Android apps and the website list the same tasks in their
+Inboxes, from the views you ticked on desktop. On a phone, tap one to open it, tap
+its circle or swipe it left to mark it done, or hold it for its menu. On the
+website, click one to open it on the Tasks page, or its circle to mark it done.
 
 The search box at the top, beside the New thread button, looks through
 every thread, the put-away ones too. Type part of a title, or of a thread's
@@ -156,8 +157,16 @@ With the [Thread search](#experiments) experiment on, agents can search
 every word of this computer's threads, tool output included, with
 `search_threads`, and open what they find with `read_thread`. Ask one
 "find the thread where we fixed the land queue" and it looks there. Text is
-scrubbed of secrets first, threads in a folder marked private are left
-out, and only this computer's threads are searched for now.
+scrubbed of secrets first, and threads in a folder marked private are left
+out. On the main Mac they also search your other computers that share their
+threads (`tb runner archive`), asleep or not, and the answer names each one
+that wasn't searched. None shares until you say so there, with **Share this
+computer's threads for search** in the same place, and on the main Mac
+(`tb runner archive <runnerId> share on`): that uploads its threads and tool
+output, masked, and never a private folder's. With one computer, leave it off:
+Thread search needs none of it. Agents on your other
+computers search only their own, until you let that computer's search the rest
+(`tb runner archive <runnerId> search on`).
 
 ### What a row tells you
 
@@ -428,6 +437,12 @@ anything you wrote in the message box at the end. Return in an empty
 message box does the same with your picks. To send with some left
 unanswered, press ⌘Return.
 
+You can answer with the number keys too. While the message box is empty and
+the card's on screen, each answer shows its number: press it to pick that
+answer, or 0 for Something else, then Return to send. With several asks the
+numbers are on the one that's next. Once there's something in the box,
+numbers type as usual.
+
 When an ask is about pictures the agent put up to compare, its button can
 open the review pane straight from the card.
 
@@ -556,7 +571,9 @@ offers to always open that kind there ("Always open .tandem in Tandem"),
 so your own apps' files stop asking. To take that back, remove the entry
 from `trustedOpeners` in `desktop-links.json` in the data folder and restart the app.
 Another Mac's program never opens here, and its replies never show
-pictures from this Mac.
+pictures from this Mac: a picture in one comes from that Mac, through your
+Convex backend. If it couldn't be got, its place says so, and a click tries
+again.
 
 On a Mac, selected words offer Look Up, Translate, Services and, where the
 Mac supports it, Writing Tools. The app menu's Services uses the selection
@@ -763,27 +780,32 @@ file.
 
 #### The quilt
 
-An experiment (Settings > Advanced > Experiments), in the desktop app. You have a quilt
-with 16 felt squares to earn: your 100th, 1,000th, 5,000th and 10,000th thread, a
-thread every day for 30 or 100 days, one started at 3 am, and so on. Ones you
-managed before it was switched on are already there.
+An experiment (Settings > Advanced > Experiments), in the desktop app. You have
+two quilts of 16 felt squares to earn. On the first: your 100th, 1,000th,
+5,000th and 10,000th thread, a thread every day for 30 or 100 days, one started
+at 3 am, and so on. Ones you managed before it was switched on are already
+there. The second starts empty and counts from the day you get it: ask the
+council, finish 100 tasks, take a whole day off. Switch between them at the top.
 
-1,000 threads and up takes the window over: the new square drops in and is sewn
-on, with confetti. Click to skip to the end, and Esc or a click beside it closes
-it. It waits until you're at the app and have stopped typing. Any other square is
-a small note at the top.
+A new square is a small note at the top, and **Quilt** shows in the left bar
+with a blue dot. Open it and the square drops in and is sewn on, with confetti.
+With more than one waiting they go on one after another. Click to skip along,
+and Esc closes it: any you didn't get to are still there next time. 1,000
+threads and up doesn't wait for you to open it, and takes the window over once
+you're at the app and have stopped typing.
 
-**Quilt** shows in the left bar, with a blue dot, only while there's a square you
-haven't looked at. Right-click it and pick **Always Show** to keep it there. The
-rest of the time it's in ⌘K as **Quilt and achievements**. Point at a square for
-what it is and how far along you are.
+**Quilt** goes from the left bar once every new square is sewn on. Right-click
+it and pick **Always Show** to keep it there. The rest of the time it's in ⌘K as
+**Quilt and achievements**. Point at a square and a tag on a thread says what
+it's for and how far along you are. It starts on the one closest to done.
 
-**Share** plays your squares going on one by one, with the ones you haven't earned
-greyed out. **Copy video** copies it as a video to paste into X, Slack or a
-message. **Copy picture** copies the finished picture, **Save video** puts the
-video in Downloads, and **Post on X** copies the video and opens a post for you to
-paste it into. On Windows and Linux you can't copy the video yet: save it, or copy
-the picture. Nothing leaves your computer until you paste it somewhere.
+**Share** plays that quilt's squares going on one by one, with the ones you
+haven't earned greyed out. **Copy video** copies it as a video to paste into X,
+Slack or a message. **Copy picture** copies the finished picture, **Save video**
+puts the video in Downloads, and **Post on X** copies the video and opens a post
+for you to paste it into. On Linux, copying the video puts it in Downloads too,
+as a browser there often can't read it anywhere else. Nothing leaves your
+computer until you paste it somewhere.
 
 Deleting threads or missing a day never takes a square away. The iPhone app, the
 Android app and the website don't have the quilt.
@@ -1497,6 +1519,9 @@ pointer and shows where it will go when you let go:
 
 Escape, or letting go anywhere else, puts it back where it was. Drag the
 line between two panels to resize them, and click × on a tab to close it.
+⌘W closes the panel you're in: the one you last clicked in or are typing in.
+In the main thread or the Threads list it closes the window, which quits
+the app.
 Right-click a title for Hide Title, which leaves the panel without a bar
 while it's on its own; a thin strip along its top still lets you drag it.
 
@@ -1920,61 +1945,72 @@ The website and the phone apps show the same numbers. On the website,
 right-click its **Tasks** button to pick the view each colour counts. In the
 Android app the **Tasks** button is at the top of the Inbox.
 
-On desktop, **Sort**, **Group** and **Show** above the list
-change it, and the app remembers what you pick: sort by newest or
-oldest added, recently changed, priority or due date; group by status (In
-progress, then To do), project or priority; and choose what shows. Done and dropped tasks stay
-out until you ask for them, there or with the count under the list.
-A subtask is counted on its parent's row (1 of 3 is one of three done) unless
-it needs you or you ask for subtasks as rows of their own, and tasks agents
-added can be hidden. Click the arrow on a row to unfold its subtasks under
-it, and again on any of those to go a level deeper: open ones first, then
-finished ones. A subtask an agent added that nobody has touched for two
-weeks sinks into one dim line at the bottom of its parent, **N quiet for
-over two weeks**. Click it to see them. Nothing asks you about those. **List**, **Columns** and **Calendar** lay the tasks out as the list,
-a board with a column for each status under its group, or a calendar (grouping is the list's own). The
-calendar shows a month, Monday first, each task on the day it's due, subtasks
-included: red once it's late, struck through once done. Use the arrows to
-change month and Today to come back. A day with more than four tasks shows
-three and **+N more**, which lists the rest. Drag a task onto another day to
-change its due date. Beside Today, **N with no due date** opens those tasks
-above the month to drag onto a day; drop a task on that button to clear its
-date. On this month, a red **N overdue from before** does the same for open
-tasks due before the month's first week. Use the filter and sort buttons next to **Projects** to narrow
-the projects or order them by name, recent task activity or number of open
-tasks. Click the **Projects** or **Tags** heading to fold it, or drag one
-above the other to swap them, as with the Threads sidebar's sections; the
-order is remembered. On desktop, right-click a task to open it, draft a thread for it,
-mark it done, change its status, priority, list, projects, owner or type,
-copy its title or number, or delete it. Delete asks first, then removes the
-task for good with its subtasks, comments and history, on every device; it
-can't be undone. To put a task aside instead, drop it with the row's × or
-Status › Dropped: it stays under done and dropped tasks, with Undo.
-Press Shift-Command-N on Mac to capture a task from anywhere. It's one
-box: type a short title, or say the whole thing however it comes out.
-Return saves it and closes straight away (Shift-Return adds a line).
-Anything longer than a short line keeps all your words as the task's
-description and starts with a rough title from its first words. Under the
-box, chips set the list, priority, projects, tags, due date and kind. Each
-starts on automatic, in blue with "auto": a few seconds after you save,
-Opus fills in the ones your words give a reason for ("urgent", "by
-Friday", a project's name, "it's a bug") and a short title for long text,
-and leaves the rest empty. For tags it looks at a few tasks you've
-already given each tag, so a tag like "weekend" goes on new tasks like
-the ones you put it on. Until it answers, the task's row shows a small
-spinner and a grey title, and each field it's still filling is a pulsing
-grey bar. It never changes one you've set, or one you
-change before it's done. Filled-in fields are blue in the task's panel until
-you change them. To set one yourself, click it, or press Shift-Command with B
-(list), P (priority), O (project), L (tags), D (due) or K (kind), then type
-to search. Picking "No priority" (or no project, tags, due date or kind)
-keeps it empty, and Automatic at the top of each menu hands it back. In
-the priority menu, 0 to 4 pick no priority, urgent, high, medium or low.
-The project starts filled in when Threadbear can tell: the open thread's
-project, the project the Tasks list is filtered to, or one whose name and
-tasks share a word with what you typed; the model can still change it if
-your words clearly name another. Command-Return saves from anywhere in the
-box. A task can also have subtasks.
+On desktop, the tasks are a table. Click a heading (Task, Priority,
+Status, Tags, Project, Due, Threads or Added) to sort by it, and again
+to turn the order round; the arrow shows which way it goes. A task with
+nothing in that column stays at the bottom either way. In a narrow pane
+the columns you'd miss least go first, never the one you're sorting by.
+**Group** and **Show** above it change it too, and the app remembers
+what you pick, for each view on its own: group by status (In progress,
+then To do), project or priority; and choose what shows. Done and
+dropped tasks stay out until you ask for them, there or with the count
+under the list. A subtask is counted on its parent's row (1 of 3 is one
+of three done) unless it needs you or you ask for subtasks as rows of
+their own, and tasks agents added can be hidden. **Changed column** adds
+when each task last changed. Click the arrow on a row to unfold its
+subtasks under it, and again on any of those to go a level deeper: open
+ones first, then finished ones. A subtask an agent added that nobody has
+touched for two weeks sinks into one dim line at the bottom of its
+parent, **N quiet for over two weeks**. Click it to see them. Nothing
+asks you about those. **Table**, **Columns** and **Calendar** lay the
+tasks out as the table, a board with a column for each status under its
+group, or a calendar (grouping is the table's own, and the other two
+have a **Sort** menu in place of the headings). A sort only the headings
+offer, such as by tag, shows on the website and phones as the nearest
+one they have. The calendar shows a month, Monday first, each task on
+the day it's due, subtasks included: red once it's late, struck through
+once done. Use the arrows to change month and Today to come back. A day
+with more than four tasks shows three and **+N more**, which lists the
+rest. Drag a task onto another day to change its due date. Beside Today,
+**N with no due date** opens those tasks above the month to drag onto a
+day; drop a task on that button to clear its date. On this month, a red
+**N overdue from before** does the same for open tasks due before the
+month's first week. Use the filter and sort buttons next to **Projects**
+to narrow the projects or order them by name, recent task activity or
+number of open tasks. Click the **Projects** or **Tags** heading to fold
+it, or drag one above the other to swap them, as with the Threads
+sidebar's sections; the order is remembered. On desktop, right-click a
+task to open it, draft a thread for it, mark it done, change its status,
+priority, list, projects, owner or type, copy its title or number, or
+delete it. Delete asks first, then removes the task for good with its
+subtasks, comments and history, on every device; it can't be undone. To
+put a task aside instead, drop it with the row's × or Status › Dropped:
+it stays under done and dropped tasks, with Undo. Press Shift-Command-N
+on Mac to capture a task from anywhere. It's one box: type a short
+title, or say the whole thing however it comes out. Return saves it and
+closes straight away (Shift-Return adds a line). Anything longer than a
+short line keeps all your words as the task's description and starts
+with a rough title from its first words. Under the box, chips set the
+list, priority, projects, tags, due date and kind. Each starts on
+automatic, in blue with "auto": a few seconds after you save, Opus fills
+in the ones your words give a reason for ("urgent", "by Friday", a
+project's name, "it's a bug") and a short title for long text, and
+leaves the rest empty. For tags it looks at a few tasks you've already
+given each tag, so a tag like "weekend" goes on new tasks like the ones
+you put it on. Until it answers, the task's row shows a small spinner
+and a grey title, and each field it's still filling is a pulsing grey
+bar. It never changes one you've set, or one you change before it's
+done. Filled-in fields are blue in the task's panel until you change
+them. To set one yourself, click it, or press Shift-Command with B
+(list), P (priority), O (project), L (tags), D (due) or K (kind), then
+type to search. Picking "No priority" (or no project, tags, due date or
+kind) keeps it empty, and Automatic at the top of each menu hands it
+back. In the priority menu, 0 to 4 pick no priority, urgent, high,
+medium or low. The project starts filled in when Threadbear can tell:
+the open thread's project, the project the Tasks list is filtered to, or
+one whose name and tasks share a word with what you typed; the model can
+still change it if your words clearly name another. Command-Return saves
+from anywhere in the box. A task can also have subtasks.
 
 Click a task to open its panel. **Start**, under the title, puts an agent on
 it in the background and leaves you where you are. Beside it are the folder
@@ -2029,10 +2065,12 @@ shows outstanding work.
 For a question about a task that isn't worth a thread, open it on the Mac,
 the iPhone or the website and press **Ask librarian** at its top. Ask "isn't this a
 duplicate?" or "have I done this already?", or say what to change: "move
-this back until the video is out", "put this in Ideas". What you tell it to
-do to that task it does straight away, with **Undo**. Merging tasks,
-dropping one or changing a different one waits for you to press a button.
-It only changes tasks, and starts no thread. The box closes when you press
+this back until the video is out", "put this in Ideas". It can change other
+tasks too, as many as you like at once ("take the home tag off all the
+garden ones"), and add new ones ("add a subtask to email Sam"). What you tell
+it to do it does straight away, with one **Undo** for all of it. Merging or
+dropping tasks waits for you to press a button, one for the lot.
+It only changes and adds tasks, and starts no thread. The box closes when you press
 its ✕ or Esc, or by itself after a quiet minute. It waits if there's a button
 you haven't pressed. Your Mac does the answering, so it has to be awake when
 you ask from the website.
@@ -2483,7 +2521,7 @@ pass it), and the thread is told once. Changing a schedule's words, time or
 folder in the app never approves its check.
 
 If you run Threadbear on more than one Mac (or on a Linux server as well,
-INSTALL.md section 6), a schedule that starts a new
+INSTALL.md section 6, or a Windows PC, section 7), a schedule that starts a new
 thread can run on any of them: pick the Mac under Runs on. A new thread
 can too: Runs on under the box lists the Macs, and its Folder lists that
 Mac's folders, with Other… to type a full path there. It runs there
@@ -2564,9 +2602,8 @@ It stops when the last thread finishes and the runner has been idle for
 five minutes. An active schedule can keep it running. Fly charges about
 2 cents an hour while it works and about US$1.50 a month for its disk.
 
-To set it up, start a new thread, pick Cloud under Runs on (it says "Set
-up…" until it's ready) and send. The thread waits, with a card on its
-message box that takes you through it:
+To set it up, start a new thread and pick Cloud under Runs on (it says "Set
+up…" until it's ready). A card on the message box takes you through it:
 
 1. Connect Fly opens fly.io in your browser, to sign in or make an account.
 2. Pick which of your Fly organizations pays. One with no card on file
@@ -2574,8 +2611,9 @@ message box that takes you through it:
 3. Say whether Cloud may use this Mac's Claude logins. Without them, add a
    login for it in Settings > Runners.
 
-Making the machine takes a few minutes. You can leave the thread, and your
-message goes by itself when Cloud's ready. After that a thread for Cloud
+Making the machine takes a few minutes. You can send your message at any
+point: the thread waits, with the same card, and starts by itself when
+Cloud's ready. After that a thread for Cloud
 says "Starting on Cloud" for a moment, then opens there. Cloud works on its
 own copy of the folder's repo, so work you haven't pushed stays on your Mac.
 The first time it needs a private repo, the card shows a code: Copy code and
@@ -3373,11 +3411,36 @@ Or write your own question or instruction on the card, as on any other.
   repo can't be copied, so there the seats read it where it is and are
   told to change nothing, and nothing is measured. A folder a pool is
   kept for only gets seats on that pool's logins.
+- **Code in another folder.** The seats get a copy of the thread's own
+  folder and nothing else, so move the thread to the repo the question is
+  about before you ask (an agent is told to do the same).
+- **Work kept for one pool.** If the question names a path in a folder a
+  [pool](#accounts) is kept for, or a repo checked out in one, and the
+  thread isn't in that folder, the council doesn't start: its seats would
+  be on your other logins. Nothing is sent to anyone, and the thread says
+  what it found and which folder to move to. A worktree of a repo in such
+  a folder counts too, and so does a thread whose own checkout has such a
+  folder inside it, as each seat's copy would include it. Only that exact
+  repo counts, not everything by the same owner. A repo you also work on
+  elsewhere, as this thread's own folder or one of your projects' folders,
+  is yours to ask about by name even with a spare copy in a kept folder,
+  but a path to the spare copy still counts. A message you write while a
+  council runs is checked the same way, and one that names such work goes
+  to nobody. A seat moved to a login outside the pool is sent nothing
+  more, and an agent moved to one isn't told the answer, though you can
+  still read it in the thread. If the check can't finish (a folder it
+  can't read), it says so and doesn't start. It reads names only, so work
+  you describe without a path or repo name isn't caught, and neither is
+  the name of a repo more than four folders down in a kept folder.
 - **If nothing can be measured.** The chair may find nothing worth
   measuring, the script may not arrive in time, or the model running it
   may fail to. The council carries on without it and the answer says
   what wasn't run and why. Only output the runner read from the script
-  itself counts as evidence, never a model's account of it. The
+  itself counts as evidence, never a model's account of it. A script can
+  be up to 60,000 characters, and a longer one is sent back once. The
+  model running it is told who asked for the council and that running the
+  script is its job, but it can still refuse, and so can its CLI's own
+  permission checks: then the answer says what was refused. The
   fresh-eyes check is skipped in a private folder and in one a pool is
   kept for, and the answer says that too.
 - **If it runs short.** A seat whose answer leaves a part out is asked
@@ -3400,9 +3463,17 @@ Or write your own question or instruction on the card, as on any other.
 
 The copies are kept while the thread is open, so a seat's thread still
 opens on what it built, and deleted when you archive the thread or ask it
-another question. The scripts and their output are kept with the answer
-whatever happens to the copies. A council carries on when the runner
-restarts for an update.
+another question. What a script printed stays with the answer whatever
+happens to the copies, and the script itself is in the thread of the
+model that wrote it.
+
+A council carries on when the runner restarts for an update. One an agent
+asks for while it is restarting is queued, and starts by itself once the
+runner is back. A `/council` you type then waits like any other message.
+The thread shows under Running until it starts. One that has waited over
+an hour isn't started, and the thread says so. Stop, `/council stop`,
+going back to an earlier message, and archiving or deleting the thread
+all drop it.
 
 ## Standing instructions
 <!-- slug: instructions -->
@@ -3670,7 +3741,7 @@ to `f20`.
 
 The rest are every Mac app's own and can't be changed: the Edit menu's (⌘Z,
 ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌥⇧⌘V, ⌘A, with Start Dictation and Emoji & Symbols under them),
-⌘Q to quit, ⌘W to close the window in front, ⌘M to minimize it, ⌃⌘F for full screen, and
+⌘Q to quit, ⌘W to close the panel you're in or else the window in front, ⌘M to minimize it, ⌃⌘F for full screen, and
 ⌘H and ⌥⌘H to hide. In Settings, the up and down arrows move through its
 sections.
 
@@ -3797,6 +3868,7 @@ Skills and MCP servers both come from a read-only copy of the folder Threadbear 
 
 While the **Plugins** experiment is on (Settings > Advanced > Experiments), plugins can also add buttons, side panels and checks that run after a turn to your threads, and **Plugins** in the left bar (⌘7) has a page for them:
 
+- **Get a plugin**, at the top of the list, asks what you'd like Threadbear to do. Say it in your own words and it shows the plugins you have, or that are suggested, that would do it. If none does, or you'd rather have your own, **Make it** starts a thread where an agent makes one, for every project or the one you pick. It's kept in `~/.threadbear/plugins`, just for you, and turns up under Suggested when it's ready. Nothing in it runs until you turn it on. The page opens here unless a plugin needs you.
 - The list has the ones you've added, then under **Suggested** the ones suggested by the repos in your projects or that you have a thread in, and any of your own listed in `~/.threadbear/plugins.json` with the projects each is for. Pick one to see what it's for, how you use it, and a picture of it in a thread with made-up rows.
 - **Turn on** asks once: it lists everything the plugin will be able to do, with each command in full, and what it can't. Nothing runs before you say yes, and a list too long to fit is read to its end first. A suggested one is then on for the repo that suggested it, or where your own list says. **Open a thread with it** takes you to one that has it. With more than one suggested, **Turn on all** beside Suggested lists what each can do and turns them on together, each only where it says (not one with Full access, which has a page of its own).
 - **Add a folder** adds one of your own. Each has a switch, where it's on (**Every project**, or the ones you pick), its earlier versions with **Go back**, and **Remove** at the foot. Saying yes once is enough: turning on **Every project** asks nothing again. Only one that runs commands to fill its panel or buttons, or after every turn, has to have its projects picked, so a project you've just downloaded can't have its code run by opening it.
@@ -3899,6 +3971,10 @@ thread a question, steer it, answer the ones that need you, start new
 ones, and see how they're all getting on.
 
 While writing a reply, tap a message in the thread to dismiss the keyboard.
+
+An open thread keeps up with new messages while you're at the bottom. Scroll
+up to read back and it stays where you are, whatever comes in, until you
+scroll back down or send something. The website does the same.
 
 The bar at the bottom of the iPhone Inbox opens **Settings**, **Tasks**
 (when enabled) and **Projects**, with a round **New** beside it. With Tasks
@@ -4408,6 +4484,11 @@ see it pick back up rather than go quiet. A card nobody answers holds a thread
 on the old runner for 30 minutes; then it lapses, the thread moves to the new
 runner, and its agent asks again there.
 
+On Windows and Linux the desktop app doesn't update itself yet, only the
+runner does. To get the newest app, run `./threadbear setup --app-only` in your
+checkout (`node scripts\setup.mjs --app-only` on Windows). The app's
+updates below are a Mac's.
+
 The desktop app follows `main` too, from the
 checkout you installed it from. Its build takes every core of a Mac for
 minutes. It waits until the desktop app has had no changes for two minutes before
@@ -4533,9 +4614,10 @@ a newer release goes into the same thread. A release Mike marks important
 (a security or data fix) starts one straight away. Change how often, or
 turn it off, in Settings (⌘,) > General > Updates from Mike.
 
-On a Mac, the runner starts at login and can open an update thread even
+The runner starts at login and can open an update thread even
 after you quit the app. To stop the runner altogether, follow the
-[Mac uninstall guide](https://github.com/mikecann/threadbear/blob/main/docs/uninstall-mac.md).
+[Mac uninstall guide](https://github.com/mikecann/threadbear/blob/main/docs/uninstall-mac.md)
+or [the steps for Windows and Linux](https://github.com/mikecann/threadbear/blob/main/INSTALL.md#taking-it-off-again-on-windows-or-linux).
 You can keep your threads and working folders.
 
 ### Moving off the old Mac app
@@ -4725,7 +4807,7 @@ you turn it on, and it stays on your Mac.
   way.
 - `./threadbear` in your Threadbear folder opens the app, and quitting it with ⌘Q is always
   safe, since your threads keep running without it. Closing its window
-  (⌘W or the red button) quits it too, without asking. Quit asks first, with
+  (the red button, or ⌘W when you're not in a side panel) quits it too, without asking. Quit asks first, with
   a Don't ask again box; Settings > General > Quitting turns asking back
   on. If the app says it can't reach the runner, click Start runner.
 - Threadbear > About Threadbear says which commit your copy was built from,

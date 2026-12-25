@@ -213,6 +213,34 @@ export const picturesAtSeqs = query({
   },
 });
 
+// How many of one reply's pictures replyPicture looks through.
+const REPLY_PICTURES_MAX = 200;
+
+/**
+ * One picture an agent shows in its reply on another runner
+ * (`![chart](/a/chart.png)`): what that runner put up for the phone, found
+ * by the reply's seq and the address as it wrote it. Null when it isn't up.
+ * Owner only: the main Mac's runner answers the app's files.read with it
+ * (runner/src/relay.ts readReplyPicture).
+ */
+export const replyPicture = query({
+  args: { key: v.string(), threadId: v.string(), seq: v.number(), src: v.string() },
+  returns: v.union(v.null(), v.object({ url: v.string(), mediaType: v.string() })),
+  handler: async (ctx, { key, threadId, seq, src }) => {
+    await runnerAuth(ctx, key, 'replyPicture');
+    if (!isSeq(seq)) return null;
+    let read = 0;
+    for await (const img of ctx.db.query('replyImages').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId).eq('seq', seq))) {
+      if (++read > REPLY_PICTURES_MAX) break;
+      // A clip can be shown the same way, and isn't a picture.
+      if (img.src !== src || !img.mediaType.startsWith('image/')) continue;
+      const url = await ctx.storage.getUrl(img.storageId);
+      if (url) return { url, mediaType: img.mediaType };
+    }
+    return null;
+  },
+});
+
 // A review id and its opaque still/media source (runner/src/phone-reviews.ts).
 const REVIEW_ID = /^[a-zA-Z0-9-]{1,200}$/;
 const REVIEW_SRC = /^review:[a-zA-Z0-9-]{1,200}:[a-f0-9]{64}$/;
@@ -663,7 +691,7 @@ export const queueCommand = mutation({
         throw new ConvexError({ kind: 'badArgs', message: 'invalid review reply images' });
       }
     }
-    const commandId = await queued(ctx, { runnerId, ...(threadId !== undefined ? { threadId } : {}), kind, args: { ...checkedArgs, ...(images.length ? { images } : {}), from: 'mac' }, createdAt: Date.now() });
+    const commandId = await queued(ctx, { issuerOwnerHash: await sha256(key), runnerId, ...(threadId !== undefined ? { threadId } : {}), kind, args: { ...checkedArgs, ...(images.length ? { images } : {}), from: 'mac' }, createdAt: Date.now() });
     // On their way, so nothing deletes them before that runner has fetched
     // them; sync:finishCommand deletes them once it has (as a phone's photos).
     for (const image of images) await ctx.db.insert('commandFiles', { storageId: image.storageId, commandId });

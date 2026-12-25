@@ -44,6 +44,8 @@ import type { Logger } from './log.ts';
 import type { AddTextAnswer, DropAnswer, ArchiveTextBackend, TextThreadAnswer } from './archive-upload.ts';
 import type { Live, PutAnswer, SegmentBackend } from './archive-put.ts';
 import type { ArchiveLimits } from './archive-limits.ts';
+import type { CloudAnswer } from './archive-compare.ts';
+import type { Cant, FarAnswer, FarBackend, FarText } from './archive-elsewhere.ts';
 import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, remoteCreateModeOf, sentByAgent } from './protocol.ts';
 import { askRuleOf, literal, unliteral, type AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, CouncilProgress, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, MailReply, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
@@ -162,6 +164,10 @@ const CACHE_SAVE_MS = 30_000;
 const BACKOFF_MIN_MS = 5000;
 const BACKOFF_MAX_MS = 5 * 60_000;
 const POST_TIMEOUT_MS = 15_000;
+// It reads for 20 s at most (convex/archiveSearch.ts SEARCH_MS), then ends what's on its way.
+const ARCHIVE_SEARCH_TIMEOUT_MS = 40_000;
+// What an agent waits on (archive-elsewhere.ts): let go of as the agent is.
+const ARCHIVE_AGENT_TIMEOUT_MS = 12_000;
 // How long pictures wait after a runner key's upload allowance said "later".
 const PICTURES_PAUSE_MS = 10 * 60_000;
 const ALL: ('inbox' | 'snoozed' | 'archived')[] = ['inbox', 'snoozed', 'archived'];
@@ -267,7 +273,16 @@ const SPEND_LIMIT_API_VERSION = 139;
 // API 177: a task's Ask librarian box on the phones and the website: the
 // `askTask` command, and the heartbeat's `askTask` saying this runner answers
 // it (ASK_TASK_API_VERSION).
-export const BACKEND_API_VERSION = 177;
+// API 178: the archive searched in Convex (ARCHIVE_FIND_API_VERSION).
+// API 179: a runner key's runner puts its own index segments
+// (ARCHIVE_KEYED_SEGMENTS_API_VERSION).
+// API 181: agents search and read the other computers' archive
+// (ARCHIVE_ELSEWHERE_API_VERSION).
+// API 182: other computers' agents do too, once the user lets each
+// (ARCHIVE_KEYED_SEARCH_API_VERSION).
+// API 183: the heartbeat's `threadSearch` (THREAD_SEARCH_API_VERSION).
+// API 184: archive:liveSegments' `newest` (ARCHIVE_NEWEST_API_VERSION).
+export const BACKEND_API_VERSION = 184;
 // An index segment's part (up to 8 MiB) is given the time it takes at a
 // slow uplink (1 Mbit/s: a phone hotspot, hotel wifi), never less than any
 // other POST: at 15 s a part needs 4.5 Mbit/s, so a slower link could never
@@ -297,6 +312,21 @@ const ARCHIVE_NUMS_API_VERSION = 154;
 // backend none is called: `tb archive build --upload` says the backend is
 // too old, and nothing else changes.
 const ARCHIVE_SEGMENTS_API_VERSION = 169;
+// API 179: the same from a runner on a key of its own, for its own threads.
+// Before it only the owner key may.
+const ARCHIVE_KEYED_SEGMENTS_API_VERSION = 179;
+// API 178: the archive's search. From this one a move's claim may say the
+// thread comes into a private folder (moves:moveClaim `private`), so its
+// archive text goes in the switch; and a runner says what of its text may be
+// missing from the index (archive:indexReport, archive-report.ts).
+const ARCHIVE_FIND_API_VERSION = 178;
+// API 181: the same for an agent, of the other computers alone
+// (archive:search `elsewhere`), a hit's thread read there (archive:readText),
+// and which computers share (archive:others).
+const ARCHIVE_ELSEWHERE_API_VERSION = 181;
+// API 182: the same from a runner on a key of its own, once the owner lets it
+// (archive:allowSearch). Before it only the owner key may.
+const ARCHIVE_KEYED_SEARCH_API_VERSION = 182;
 const TASK_BADGE_API_VERSION = 148;
 // The heartbeat's taskBadges (docs/protocol/task-workspace.md, "The Tasks badge").
 export const TASK_BADGES_API_VERSION = 164;
@@ -573,6 +603,14 @@ const PR_STATES_LINE = ':prStates';
 // The heartbeat's `askTask`: this runner answers a task's Ask librarian box on
 // the phones and the website (an `askTask` command, task-ask.ts).
 export const ASK_TASK_API_VERSION = 177;
+// The heartbeat's `threadSearch`: whether thread search is on here, and
+// whether this computer's threads are shared for it too (archive-share.ts), so
+// the main Mac can tell one that isn't let share from one it isn't turned on
+// at (archive:listRunnerArchives).
+export const THREAD_SEARCH_API_VERSION = 183;
+// archive:liveSegments gives the newest it can when asked, of more than it gives at once.
+const ARCHIVE_NEWEST_API_VERSION = 184;
+export type ThreadSearchHere = 'off' | 'here' | 'shared';
 // Not started past this: the box takes one back after 45 seconds unstarted,
 // and a change made after it said nothing was would be a surprise.
 export const ASK_TASK_STALE_MS = 60_000;
@@ -1193,11 +1231,15 @@ export type SyncDeps = {
   pools?: { attach(backend: PoolBackend): void };
   // Shares the main Mac's memory with the others (API 84, memory-sync.ts).
   memory?: { attach(backend: MemoryBackend): void };
+  // The backend has said its version: the first time since the start, and as it changes.
+  backendHeard?: () => void;
   // Takes the other runners' readings of the same logins (API 39).
   sharedUsage?: { setShared(rows: SharedReading[]): void };
   // This machine's figures (runner-stats.ts). Absent in tests, which report none.
   sample?: () => Promise<MachineStats>;
   taskWorkspace?: () => boolean;
+  // How far thread search is on here (threadSearch on the heartbeat).
+  threadSearch?: () => ThreadSearchHere;
   // The Tasks badge's count and tone, or nothing pressing (task-badge.ts).
   taskBadge?: () => { count: number; tone: 'amber' | 'red' } | undefined;
   // Each badge colour's pill from the synced saved views (task-badge.ts
@@ -1311,7 +1353,7 @@ export function convexPoster(url: string, fetchFn: typeof fetch = fetch): Post {
       // the phone and the website read these back strictly too (well-formed-json.ts).
       body: wellFormedJson(JSON.stringify({ path: fn, args, format: 'json' })),
       redirect: 'error',
-      signal: AbortSignal.timeout(POST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(fn === 'archive:readText' || fn === 'archive:others' ? ARCHIVE_AGENT_TIMEOUT_MS : fn === 'archive:search' ? (args.withinMs === undefined ? ARCHIVE_SEARCH_TIMEOUT_MS : ARCHIVE_AGENT_TIMEOUT_MS) : POST_TIMEOUT_MS),
     }).catch((e: unknown) => { throw withNetworkCause(e); });
     // A gateway's 5xx, or a good answer cut short, may come after the write
     // was made. Not a 4xx, which turned it down, or Convex's own 560, which
@@ -2827,6 +2869,7 @@ export class ConvexSync {
     if (v === this.backendApiVersion && this.backendHeard) return;
     this.backendHeard = true;
     this.backendApiVersion = v;
+    this.deps.backendHeard?.();
     if (v < BACKEND_API_VERSION) {
       this.deps.log.warn('the convex backend is older than this runner', { backend: v, expected: BACKEND_API_VERSION, url: this.deps.config.url });
     }
@@ -3695,10 +3738,13 @@ export class ConvexSync {
     const runnerId = this.runnerId;
     const post = (kind: 'mutation' | 'query', fn: string, args: Record<string, unknown>) => this.post(kind, fn, { key, runnerId, ...args });
     const v152 = this.backendApiVersion >= ARCHIVE_LIMITS_API_VERSION;
+    // Before it, a file's own seqs aren't an argument it knows.
+    const v178 = this.backendApiVersion >= ARCHIVE_FIND_API_VERSION;
+    const newest = this.backendApiVersion >= ARCHIVE_NEWEST_API_VERSION;
     return {
       uploadUrl: async (resend, bytes) => (await post('mutation', 'archive:textUploadUrl', v152 ? { ...(resend ? { resend } : {}), ...(bytes !== undefined ? { bytes } : {}) } : {})) as string,
       upload: (url, bytes) => this.upload(url, bytes, 'application/octet-stream'),
-      addText: async (a) => (await post('mutation', 'archive:addText', a)) as AddTextAnswer,
+      addText: async (a) => (await post('mutation', 'archive:addText', v178 ? a : { ...a, files: a.files.map(({ storageId, sha256 }) => ({ storageId, sha256 })) })) as AddTextAnswer,
       dropText: async (threadId, fromSeq, keep) => (await post('mutation', 'archive:dropText', { threadId, fromSeq, ...(keep && v152 ? { keep } : {}) })) as DropAnswer,
       marks: async (cursor) => (await post('query', 'archive:textMarks', cursor ? { cursor } : {})) as Awaited<ReturnType<ArchiveTextBackend['marks']>>,
       ...(v152 ? { usage: async () => (await post('query', 'archive:textUsage', {})) as Awaited<ReturnType<NonNullable<ArchiveTextBackend['usage']>>> } : {}),
@@ -3708,17 +3754,26 @@ export class ConvexSync {
       },
       runnerId,
       ...(this.backendApiVersion >= ARCHIVE_NUMS_API_VERSION ? { nums: async (threadIds: string[]) => (await post('mutation', 'archive:nums', { threadIds })) as { threadId: string; num: number }[] } : {}),
-      // Only the owner key's: Convex takes index segments from no other yet (stage 4).
-      ...(this.backendApiVersion >= ARCHIVE_SEGMENTS_API_VERSION && !this.ownerKey() ? { segmentsOwnerOnly: true as const } : {}),
-      ...(this.backendApiVersion >= ARCHIVE_SEGMENTS_API_VERSION && this.ownerKey()
+      // From before 179 only the owner key's.
+      ...(this.backendApiVersion >= ARCHIVE_SEGMENTS_API_VERSION && this.backendApiVersion < ARCHIVE_KEYED_SEGMENTS_API_VERSION && !this.ownerKey() ? { segmentsOwnerOnly: true as const } : {}),
+      ...(this.backendApiVersion >= (this.ownerKey() ? ARCHIVE_SEGMENTS_API_VERSION : ARCHIVE_KEYED_SEGMENTS_API_VERSION)
         ? {
             segments: {
-              liveSegments: async () => (await post('query', 'archive:liveSegments', {})) as Live,
+              // The newest it can give, from 184: today's is then always among them.
+              liveSegments: async () => (await post('query', 'archive:liveSegments', newest ? { newest } : {})) as Live,
               indexUploadUrl: async (a) => (await post('mutation', 'archive:indexUploadUrl', a)) as string,
               upload: (url, bytes) => this.upload(url, bytes, 'application/octet-stream', indexPartTimeoutMs(bytes.length)),
               // An action: as a query goes, never scrubbed (it holds no text).
-              putSegment: async (a) => (await (this.post as (k: string, f: string, x: Record<string, unknown>) => Promise<unknown>)('action', 'archive:putSegment', { key, runnerId, ...a })) as PutAnswer,
+              putSegment: async ({ lacks, ...a }) => (await (this.post as (k: string, f: string, x: Record<string, unknown>) => Promise<unknown>)('action', 'archive:putSegment', { key, runnerId, ...a, ...(lacks && v178 ? { lacks } : {}) })) as PutAnswer,
             } satisfies SegmentBackend,
+          }
+        : {}),
+      ...(v178
+        ? {
+            report: async (report, taken, after) => (await post('mutation', 'archive:indexReport', { report, ...(taken !== undefined ? { taken } : {}), ...(after !== undefined ? { after } : {}) })) as Awaited<ReturnType<NonNullable<ArchiveTextBackend['report']>>>,
+            movedIn: async (threads) => {
+              await post('mutation', 'archive:movedIn', { threads });
+            },
           }
         : {}),
     };
@@ -3737,6 +3792,37 @@ export class ConvexSync {
     if (this.backendApiVersion < ARCHIVE_LIMITS_API_VERSION) throw new Error(`the Convex backend (API ${this.backendApiVersion}) has no archive limits yet; it gets them with the next backend deploy`);
     if (text === undefined) return (await this.post('query', 'archive:textLimits', { key })) as ArchiveLimits;
     return (await this.post('mutation', 'archive:setLimits', { key, text })) as ArchiveLimits;
+  }
+
+  /** The archive searched in Convex (API 178; `tb archive search`): the owner key's alone. */
+  archiveFind(): { runnerId: string; search: (args: Record<string, unknown>) => Promise<CloudAnswer> } {
+    if (this.off || !this.deps.key || this.deps.box) throw new Error('sync is off here, so there is no archive in Convex to search');
+    if (!this.ownerKey()) throw new Error('only the main Mac (the owner key) can search the archive in Convex');
+    if (this.backendApiVersion === undefined) throw new Error('not connected to the Convex backend yet; try again in a moment');
+    if (this.backendApiVersion < ARCHIVE_FIND_API_VERSION) throw new Error(`the Convex backend (API ${this.backendApiVersion}) has no search of the archive yet; it gets it with the next backend deploy`);
+    return { runnerId: this.runnerId, search: async (args) => (await this.ownerCall('action', 'archive:search', { runnerId: this.runnerId, ...args })) as CloudAnswer };
+  }
+
+  /**
+   * The other computers' archive for this one's agents (API 181,
+   * archive-elsewhere.ts), or why it can't be asked. On a key of its own
+   * (API 182) whether its agents may is Convex's to say, each time. Nothing
+   * is sent to a backend that hasn't said its version since the start: an
+   * older one refuses what it doesn't know, and its log then has the words
+   * asked for.
+   */
+  archiveElsewhere(): FarBackend | Cant {
+    if (this.off || !this.deps.key || this.deps.box || this.deps.key.startsWith('tbb_')) return 'off';
+    if (!this.backendHeard || this.backendApiVersion === undefined) return 'away';
+    if (this.backendApiVersion < (this.ownerKey() ? ARCHIVE_ELSEWHERE_API_VERSION : ARCHIVE_KEYED_SEARCH_API_VERSION)) return 'tooOld';
+    // Its errors as they come: archive-elsewhere.ts goes by their kind.
+    const call = (kind: 'action' | 'query', fn: string, a: Record<string, unknown>) => (this.post as (k: string, f: string, x: Record<string, unknown>) => Promise<unknown>)(kind, fn, { key: this.deps.key, runnerId: this.runnerId, ...a });
+    return {
+      ...(this.ownerKey() ? {} : { keyed: true as const }),
+      search: async (a: Record<string, unknown>) => (await call('action', 'archive:search', a)) as FarAnswer,
+      read: async (a) => (await call('action', 'archive:readText', a)) as FarText | null,
+      others: async () => (await call('query', 'archive:others', {})) as Awaited<ReturnType<FarBackend['others']>>,
+    };
   }
 
   // A runner key (tbr_) or a box key (tbb_) isn't the owner's: such a runner
@@ -3774,7 +3860,7 @@ export class ConvexSync {
     const subscriber = this.subscriber;
     return {
       watch: (onMoves, onError) => subscriber.subscribe('moves:moves', { key, runnerId: this.runnerId }, (value) => onMoves(Array.isArray(value) ? (value as MoveRow[]) : []), onError),
-      call: (fn, args) => this.post(fn === 'moveChunks' ? 'query' : 'mutation', `moves:${fn}`, { key, ...args }),
+      call: (fn, { private: unshared, ...args }) => this.post(fn === 'moveChunks' ? 'query' : 'mutation', `moves:${fn}`, { key, ...args, ...(unshared && (this.backendApiVersion ?? 0) >= ARCHIVE_FIND_API_VERSION ? { private: true } : {}) }),
       move:
         (this.backendApiVersion ?? 0) >= MOVE_LOOKUP_API_VERSION
           ? (moveId, threadId) => this.post('query', 'moves:move', { key, moveId, threadId }) as Promise<{ move: MoveRow | null; owner?: string }>
@@ -6232,6 +6318,7 @@ export class ConvexSync {
       ...((this.backendApiVersion ?? 0) >= TASK_WORKSPACE_API_VERSION && this.deps.taskWorkspace?.() ? {taskWorkspace:true} : {}),
       // The website offers saved views in words only to a runner that says so.
       ...((this.backendApiVersion ?? 0) >= PARSE_VIEW_API_VERSION && this.deps.taskWorkspace?.() && this.deps.commands?.parseView ? { parseView: true } : {}),
+      ...((this.backendApiVersion ?? 0) >= THREAD_SEARCH_API_VERSION && !this.deps.box && this.deps.threadSearch ? { threadSearch: this.deps.threadSearch() } : {}),
       ...((this.backendApiVersion ?? 0) >= PR_STATES_API_VERSION && this.deps.commands?.prStates ? { prStates: true } : {}),
       ...((this.backendApiVersion ?? 0) >= ASK_TASK_API_VERSION && this.deps.taskWorkspace?.() && this.deps.commands?.askTask ? { askTask: true } : {}),
       ...(() => {

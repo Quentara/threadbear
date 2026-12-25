@@ -280,6 +280,7 @@ impl Composer {
                 // The send button, the picture strip and the slash palette follow
                 // what's in the box.
                 InputEvent::Change => {
+                    this.number_keys_follow_box(cx);
                     this.palette_text_changed(cx);
                     this.thread_picker_text_changed(cx);
                     this.emoji_picker_text_changed(window, cx);
@@ -2593,6 +2594,12 @@ impl Composer {
                     cx.stop_propagation();
                 }
             }))
+            // A number picks an answer on the open card while the box is empty.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.number_key(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             // The palette's keys, while it's open (ComposerView.paletteKey);
             // otherwise the box has them as usual.
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
@@ -2826,7 +2833,8 @@ impl Render for Composer {
         // A thread on a virtual runner whose login needs a cloud token
         // (token_card.rs), in the same place.
         let token_card = self.render_token_card(window, cx);
-        // A thread waiting for Cloud (cloud_card.rs), there too.
+        // A thread waiting for Cloud, or a new one with it still to set up
+        // (cloud_card.rs), there too.
         let cloud_card = self.render_cloud_card(cx);
         // An edit is a message of its own: the open card waits for after it.
         let card = if self.editing.is_some() {

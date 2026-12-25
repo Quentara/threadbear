@@ -14,7 +14,7 @@ import { mailReply, messageButton, NOTE_CARD_KINDS, noteCardSent, type NoteCardK
 import { API_VERSION } from './version';
 import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER, TASK_DOC_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { endpointProblem } from './webPushEndpoint';
-import { artifactAccessRequest, clear, cloudHost, command, machines } from './machines';
+import { artifactAccessRequest, box as boxMachine, clear, cloudHost, command, machines } from './machines';
 import { senderGone } from './commandSender';
 import { CLEAR_RETRY_MS, clearStateFrom } from './clearStates';
 import { steppingFor } from './stepping';
@@ -27,10 +27,10 @@ import { badRunnerStats, cutBytes, docBytes, fitUsage, holdReviewNumbers, holdTh
 import { dropWake, seedWakes, syncWake } from './wakes';
 import { badMemoryFile, batchBytes, bumpOfferCount, clearMemoryAccess, findMemoryAccess, MAX_BATCH_BYTES, MAX_MEMORY_BATCH, MAX_OFFERS_PER_RUNNER, memoryAfter, offerCount, OFFER_PAGE, putMemoryFiles } from './memorySync';
 import { pushFailing, pushOff } from './pushHealth';
-import { archiveSoon } from './boxHooks';
+import { archiveSoon, UNSTARTED } from './boxHooks';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 import { cleanReply, shownWords } from '../runner/src/mail-reply';
-import { clearArchiveAllowed, discardTextUpload, dropNum, dropTextFile, expireIndexParts, pruneTextUploads, PURGE_SEGMENTS, purgeRetiredSegments, purgeSegment, PUT_MAX_PARTS } from './archiveFiles';
+import { clearArchive, clearArchiveAllowed, type ClearBudget, dropNum, dropTextFile, endArchive, expireIndexParts, pruneTextUploads, PURGE_SEGMENTS, purgeRetiredSegments, PUT_MAX_PARTS } from './archiveFiles';
 import { issueToken as makeToken, issuePairingCode as makePairingCode, listTokens as allTokens, revokeToken as revokeOne, tokenInfo, tokenKind, MAX_DAYS } from './tokens';
 import {
   ACCESS_REQUEST_LIMITS,
@@ -2031,6 +2031,8 @@ export const heartbeat = mutation({
       prStates: v.optional(v.boolean()),
       // API 177: it answers the phones' and website's askTask commands.
       askTask: v.optional(v.boolean()),
+      // API 183: thread search there, and whether its threads are shared for it (runner/src/archive-share.ts).
+      threadSearch: v.optional(v.union(v.literal('off'), v.literal('here'), v.literal('shared'))),
       // API 161: the tasks an agent says it finished (runner/src/project-tasks-store.ts agentFinished).
       agentFinished: v.optional(agentFinishedValidator),
     }),
@@ -2113,7 +2115,7 @@ export const heartbeat = mutation({
     const { machineId, ...sent } = runner;
     runner = sent;
     if (caller.box) {
-      const { rpcUrl: _rpcUrl, taskWorkspace: _workspace, taskBadge: _badge, taskBadges: _badges, parseView: _parse, askTask: _ask, agentFinished: _finished, ...rest } = runner;
+      const { rpcUrl: _rpcUrl, taskWorkspace: _workspace, taskBadge: _badge, taskBadges: _badges, parseView: _parse, askTask: _ask, threadSearch: _search, agentFinished: _finished, ...rest } = runner;
       runner = rest;
     }
     // The Tasks badge (API 148) only with Tasks on and a sane count: one
@@ -4184,7 +4186,29 @@ const ATTEMPT = /^[A-Za-z0-9_-]{8,64}$/;
 export async function failUntaken(ctx: MutationCtx, c: Doc<'commands'>, type: 'THREAD_ELSEWHERE' | 'SENDER_GONE', note: string): Promise<boolean> {
   if ((await command.send(ctx, c._id, { type })).status !== 'done') return false;
   await cleanUntaken(ctx, c, note);
+  if (type === 'SENDER_GONE' && c.kind === 'create' && c.threadId && c.issuerTokenId === undefined) {
+    await retireBoxStart(ctx, c.runnerId, c.threadId);
+  }
   return true;
+}
+
+// The box and its sidebar placeholder are created with the first command.
+// Only retire that start, never a follow-up on a machine or a moved thread.
+async function retireBoxStart(ctx: MutationCtx, runnerId: string, threadId: string): Promise<void> {
+  const box = await ctx.db.query('boxes').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+  if (!box || box.threadId !== threadId) return;
+  if (await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).first()) return;
+  const index = await ctx.db.query('threadIndex').withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId).eq('threadId', threadId)).unique();
+  if (index && !index.deleted && !index.archivedAt) {
+    await ctx.db.patch('threadIndex', index._id, { archivedAt: new Date().toISOString(), status: 'idle', updatedMs: Date.now() });
+  }
+  // Stop a waiting or booting box now, before a token or a free slot
+  // can start it. If already awake it may hold work, but has no thread
+  // to take a save command, so pause it directly.
+  const state = box.boxState.kind;
+  if (state === 'awake') await boxMachine.send(ctx, box._id, { type: 'START_CANCELLED' });
+  else if (UNSTARTED.includes(state) || state === 'creating' || state === 'starting') await boxMachine.send(ctx, box._id, { type: 'ARCHIVE' });
+  else await archiveSoon(ctx, threadId);
 }
 
 export async function cleanUntaken(ctx: MutationCtx, c: Doc<'commands'>, note: string): Promise<void> {
@@ -4213,8 +4237,7 @@ export const pendingCommands = query({
       for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', target).eq('state', 'pending'))) {
         // A box hears of its own thread's only (runnerAccess.ts mayTake).
         if (caller.box && !mayTake(caller, c)) continue;
-        // One whose phone was signed out is never handed out: takeCommand
-        // fails it if asked, and the revoke's sweep does (dropSenderCommands).
+        // Only while the issuing phone token or owner key is still good.
         if (await senderGone(ctx, c)) continue;
         out.push({ commandId: c._id, kind: c.kind, ...(c.threadId ? { threadId: c.threadId } : {}), args: c.args, createdAt: c.createdAt });
       }
@@ -4346,21 +4369,15 @@ export const dropExpiredSenders = internalMutation({
       await ctx.scheduler.runAfter(0, internal.artifacts.dropSignInViews, { tokenId: t._id });
     }
     if (!page.isDone) await ctx.scheduler.runAfter(0, internal.sync.dropExpiredSenders, { from, until, cursor: page.continueCursor });
-    if (args.cursor === undefined && until < LEGACY_SWEEP_UNTIL) await ctx.scheduler.runAfter(0, internal.sync.dropLegacyCommands, {});
+    if (args.cursor === undefined) await ctx.scheduler.runAfter(0, internal.sync.dropLegacyCommands, {});
     return null;
   },
 });
 
-// A phone's commands from before issuerTokenId: their runner never takes
-// them (senderGone fails them closed), and this lets them go sooner than
-// their two weeks, by the same hourly cron. Only rows from before Mike's
-// backend kept the token (deployed by 03:00 UTC on 7 Dec 2026), read
-// through by_state_created: past their two weeks there are none, and the
-// cron stops asking. A copy deployed later still fails its own closed at
-// take time; they just wait out their two weeks. A page at a time, small,
-// as each may carry 30 files to let go.
-const LEGACY_BEFORE = Date.UTC(2026, 11, 7, 3);
-const LEGACY_SWEEP_UNTIL = LEGACY_BEFORE + KEEP_MS + 24 * 60 * 60_000;
+// Once an hour settle work left by retired owner keys and older rows
+// without a known sender. The existing issuer index skips all token-backed
+// work. Each row can have 30 files, so keep the pages small. Listing and
+// taking check the sender immediately, independent of this cleanup.
 const LEGACY_PAGE = 5;
 export const dropLegacyCommands = internalMutation({
   args: { cursor: v.optional(v.string()) },
@@ -4368,7 +4385,7 @@ export const dropLegacyCommands = internalMutation({
   handler: async (ctx, { cursor }) => {
     const page = await ctx.db
       .query('commands')
-      .withIndex('by_state_created', (q) => q.eq('state', 'pending').lt('createdAt', LEGACY_BEFORE))
+      .withIndex('by_issuer_state', (q) => q.eq('issuerTokenId', undefined).eq('state', 'pending'))
       .paginate({ numItems: LEGACY_PAGE, cursor: cursor ?? null });
     for (const c of page.page) {
       if (c.issuerTokenId !== undefined) continue;
@@ -5743,7 +5760,7 @@ export const auditRemove = mutation({
 // messages and pictures, sidebar rows, schedules, projects
 // with their pictures and tasks, accounts, its runner row. A batch a call, so a big
 // runner takes a few; `done` says when there's nothing left.
-const PURGE_BATCH = 50;
+export const PURGE_BATCH = 50;
 const PURGE_BYTES = 2 * 1024 * 1024;
 export const purgeRunner = mutation({
   args: { key: v.string(), runnerId: v.string() },
@@ -5762,23 +5779,36 @@ export const purgeRunner = mutation({
   },
 });
 
+/**
+ * What a call reads, counted as it goes (rows from before the caps can be
+ * a MiB each), so none goes past Convex's limits: the rest in the next. A
+ * file's check (storageInUse) is charged as clearRows charges it: more
+ * before limitsMigration, when the rows it reads can be big (checkCost).
+ */
+export async function purgeBudget(ctx: MutationCtx): Promise<ClearBudget & { rows: () => number }> {
+  let rows = 0;
+  let bytes = 0;
+  const check = await checkCost(ctx, clearBudget(ctx));
+  return {
+    read: (doc, checks = 0) => {
+      rows++;
+      bytes += docBytes(doc) + checks * check;
+    },
+    spent: () => rows >= PURGE_BATCH * 4 || bytes >= PURGE_BYTES,
+    rows: () => rows,
+  };
+}
+
 // A runner's rows, a batch a call: true once they're all gone, the
 // `runners` row last. Its storage and memory-offer counts stay, as the rows
 // they count may (a runner key made again for the id goes on from them). purgeRunner's, and an expired box's after its days
 // (boxService.ts purgeExpiredBoxes). Its threads go a thread at a time.
 export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promise<boolean> {
-  // What a call reads, counted as it goes (rows from before the caps can be
-  // a MiB each), so none goes past Convex's limits: the rest in the next.
-  let rows = 0;
-  let bytes = 0;
-  const spent = () => rows >= PURGE_BATCH * 4 || bytes >= PURGE_BYTES;
-  // A file's check (storageInUse) is charged as clearRows charges it: more
-  // before limitsMigration, when the rows it reads can be big (checkCost).
-  const check = await checkCost(ctx, clearBudget(ctx));
-  const read = (doc: unknown, checks = 0) => {
-    rows++;
-    bytes += docBytes(doc) + checks * check;
-  };
+  // Its index segments end first, and it shares nothing from the first call:
+  // said in its report, the last of its archive rows to go. A runner given a
+  // key again says its own over it.
+  if (!(await endArchive(ctx, runnerId, Date.now(), PURGE_BATCH))) return false;
+  const { read, spent, rows } = await purgeBudget(ctx);
   // A thread at a time: its messages and pictures, then (in a call of its
   // own, as it has its own allowance, CLEAR_BYTES) dropThread for the rest.
   const t = await ctx.db.query('threads').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
@@ -5801,7 +5831,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
         if (spent()) break;
       }
     }
-    if (rows === 0) await dropThread(ctx, t.threadId, t);
+    if (rows() === 0) await dropThread(ctx, t.threadId, t);
     return false;
   }
   for (const table of ['threadIndex', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins', 'taskWorkspaces'] as const) {
@@ -5819,38 +5849,9 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
       if (spent()) return false;
     }
   }
-  // Its archive text (convex/archive.ts): files left of threads already
-  // gone, marks, upload tickets (their files too), then its counts, its
-  // upload switch with them.
-  for await (const r of ctx.db.query('archiveText').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))) {
-    read(r, 1);
-    await dropTextFile(ctx, r);
-    if (spent()) return false;
-  }
-  for await (const r of ctx.db.query('archiveMarks').withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId))) {
-    read(r, 1);
-    await ctx.db.delete('archiveMarks', r._id);
-    // The number is the thread's: kept for one now another runner's (a move
-    // stuck before its text reached the mark), gone with one that isn't.
-    const t = await threadRow(ctx, r.threadId);
-    if (!t || t.runnerId === runnerId) await dropNum(ctx, r.threadId);
-    if (spent()) return false;
-  }
-  // Its index segments, live or retired, each whole (files, rows, count):
-  // before its uploads and its counts, so none is left orphaned.
-  for await (const seg of ctx.db.query('archiveSegments').withIndex('by_runner_retire_t0', (q) => q.eq('runnerId', runnerId))) {
-    read(seg, await purgeSegment(ctx, seg));
-    if (spent()) return false;
-  }
-  for await (const u of ctx.db.query('archiveUploads').withIndex('by_runner_issued', (q) => q.eq('runnerId', runnerId))) {
-    read(u, 1);
-    await discardTextUpload(ctx, u);
-    await ctx.db.delete('archiveUploads', u._id);
-    if (spent()) return false;
-  }
-  // Its index put in flight, if any (archiveFiles.ts archiveStaging): its parts went with its uploads.
-  const staging = await ctx.db.query('archiveStaging').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
-  if (staging) await ctx.db.delete('archiveStaging', staging._id);
+  // Its archive (convex/archive.ts): what's left of threads already gone,
+  // its index, its upload tickets; then its counts, its upload switch with them.
+  if (!(await clearArchive(ctx, runnerId, { read, spent }))) return false;
   const archiveUsage = await ctx.db.query('archiveUsage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
   if (archiveUsage) await ctx.db.delete('archiveUsage', archiveUsage._id);
   for await (const r of ctx.db.query('usageReadings').withIndex('by_runner_account', (q) => q.eq('runnerId', runnerId))) {
@@ -5886,7 +5887,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
   const storage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
   if (storage && (storage.taskRows !== undefined || storage.taskBytes !== undefined || storage.taskCountFull !== undefined || storage.taskActivityBytes !== undefined)) await ctx.db.patch('runnerStorage', storage._id, { taskRows: undefined, taskBytes: undefined, taskCountFull: undefined, taskActivityBytes: undefined });
   // One row each. Its figures too: runnerStats is read whole (lib.ts).
-  for (const table of ['runnerStats', 'viewCounts', 'runners'] as const) {
+  for (const table of ['archiveReports', 'runnerStats', 'viewCounts', 'runners'] as const) {
     const row = await ctx.db.query(table).withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
     if (row) await ctx.db.delete(table, row._id);
   }

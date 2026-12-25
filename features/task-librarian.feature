@@ -1,8 +1,8 @@
 Feature: Ask the librarian about a task
   The task panel has an Ask librarian button beside Mark complete. It opens a
-  small box under the bar: say what to change and it's done, with Undo, or
-  ask something and get an answer, with buttons when there's something to
-  decide. Nothing is merged or dropped until its button is pressed. The box
+  small box under the bar: say what to change, on this task or others, and
+  it's done, with Undo, or ask something and get an answer, with buttons when
+  there's something to decide. Nothing is merged or dropped until its button is pressed. The box
   closes with its cross, Esc, its button again, or by itself once it's been
   quiet for a minute, but never with an answer coming, something half typed
   or a button still to press.
@@ -51,8 +51,12 @@ Feature: Ask the librarian about a task
     And I press the control "Ask the librarian about this task"
     And I type "Is this a duplicate?" where the cursor is
     And I press Return
-    And I press the control "Leave everything as it is"
-    Then the thread has 0 task controls named "Merge #5 into this"
+    Then the whole list has 1 task control named "Merge #5 into this"
+    And the thread has 1 task control named "Leave everything as it is"
+    When I press the control "Leave everything as it is"
+    Then the whole list has 0 task controls named "Merge #5 into this"
+    And the whole list has 0 task controls named "Leave everything as it is"
+    And the thread has 1 task control named "Close this (Esc)"
     And the task "Relay keys" is waiting with 0 linked threads
 
   @projects.tasks @task-workspace @projects.tasklibrarian

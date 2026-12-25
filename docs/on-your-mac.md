@@ -62,7 +62,9 @@ The viewer keeps the HTML in memory and runs it as a single file without
 network access.
 
 The quilt's squares (an experiment) are in `quilt.json` in the same folder: which
-you've earned, when, and the most threads you've had. To find two of them it looks
+you've earned, when, and the most threads you've had. For the second quilt it also
+counts your schedules' runs and your messages in each thread, and keeps the last day
+you used Threadbear. To find two of them it looks
 once through your past threads' events for a message sent from the phone or the
 website, and for a patch an agent wrote, and keeps only yes or no. None of it is
 uploaded. A picture you share has the squares and your number of threads.
@@ -168,6 +170,27 @@ output cannot renew image work. Rejected oversized output imports no images.
   checks there's room for all that before it starts. Its
   output is in setup's terminal. Deleting
   `~/Library/Caches/Threadbear/rust` takes that Rust off again.
+- **The app on Windows and Linux** (`scripts/desktop-app.mjs`,
+  `scripts/app-download.mjs`): setup asks GitHub for the list of Mike's releases
+  (`git ls-remote`, and `git fetch` of his `main`'s commits if your clone hasn't
+  got them, which writes no branch or tag) and downloads the newest one's app from
+  `github.com/mikecann/threadbear/releases` into a temporary folder beside where
+  the app goes. Your `gh`
+  checks its attestation, which fetches Sigstore's public keys, before anything
+  is unpacked; one that fails isn't used. On Windows it reads whether Smart
+  App Control is on from the registry. If your copy has its own changes to the
+  app, or there's no `gh` that can check, no release yet or no app for your
+  chip, it's built here instead: setup looks for
+  Rust and a C++ compiler (`vswhere.exe` on Windows, `pkg-config` on Linux) and
+  only says what to install if they're missing: it never installs them. With
+  them it builds the app in your clone (`desktop/target`) with
+  `cargo build --release --locked`, which downloads the packages in
+  `Cargo.lock` from crates.io and GitHub, and, through rustup, the Rust that
+  `rust-toolchain.toml` pins. It copies the app and its
+  `threadbear-web-helper` to `%LOCALAPPDATA%\Programs\Threadbear` with a
+  shortcut in your Start menu, or to `~/.local/share/threadbear` with an entry
+  at `~/.local/share/applications/threadbear.desktop`, and opens it. It has no
+  signing certificate, and it doesn't update itself there: `setup --app-only` replaces it.
 - **The GPUI app's web runtime, only if you install it** (its Install web
   runtime button, or Settings > Advanced > Web runtime; nothing is fetched
   until you press one): Chromium, as CEF's official minimal build 158.0.7,
@@ -455,7 +478,18 @@ output cannot renew image work. Rejected oversized output imports no images.
   wrote into it as `council-evidence-1.sh`, a seat on another lab's login
   runs it there with the access the thread has, and the runner reads
   `council-evidence-1.out` back. The script and up to 6,000
-  characters of its output are kept in the asking thread's record.
+  characters of its output are kept in the asking thread's record, or for a
+  script over 20,000 characters in a file in the `council` folder beside it,
+  which is deleted when the council ends.
+  Before a council starts, and for each message you add to one, the runner
+  looks for work kept in a pool's folder. If the text names a repo or a path,
+  it lists the folders inside the ones your pools are kept for (four deep at
+  most, leaving out build and dependency folders) and reads the git config
+  of each checkout there and of its submodules for their remotes. It reads
+  the same for the thread's own checkout and for your projects' folders, to
+  tell a repo you work on elsewhere. It runs no git and sends nothing.
+  One asked for while the runner restarts is saved in the thread's record
+  until the new runner starts it, or for an hour at most.
   The fresh-eyes check is one call with no tools on the login that does the
   runner's small jobs (titles and the like): that lab sees the question and
   the seats' answers. It isn't made in a private folder or one a pool is
@@ -507,7 +541,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   pnpm, yarn and bun installs, and Windows. `scripts/sync-main.sh` and this
   repo's `worktree-setup.sh` do the same.
   In a repo with a GitHub workflow marked `# tb land: hold while red`
-  (in this one, every workflow but `mac-release.yml`), it runs your `gh` to ask GitHub how that
+  (in this one, every workflow but `mac-release.yml` and `desktop-release.yml`), it runs your `gh` to ask GitHub how that
   workflow's last runs on main went, when the landing changes files it
   checks, to say in a line if it's red (`runner/src/land-gate.ts`), and
   for a cancelled run, its jobs and their annotations, to tell a timeout
@@ -1181,8 +1215,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   `archive-search/writer.lock` (its process id); in an update the old
   runner hands it over and keeps searching. Search results go only to the
   agent that asked. On Mike's 4,600 threads the file is about 1.8 GB, nine
-  tenths of the size of their events. When the runner is connected to
-  Convex (API 151 or later), the writing runner also uploads that same
+  tenths of the size of their events. None of that needs Convex or sends
+  anything there. With a second switch on too, **Share this computer's
+  threads for search** (`archiveShare`, `runner/src/archive-share.ts`), and
+  Convex at API 151 or later, the writing runner also uploads that same
   scrubbed text to your Convex deployment as compressed files
   (`runner/src/archive-upload.ts`), a chunk of a thread at a time once its
   tools have finished, older threads slowly, newest first. Each file goes
@@ -1203,7 +1239,14 @@ output cannot renew image work. Rejected oversized output imports no images.
   status` says with the numbers. Text sent again (a secret found in it, a
   tool withheld, a rewind) goes on up to 64 MiB past the limit, and
   anything taken out never waits. A runner key uploads nothing until the owner allows
-  it. With the experiment off, nothing is uploaded.
+  it (`tb runner archive`, below). With either switch off, nothing is uploaded. Each start with sharing off asks Convex once whether it still has it as off, if anything was ever sent.
+  Sharing turned off after it was on, the runner tells Convex so each minute
+  till it answers (`archive-search/shared` in the data folder is there until
+  then), which hides what it sent from every search and keeps it stored; on
+  again, it sends what was missed. Both switches were one until 24 Dec 2026:
+  the first start since writes `archiveShare` in `runner.json`, true where
+  `archiveSearch` was on and false where it wasn't, and nothing but you turns
+  it on after that. No thread may, Full access or not.
   For the next stage (search from other computers) the index also keeps,
   in the same file, what Convex says it holds of each thread, each
   thread's number in Convex, and which UTC days have changed since
@@ -1217,6 +1260,27 @@ output cannot renew image work. Rejected oversized output imports no images.
   a period at a time; it ends with a total line (periods built, empty,
   not built, built again, the time, and the worker's memory at most).
   Against an older backend `tb status` says there is none.
+  `tb archive search <words>` (the main Mac's, backend API 178) looks words
+  up in Convex and in this Mac's own index, and prints what either has that
+  the other hasn't, with why. It prints threads' names and snippets.
+  Your other computers send nothing until you say so on the main Mac, and
+  sharing is turned on there:
+  `tb runner archive` lists each one's switch, how much it has sent and what
+  it says may be missing (`tb status` there has the same lines), and tells one
+  that isn't allowed to share from one that is but hasn't it turned on there. `tb runner
+  archive <runnerId> share on` says what goes where, and with `--yes` that
+  computer, once sharing is on there too, sends the text of every thread that isn't in one of its own
+  private folders. Private folders are set on each computer, so check them
+  there first. `share off` hides what it sent at once; `clear --yes` takes its
+  text and index out of Convex and leaves its threads, messages, schedules and
+  key alone. Text of threads that moved to another computer stays, as that
+  computer's; what a thread moved to the cleared one had before the move goes,
+  and isn't sent again if it shares later.
+  `tb runner archive <runnerId> search on --yes` is apart from that: it lets
+  agents on that computer search and read, full tool output included, what
+  every other computer shares, this Mac too, without asking you. `search off`
+  stops it at once, and `tb status` says how much each did today. No
+  thread may do any of these (`runner/src/archive-access.ts`).
   `tb status` and `tb archive limits` say when that index last took today's
   text, which older parts wait and why (no room, a day too big, a failure),
   which threads are left out of it (by title, never a private one's), how
@@ -1651,10 +1715,11 @@ output cannot renew image work. Rejected oversized output imports no images.
   folders directly inside it, and up to its repo's root; not `.env.example`
   and the like, your home folder or external drives), and everything in its
   own `secrets/` folder, to know what to take out of text before it goes to
-  your Convex deployment (`runner/src/secret-values.ts`). Looked at when a
-  folder first turns up, when a thread has just touched a file of secrets
-  (including a `.env` in a folder of its choosing), and otherwise at most
-  every 5 minutes. Kept in memory, never logged, written down or sent anywhere.
+  your Convex deployment, or into the note a thread's new session gets when it
+  moves to another login or folder (`runner/src/secret-values.ts`). Looked at
+  when a folder first turns up, when a thread has just touched a file of
+  secrets (including a `.env` in a folder of its choosing), and otherwise at
+  most every 5 minutes. Kept in memory, never logged, written down or sent anywhere.
 
 ## Who it talks to
 
@@ -1907,7 +1972,18 @@ each to reach, the projects it's on for and its last ten versions, with a
 read-only copy of each version in `agent-plugins-snapshots/`. The runner reads
 `.threadbear/plugins.json` at the top of the repos your threads are in and your
 projects have, and in your home folder, and the folders of the plugins it suggests, to list them. It
-runs none of them.
+runs none of them. What you type in "What would you like Threadbear to do?" goes to
+your small model with each plugin's name and what it says it does, none from a private
+folder (`runner/src/plugin-finder.ts`). **Make it** makes `~/.threadbear/plugins`, and
+starts a thread that writes the plugin there and adds it to `~/.threadbear/plugins.json`.
+
+The page can also show plugins other people share, from a public list on GitHub. There's no
+such list yet, so nothing is fetched (`directoryBase` in `runner/src/plugin-directory.ts`).
+Once there is, opening the page gets the list from `raw.githubusercontent.com`, at most
+every ten minutes, and keeps it in `<home>/plugin-directory.json` and `<home>/plugin-blocked.json`. Opening one's page gets
+its files from there too, into `<home>/plugin-downloads/`. While you have one, the list is
+asked for when the runner starts and every six hours, so its updates come and a blocked version is stopped. What you type is never sent
+to GitHub: your small model gets the list's names and descriptions with your own.
 
 For a new stable Codex release, Threadbear checks the launcher and platform
 package against signed provenance from the npm registry. It verifies the

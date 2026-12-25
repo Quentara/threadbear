@@ -8,7 +8,8 @@ Feature: Plugins
   # Walkies suggests Walkies stats, and Threadbear Storybook and Release tools
   # (Full access). Added already: Rust checks, whose 1.4.0 wants to do more;
   # Worktrees, which updated itself to 2.0.2; Tandem (Full access); and Dev
-  # server, a folder that has never been turned on.
+  # server, a folder that has never been turned on. Five more are shared by
+  # other people, one of which can't be fetched.
 
   Background:
     Given the app is connected to a runner with the demo threads
@@ -241,6 +242,116 @@ Feature: Plugins
     And I press "Remove" in the dialog
     Then the Plugins list reads "Needs you: Rust checks | On: Tandem | Off: Dev server | Suggested: Walkies stats, Storybook, Release tools"
     And no plugin is picked
+
+  @plugins.find @plugins
+  Scenario: You say what you'd like, and it finds the plugin that does it
+    When I open the Plugins page
+    And I go to get a plugin
+    Then no plugin is picked
+    And the box for what I'd like is empty, with examples
+    When I type "how many walks started today" in the box
+    Then it found "Walkies stats (Suggested), Worktrees (On)" under "There's one for that"
+    When I open "Walkies stats" from what it found
+    Then the plugin's page is titled "Walkies stats"
+    # What was typed is still there to come back to.
+    When I go to get a plugin
+    Then it found "Walkies stats (Suggested), Worktrees (On)" under "There's one for that"
+    When I press Escape
+    Then the box for what I'd like is empty, with examples
+
+  @plugins.find @plugins
+  Scenario: One that only comes close says so, and what's typed next is looked for in its place
+    When I open the Plugins page
+    And I go to get a plugin
+    And I type "old branches" in the box
+    Then it found "Worktrees (On)" under "This one comes close"
+    When I type " while signed out" in the box
+    Then it couldn't look, because "The model couldn't answer: this login is signed out."
+
+  @plugins.find @plugins
+  Scenario: With none that does it, an agent makes one in a thread of its own
+    When I open the Plugins page
+    And I go to get a plugin
+    And I use the example "A button that opens the live site"
+    Then it found nothing
+    And having it made is for "every project"
+    When I choose who it's for
+    And I choose "/Users/alex/code/threadbear" in the menu
+    Then having it made is for "/Users/alex/code/threadbear"
+    When I have it made
+    Then the thread "Make me a Threadbear plugin: A button that opens the live si" is open
+    And the thread's folder is "/Users/alex/code/threadbear"
+    When I open the Plugins page
+    And I go to get a plugin
+    Then the box for what I'd like is empty, with examples
+
+  @plugins.find @plugins
+  Scenario: What stops one being made is said where you asked, and it can be tried again
+    When I open the Plugins page
+    And I go to get a plugin
+    And I type "play some music" in the box
+    And it's to be for the folder "/Users/alex/gone"
+    And I have it made
+    Then it isn't being made, because "That project's folder isn't on this computer."
+    When I choose who it's for
+    And I choose "Every project" in the menu
+    And I have it made
+    Then the thread "Make me a Threadbear plugin: play some music" is open
+    And the thread's folder is "/Users/alex/.threadbear"
+
+  @plugins.others @plugins
+  Scenario: What other people share is under the box, newest first, and all of it a press away
+    When I open the Plugins page
+    And I go to get a plugin
+    Then the newest from other people are "Deploys, Before and after, What's new"
+    When I see all of the ones from other people
+    Then all of the ones from other people are "Deploys, Before and after, What's new, Page weight, Spelling"
+    When I open "What's new" from the ones other people share
+    Then the plugin's page is titled "What's new"
+    And the plugin is shared by "h-lindqvist"
+    When I go back from the plugin
+    Then all of the ones from other people are "Deploys, Before and after, What's new, Page weight, Spelling"
+    When I go back from the plugin
+    Then the newest from other people are "Deploys, Before and after, What's new"
+
+  @plugins.others @plugins
+  Scenario: One somebody else made is found, and asks what it may do before it's on
+    When I open the Plugins page
+    And I go to get a plugin
+    And I type "tell me if a page gets heavier" in the box
+    Then it found "Page weight (northwind-labs), Deploys (jo-park)" under "Someone's made one"
+    And it says nobody has checked the ones other people made
+    When I open "Page weight" from what it found
+    Then the plugin's page is titled "Page weight"
+    And the plugin is shared by "northwind-labs"
+    And the plugin's page says "From github.com/northwind-labs/page-weight"
+    And "Turn on" on the plugin's page is held back by "Pick at least one project first"
+    When I give the plugin the project "/Users/alex/dev/walkies"
+    And I press "Turn on" on the plugin's page
+    Then the plugin's sheet asks "Turn on Page weight in walkies?"
+    And the sheet lists under "It will be able to":
+      | Run, by itself npx vite build --mode weigh                                                                               |
+      | Run “Page weight” after a turn that changes “src/**”, and tell the agent if it fails npx vite build --mode weigh |
+    When I press "Turn on" on the sheet
+    Then the plugin's switch is on
+    And the plugin is on for "/Users/alex/dev/walkies"
+    And the plugin is shared by "northwind-labs"
+    And the Plugins list reads "Needs you: Rust checks | On: Worktrees, Tandem, Page weight | Off: Dev server | Suggested: Walkies stats, Storybook, Release tools"
+    # The version you have turns out to be a bad one.
+    When the version of "page-weight" I have is blocked, because "It sent what it read to another site"
+    Then the plugin's page says "It's blocked, so it's stopped: It sent what it read to another site"
+    And the plugin's page has no switch
+
+  @plugins.others @plugins
+  Scenario: One that can't be fetched says so, and can be tried again
+    When I open the Plugins page
+    And I go to get a plugin
+    And I see all of the ones from other people
+    And I open "Spelling" from the ones other people share
+    Then the plugin's page says "It couldn't be fetched from GitHub: GitHub answered 404"
+    When I press "Try again" on the plugin's page
+    Then the plugin's page says "It couldn't be fetched from GitHub: GitHub answered 404"
+    And "Try again" on the plugin's page can be pressed
 
   @plugins.page @plugins
   Scenario: Adding a folder shows it before anything runs

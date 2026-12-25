@@ -80,6 +80,10 @@ dashboard panel.
   that token is good (`commandSender.ts senderGone`, Daybreak 242); revoking a token
   fails what it left waiting (`sync:dropSenderCommands`), as an hourly cron
   does for tokens that ran out (`sync:dropExpiredSenders`).
+  The same checks apply to commands from the main Mac, including a new
+  thread in a box. Each keeps the full SHA-256 digest of the issuing owner
+  key (`issuerOwnerHash`). The hourly job also clears pending commands
+  whose key is gone or unknown (`sync:dropLegacyCommands`).
 - `runner/src/sync.ts`: the mirror, documented in docs/protocol/moves.md
   ("Sync"): on with `sync.url` in `runner.json` and `secrets/convex-key`;
   threads, messages (all of them, backfilled once), the pending
@@ -668,8 +672,9 @@ nothing.
 
 ## Archive text (API 151, 18 Dec 2026)
 
-Stage 2 of docs/archive-search-plan.md, behind the `archiveSearch`
-experiment. The runner uploads each thread's scrubbed text as files in
+Stage 2 of docs/archive-search-plan.md, behind the `archiveSearch` and
+`archiveShare` experiments, both on (`threadSearch` on the heartbeat, API 183,
+says how far that is on each runner: `off`, `here` or `shared`). The runner uploads each thread's scrubbed text as files in
 `runner/src/archive-format.ts`'s format (`convex/archive.ts`,
 `convex/archiveFiles.ts`):
 
@@ -713,10 +718,16 @@ experiment. The runner uploads each thread's scrubbed text as files in
   files. A runner key uploads only once `archive:allowTextUploads` (owner only)
   allows it, up to 300 MiB and 20,000 files; a new, revoked or audited
   key loses that. None of it counts against the picture allowance.
+  `archive:clearRunnerArchive` (owner only, API 180) takes out all one
+  runner has and leaves its row at nothing; `archive:listRunnerArchives`
+  reads every other runner's for `tb runner archive`. `searches` on the same
+  row (`archive:allowSearch`, owner only, API 182) lets that runner's agents
+  search and read what the others share, and goes with the key too; what each
+  key's searches read is in `archiveSearchUse`.
   Stage 3: `indexBytes` and `indexFiles`, the runner's index uploads,
   counted apart (`countArchive` with its kind) but summed with the text
   against the limit. An index part's ticket (`archive:indexUploadUrl`,
-  owner only until stage 4) says which live segments its put replaces
+  a runner key's from API 179, once allowed) says which live segments its put replaces
   (`replaces`), and `archiveFiles.ts indexRoom` admits it: a segment where
   there's none, or what a replacement grows by, with everything stored within 92% of
   the limit, and within the allowance (a
@@ -732,6 +743,12 @@ experiment. The runner uploads each thread's scrubbed text as files in
   `archive:purgeRetired`, `pruneFiles` behind it), and a runner's live ones are one
   range of `by_runner_retire_t0`. Every `by_retireAt` scan is bounded below
   (`.gt('retireAt', 0)`). `storageInUse` counts their files as in use.
+- `archiveReports` (API 178): what each runner says of its own part of the
+  index, a row a runner (`archive:indexReport`): from when its text may be
+  missing, and which threads. Amended by whatever takes its text out of
+  reach (`archiveFiles.ts` `noteTaken`) or makes a thread private
+  (`neverName`). Read by a search and by the guard
+  of what may be shown.
 - `archiveSettings` (API 152, 19 Dec 2026): the owner's text limit `L`
   (`archive:setLimits`, `archive:textLimits`, `tb archive limits`), 450 MiB
   when there's no row: with the 64 MiB re-send margin, two runners'

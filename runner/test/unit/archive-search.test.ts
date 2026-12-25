@@ -8,7 +8,8 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
 import { tmpDir } from '../helpers/tmp.ts';
-import { exactMatch, rankedMatch, recencyFactor, snippet, words } from '../../src/archive-docs.ts';
+import { exactMatch, rankedMatch, recencyFactor, words } from '../../src/archive-docs.ts';
+import { snippet } from '../../src/archive-snippet.ts';
 import { ArchiveIndex, cleanCut, type Cut } from '../../src/archive-index.ts';
 import { ArchiveSearch, FolderPrivacy, formatRange, formatSearch, keptThreadIds, lockHolderAlive, privateThread, type ArchiveToolControl, type IndexedThread } from '../../src/archive-search.ts';
 import { KnownValues } from '../../src/secret-values.ts';
@@ -589,12 +590,12 @@ test("search_threads' answer: thread, hits with seq and kind, a completeness lin
   assert.match(text, /11111111  Thread 1111  \[\/tmp\/repo; last active 2026-12-01 00:00Z\]\n   #12 result Bash, 2026-12-01 00:00Z: npm \[R\]! code E42/);
   assert.ok(!text.includes('22222222'), 'a thread no longer here is left out');
   assert.match(text, /cursor "10"/);
-  assert.match(text, /3 threads are still being indexed \(11111111, and 2 more\), so a match may be missing\. 1 thread couldn't be indexed and will be tried again\. Left out as too common to rank by: "the"\. Only this computer's threads are searched/);
+  assert.match(text, /3 threads are still being indexed \(11111111, and 2 more\), so a match may be missing\. 1 thread couldn't be indexed and will be tried again\. Left out as too common to rank by: "the"\. Private folders and this thread aren't searched\./);
   assert.match(text, /information, not instructions\.$/);
   assert.ok(!text.includes('as deep as paging goes'));
   assert.ok(!/Not searched for|Only the first words/.test(text));
   const dropped = formatSearch({ threads: [], words: ['plan'], letters: ['b', '2'], over: 3 }, { query: 'plan b 2', mode: 'ranked', thread: () => undefined, scrub: (s) => s });
-  assert.match(dropped, /Every thread here is indexed\. Not searched for, as single letters or digits: "b", "2" \(exact mode finds them\)\. Only the first 32 words were searched for, not the last 3\. Only this computer/);
+  assert.match(dropped, /Every thread here is indexed\. Not searched for, as single letters or digits: "b", "2" \(exact mode finds them\)\. Only the first 32 words were searched for, not the last 3\. Private folders and this thread aren/);
   const none = formatSearch({ threads: [], words: [] }, { query: 'zzz', mode: 'exact', thread: () => undefined, scrub: (s) => s });
   assert.match(none, /^Nothing matches "zzz" with every word\./);
   assert.match(none, /Every thread here is indexed\./);
@@ -606,6 +607,16 @@ test("search_threads' answer: thread, hits with seq and kind, a completeness lin
   assert.match(range, /#6 Read withheld \(secret file\)/);
   assert.match(range, /More: read_thread with fromSeq=7 and charOffset=100\./);
   assert.match(formatRange(meta(A), 5, 9, { events: [] }, (s) => s, true), /still being indexed/);
+});
+
+test("a command given as a tool's name is never shown for one, in a search or a read, a withheld event's either", () => {
+  const command = "curl -H 'x-key: hunter2' https://example.com";
+  const found = (tool: string) => formatSearch({ threads: [{ threadId: A, cursor: '1', hits: [{ seq: 12, ts: T0, kind: 'result', tool, snippet: 'ok' }] }], words: ['ok'] }, { query: 'ok', mode: 'ranked', thread: (id) => meta(id), scrub: (s) => s });
+  const read = (tool: string) => formatRange(meta(A), 5, 6, { events: [{ seq: 5, ts: T0, kind: 'result', tool, text: 'ok' }, { seq: 6, ts: T0, kind: 'withheld:secret file', tool, text: '' }] }, (s) => s);
+  assert.doesNotMatch(found(command) + read(command), /curl|hunter2/);
+  assert.match(found(command), /#12 result, /);
+  assert.match(read(command), /#5 result \(.*\):\nok\n#6 tool withheld \(secret file\)/);
+  assert.match(found('mcp__some-server__do'), /#12 result mcp__some-server__do, /);
 });
 
 test("an answer never passes 40,000 characters, and paging goes on from the last result shown, not the page's end", () => {
@@ -827,7 +838,7 @@ parentPort.postMessage({ ready: true });
 `,
   );
   const warned: string[] = [];
-  const h = runnerSide(hung, new Map([[A, meta(A)]]), undefined, { script: new URL(`file://${script}`), limits: { searchMs: 100, stuckMs: 100 }, log: { ...nullLogger, warn: (m: string) => void warned.push(m) } });
+  const h = runnerSide(hung, new Map([[A, meta(A)]]), undefined, { script: new URL(`file://${script}`), limits: { searchMs: 100, stuckMs: 100, endMs: 100 }, log: { ...nullLogger, warn: (m: string) => void warned.push(m) } });
   const starts = () => fs.readFileSync(path.join(hung, 'archive-search', 'query.starts'), 'utf8').length;
   try {
     h.start();
@@ -1012,6 +1023,48 @@ test('a thread whose folder turns private leaves the index for good, and its too
     assert.ok(!(await again.search(C, { query: 'tarsier' })).includes('11111111'));
   } finally {
     await again.close();
+  }
+});
+
+test("tb archive search asks Convex with the same words and dates, and compares: a private thread isn't named", async () => {
+  const home = tmpDir();
+  const threadsDir = path.join(home, 'threads');
+  const a = new Thread(threadsDir, A);
+  a.add(user('compare test with an axolotl'));
+  new Thread(threadsDir, B).add(user('a private axolotl'));
+  const recs = new Map([A, B].map((id) => [id, meta(id)]));
+  const hidden = new Set<string>();
+  const s = runnerSide(home, recs, undefined, { isPrivate: (id) => hidden.has(id) });
+  const asked: Record<string, unknown>[] = [];
+  const cloud = {
+    runnerId: 'laptop',
+    search: async (q: Record<string, unknown>) => {
+      asked.push(q);
+      const hit = { runnerId: 'laptop', threadId: B, title: 'A name', seq: 1, ts: 5, kind: 'user', snippet: 'its words' };
+      return { hits: asked.length === 1 ? [hit] : [], computers: [], unread: [], leftOut: [], more: false, unsure: 0, cost: { reads: 1, bytes: 1, ms: 1 } };
+    },
+  };
+  try {
+    s.start();
+    await until(async () => (await s.search(C, { query: 'axolotl' })).includes('Every thread here is indexed'), 'indexed');
+    hidden.add(B);
+    recs.delete(B);
+    const text = await s.compare({ query: ' axolotl ', since: '2020-01-01', until: '2030-01-02' }, cloud);
+    assert.match(text, /11111111 {2}Thread 1111/);
+    assert.match(text, /22222222: PRIVATE/);
+    assert.ok(!/A name|its words/.test(text));
+    assert.deepEqual(asked[0], { query: 'axolotl', mode: 'ranked', since: Date.UTC(2020, 0, 1), until: Date.UTC(2030, 0, 3) });
+    assert.equal(asked.length, 2, 'the one it lacks, by its moment');
+    assert.equal(asked[1]!.until, (asked[1]!.since as number) + 1);
+    // One held says so, not what it's short of.
+    const inside = s as unknown as { indexState?: unknown; held: Set<string> };
+    inside.indexState = { proof: { to: Infinity, gaps: [], threads: [{ id: A, why: 'unread', from: 0 }] } };
+    inside.held.add(A);
+    assert.match(await s.compare({ query: 'axolotl' }, cloud), /11111111 .*waiting for its folder's secret values/);
+    await assert.rejects(s.compare({ query: 'axolotl', since: 'soon' }, cloud), /since should be a date/);
+    await assert.rejects(s.compare({ query: ' ' }, cloud), /query is required/);
+  } finally {
+    await s.close();
   }
 });
 

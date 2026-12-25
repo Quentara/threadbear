@@ -19,19 +19,22 @@ import crypto from 'node:crypto';
 import { periodOf, periodSpan, type Period } from './archive-periods.ts';
 
 export type LiveSegment = { id: string; t0: number; t1: number | null; builtRev?: number; buildSeq?: number; parts?: number; bytes?: number; at?: number };
-export type Live = { segments: LiveSegment[]; more: boolean };
+// `more`: Convex holds more than these, all older than them (`newest`, API 184) or all newer.
+export type Live = { segments: LiveSegment[]; more: boolean; newest?: true };
 type PutRefused = 'stale' | 'gone' | 'front' | 'tooMany' | 'badArgs';
-export type PutAnswer = { ok: true; id?: string } | { refused: PutRefused; message: string };
+export type PutAnswer = { ok: true; id?: string; taken?: number } | { refused: PutRefused; message: string };
 // What the backend gives the sequence (sync.ts archiveText, API 169).
 export type SegmentBackend = {
   liveSegments(): Promise<Live>;
   indexUploadUrl(a: { bytes: number; replaces: string[]; put: string }): Promise<string>;
   upload(url: string, bytes: Uint8Array): Promise<string>;
-  putSegment(a: { put: string; span: Period; replaces: string[]; segment?: { builtRev: number; buildSeq: number; parts: string[] } }): Promise<PutAnswer>;
+  putSegment(a: { put: string; span: Period; replaces: string[]; segment?: { builtRev: number; buildSeq: number; parts: string[] }; lacks?: true }): Promise<PutAnswer>;
 };
 
 // Tries at one period in one run, of every kind together.
 const PUT_TRIES = 6;
+// The most live segments one put may replace (convex/archiveFiles.ts MAX_REPLACES): a period with more is put in pieces first (archive-worker.ts buildPieces).
+export const MOST_REPLACED = 64;
 // The first wait before the same put again after a `retryLater`, doubling.
 const PUT_RETRY_MS = 2_000;
 
@@ -122,14 +125,24 @@ export function putOrder(dirty: readonly Period[], live: LiveSegment[], layout: 
   return want.sort((a, b) => b.t0 - a.t0);
 }
 
-/** Whether `live` lists every live segment starting in `p` (all of them do, unless Convex has `more` than it lists, oldest first). */
+/** Whether `live` lists every live segment starting in `p` (all of them do, unless Convex has `more` than it lists). */
 export function allListed(live: Live, p: Period): boolean {
   const last = live.segments.at(-1);
+  // One not listed may start when the oldest that is does.
+  if (live.more && live.newest) return p.t0 > live.segments[0]!.t0;
   return !live.more || (p.t1 !== null && last !== undefined && p.t1 <= last.t0);
 }
 
+/** The period the oldest of the `newest` listed starts in, when more of them do: they can't be joined as it is, as those not listed may start in it too. */
+export function partListed<P extends Period>(periods: readonly P[], live: Live): P | undefined {
+  const oldest = live.segments[0];
+  if (!live.more || !live.newest || !oldest) return undefined;
+  const p = periods.find((q) => inPeriod(oldest.t0, q));
+  return p && replacesFor(live.segments, p).length > 1 ? p : undefined;
+}
+
 // A thrown error's kind (ConvexError's `data.kind`, or as convexPoster words it).
-function errorKind(e: unknown): string | undefined {
+export function errorKind(e: unknown): string | undefined {
   const k = (e as { data?: { kind?: unknown } } | null)?.data?.kind;
   if (typeof k === 'string') return k;
   return /"kind"\s*:\s*"(\w+)"/.exec(String((e as Error | null)?.message ?? ''))?.[1];
@@ -154,7 +167,8 @@ const MORE_LIVE = 'Convex has more live segments of this runner than it lists';
 /**
  * One built period into Convex. `parts`: its segment's files in order
  * (none: no words, so the put only retires what it replaces, or there is
- * nothing to do). `live` is read and kept up to date: a DONE put's
+ * nothing to do); `lacks`: built without some text the segments it's put
+ * in place of may have. `live` is read and kept up to date: a DONE put's
  * replaced segments go and its own comes in. `done`: periods done this
  * run, for leavesGap; `layout`, the plan it's of, to name the one it waits
  * on. `mayPut` (the handover guard) is asked before every listing, ticket,
@@ -166,7 +180,7 @@ const MORE_LIVE = 'Convex has more live segments of this runner than it lists';
 export async function putPeriod(
   be: SegmentBackend,
   p: Period,
-  built: { builtRev: number; buildSeq: number; parts: Uint8Array[] },
+  built: { builtRev: number; buildSeq: number; parts: Uint8Array[]; lacks?: boolean },
   state: { live: Live; done: Period[] },
   o: { mayPut: () => string | undefined; wait: (ms: number) => Promise<void>; retryMs?: number; tries?: number; layout?: readonly Period[] },
 ): Promise<PutOutcome> {
@@ -263,7 +277,7 @@ export async function putPeriod(
       guard();
       let a: PutAnswer;
       try {
-        a = await be.putSegment({ put, span: p, replaces, ...(stored ? { segment: { builtRev: built.builtRev, buildSeq: built.buildSeq, parts: stored } } : {}) });
+        a = await be.putSegment({ put, span: p, replaces, ...(stored ? { segment: { builtRev: built.builtRev, buildSeq: built.buildSeq, parts: stored } } : {}), ...(built.lacks ? { lacks: true as const } : {}) });
       } catch (e) {
         const kind = errorKind(e);
         if (kind === 'forbidden') throw e;

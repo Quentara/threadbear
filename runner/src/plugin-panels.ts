@@ -150,11 +150,11 @@ export class PluginPanels {
    * What the thread gets from plugins that takes the place of a patch's, by the
    * patch's own ids for it, and where the plugin is: only that repo's patches
    * (or the ones it's beside) are its to replace. Not by one whose script
-   * can't run on this computer.
+   * can't run on this computer, nor by one from the directory.
    */
   replaced(t: InThread): { item: string; dir: string }[] {
     const unread = engineProblem() !== undefined;
-    return this.here(t).flatMap(({ plugin, c }) => (c.read && unread ? [] : (c.replaces ?? []).map((item) => ({ item, dir: plugin.dir }))));
+    return this.here(t).flatMap(({ plugin, c }) => (plugin.shared || (c.read && unread) ? [] : (c.replaces ?? []).map((item) => ({ item, dir: plugin.dir }))));
   }
 
   /** What the thread gets now. A live panel's badge and the rest are from its last read, and a new one starts when that's old. */
@@ -499,7 +499,7 @@ export class PluginPanels {
     const rel = path.relative(from, realpath(p.dir));
     // One that's a whole repo is the top of that repo's worktrees, and nothing to another project.
     const there = rel ? !rel.startsWith('..') : mainProject(top) === mainProject(from);
-    return namesOwnFile(words, cwd, [p.dir, p.root, ...(there ? [path.join(top, rel)] : [])]);
+    return namesOwnFile(words, cwd, [p.dir, ...p.kept, ...(there ? [path.join(top, rel)] : [])]);
   }
 }
 
@@ -564,15 +564,17 @@ export async function readAnswer(value: unknown, links: string[], cwd: string): 
     if (icon && /^[a-z0-9][a-z0-9.]{0,79}$/i.test(icon)) item.icon = icon;
     const page = url && allowedLink(url, links);
     if (page) item.url = page;
+    // One that isn't whole is from the folder its commands run in, as they print them.
+    const at = file ? path.resolve(cwd, file) : undefined;
     // On Windows only looking at a network path sends that computer your login.
-    if (file && path.isAbsolute(file) && isLocalPath(file)) {
+    if (at && isLocalPath(at)) {
       if (!folders) {
         const listed = await untrustedGit(cwd, ['worktree', 'list', '--porcelain'], { timeoutMs: 10_000 });
         folders = [repoTop(realpath(cwd)), ...repoCheckouts(cwd, listed.stdout).map((c) => c.path)].flatMap((f) => trueName(f) ?? []);
       }
       // One that's there: a link to nothing yet, or to what can't be read,
       // can't be told to stay inside.
-      const real = trueName(file);
+      const real = trueName(at);
       if (real && shownLine(real, 4096) === real && folders.some((f) => isInside(real, f))) item.path = real;
     }
     items.push(item);

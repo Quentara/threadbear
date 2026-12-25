@@ -13,12 +13,21 @@ type Detail = {
   title: string; icon: string; line: string | null; full: boolean; waits: string | null; problems: string[]; notes: string[]; about: string | null; uses: string[];
   sketch: { buttons: string[]; checks: string[]; panel: { title: string; summary: string | null; shows: string | null; rows: string[] } | null } | null;
   sections: Section[]; choose: Projects | null; main: { label: string; tip: string; blocked: string | null } | null; stay: string | null; on: boolean | null;
-  projects: Projects | null; versions: { text: string; button: string | null; tip: string | null }[]; from: string; version: string | null;
+  projects: Projects | null; versions: { text: string; button: string | null; tip: string | null }[]; from: string; version: string | null; sharedBy: string | null;
 };
 type Sheet = { title: string; full: string[] | null; sections: Section[]; cannot: string | null; notes: string[]; confirm: string; tip: string; current: boolean };
+// What the page starts with (desktop/core/src/plugins_find.rs).
+type Get = {
+  showing: boolean; text: string; looking: boolean; making: boolean; makes: string | null; problem: string | null;
+  answer: { groups?: { heading: string; note: string | null; rows: { name: string; stands: string | null; by: string | null }[] }[]; nothing?: true; failed?: string } | null;
+};
+// Other people's (desktop/core/src/plugins_listed.rs): the newest under the
+// box, and `all` once See all is pressed.
+type Card = { name: string; line: string; kind: string; by: string };
+type Others = { newest: Card[]; all: Card[] | null; problem: string | null };
 type Plugins = {
-  on: boolean; loaded: boolean; groups: { name: string; rows: Row[] }[]; note: string | null; detail: Detail | null; thread: string | null; sheet: Sheet | null;
-  refusal: { message: string; byProjects: boolean } | null; busy: string[]; adding: boolean;
+  on: boolean; loaded: boolean; listRevision: number | null; groups: { name: string; rows: Row[] }[]; note: string | null; detail: Detail | null; thread: string | null; sheet: Sheet | null;
+  refusal: { message: string; byProjects: boolean } | null; busy: string[]; adding: boolean; get: Get; others: Others;
 };
 const plugins = (d: unknown): Plugins | undefined => (d as { sidebar?: { plugins?: Plugins } }).sidebar?.plugins;
 const detail = (d: unknown): Detail | null => plugins(d)?.detail ?? null;
@@ -254,7 +263,18 @@ When('I press {string} beside version {string}', async function (this: Threadbea
   await this.app.do({ cmd: 'click', title: line.tip });
 });
 
+// Opening the page and a refusal both start a refresh. If either is still
+// in flight, even a silent change can reach the app through that request.
+async function getListRevision(world: ThreadbearWorld): Promise<number> {
+  const page = await world.until('the latest plugin list', (d) => {
+    const page = plugins(d);
+    return page?.loaded && page.listRevision != null && page.busy.length === 0 ? page : undefined;
+  });
+  return page.listRevision!;
+}
+
 When("the plugin {string}'s files change", async function (this: ThreadbearWorld, title: string) {
+  await getListRevision(this);
   await this.app.do({ cmd: 'mock', method: 'pluginFilesChanged', params: { title } });
 });
 
@@ -264,8 +284,13 @@ When("the plugin {string}'s files change and the app is told", async function (t
 });
 
 When('the plugin {string} asks for more than the sheet can show', async function (this: ThreadbearWorld, title: string) {
+  const before = await getListRevision(this);
   await this.app.do({ cmd: 'mock', method: 'pluginFilesChanged', params: { title, long: true, tell: true } });
-  await this.until('the app to have heard', (d) => detail(d)?.main?.label === 'Turn on' && plugins(d)?.busy.length === 0);
+  await this.until('the longer plugin list', (d) => {
+    const page = plugins(d);
+    return page?.listRevision != null && page.listRevision > before && page.busy.length === 0
+      && page.detail?.title === title && page.detail.main?.label === 'Turn on';
+  });
 });
 
 Then("the sheet can't be said yes to before its end", async function (this: ThreadbearWorld) {
@@ -279,8 +304,112 @@ Then("the sheet can't be said yes to before its end", async function (this: Thre
 
 Then('the Plugins page says no with {string}', async function (this: ThreadbearWorld, message: string) {
   await this.until(`"${message}"`, (d) => plugins(d)?.refusal?.message === message && plugins(d)?.busy.length === 0);
+  await getListRevision(this);
 });
 
 When('the plugin {string} was trusted before its buttons were seen', async function (this: ThreadbearWorld, id: string) {
   await this.app.do({ cmd: 'mock', method: 'pluginUnseen', params: { id } });
+});
+
+const get = (d: unknown): Get | undefined => plugins(d)?.get;
+
+When('I go to get a plugin', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Say what you\'d like, and find a plugin for it or have one made' });
+  await this.until('the box for what I would like', (d) => get(d)?.showing === true);
+});
+
+// Typed where the cursor is, as keys are: the row's click puts it in the box.
+When('I type {string} in the box', async function (this: ThreadbearWorld, text: string) {
+  await this.app.do({ cmd: 'type', here: true, text });
+  await this.until(`"${text}" typed`, (d) => get(d)?.text.endsWith(text.trim()) === true);
+});
+
+When('I use the example {string}', async function (this: ThreadbearWorld, words: string) {
+  await this.app.do({ cmd: 'click', title: `Put this in the box: ${words}` });
+  await this.until(`"${words}" typed`, (d) => get(d)?.text === words);
+});
+
+Then("the box for what I'd like is empty, with examples", async function (this: ThreadbearWorld) {
+  await this.until('an empty box', (d) => get(d)?.showing === true && get(d)?.text === '' && get(d)?.answer === null && get(d)?.makes === null);
+});
+
+Then('it found {string} under {string}', async function (this: ThreadbearWorld, want: string, heading: string) {
+  await this.until(`${want} under ${heading}`, (d) => {
+    const { looking, answer } = get(d)!;
+    const rows = answer?.groups?.find((g) => g.heading === heading)?.rows;
+    return !looking && rows?.map((r) => `${r.name} (${r.by ?? r.stands})`).join(', ') === want;
+  });
+});
+
+Then('it found nothing', async function (this: ThreadbearWorld) {
+  await this.until('nothing found', (d) => get(d)?.looking === false && get(d)?.answer?.nothing === true);
+});
+
+Then("it couldn't look, because {string}", async function (this: ThreadbearWorld, why: string) {
+  await this.until(why, (d) => get(d)?.looking === false && get(d)?.answer?.failed === why);
+});
+
+When('I open {string} from what it found', async function (this: ThreadbearWorld, name: string) {
+  await this.app.do({ cmd: 'click', title: `See what ${name} does` });
+});
+
+When("I choose who it's for", async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: "Pick which project it's for" });
+});
+
+When("it's to be for the folder {string}", async function (this: ThreadbearWorld, folder: string) {
+  await this.app.do({ cmd: 'plugins', makeFor: folder });
+});
+
+Then('having it made is for {string}', async function (this: ThreadbearWorld, who: string) {
+  await this.until(`made for ${who}`, (d) => get(d)?.makes === who);
+});
+
+When('I have it made', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Start a thread that makes this plugin for you' });
+});
+
+Then("it isn't being made, because {string}", async function (this: ThreadbearWorld, why: string) {
+  await this.until(why, (d) => get(d)?.making === false && get(d)?.problem === why);
+});
+
+// ---------------------------------------------------------- other people's
+
+const others = (d: unknown): Others | undefined => plugins(d)?.others;
+const names = (cards: Card[] | null | undefined): string | undefined => cards?.map((c) => c.name).join(', ');
+
+Then('the newest from other people are {string}', async function (this: ThreadbearWorld, want: string) {
+  await this.until(`the newest ${want}`, (d) => get(d)?.showing === true && names(others(d)?.newest) === want && others(d)?.all === null);
+});
+
+Then('all of the ones from other people are {string}', async function (this: ThreadbearWorld, want: string) {
+  await this.until(`all of ${want}`, (d) => names(others(d)?.all) === want);
+});
+
+Then('it says nobody has checked the ones other people made', async function (this: ThreadbearWorld) {
+  await this.until('that nobody has checked them', (d) => Boolean(get(d)?.answer?.groups?.some((g) => g.note === 'Nobody has checked these. Anyone can share one.' && g.rows.every((r) => r.by !== null))));
+});
+
+When('I see all of the ones from other people', async function (this: ThreadbearWorld) {
+  const tip = 'See every plugin other people share, newest first';
+  await scrollTo(this, tip);
+  await this.app.do({ cmd: 'click', title: tip });
+});
+
+When('I open {string} from the ones other people share', async function (this: ThreadbearWorld, name: string) {
+  const tip = `See what ${name} does`;
+  await scrollTo(this, tip);
+  await this.app.do({ cmd: 'click', title: tip });
+});
+
+When('I go back from the plugin', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Go back to where you found it' });
+});
+
+Then('the plugin is shared by {string}', async function (this: ThreadbearWorld, who: string) {
+  await this.until(`shared by ${who}`, (d) => detail(d)?.sharedBy === who);
+});
+
+When('the version of {string} I have is blocked, because {string}', async function (this: ThreadbearWorld, id: string, why: string) {
+  await this.app.do({ cmd: 'mock', method: 'pluginBlocked', params: { id, why } });
 });

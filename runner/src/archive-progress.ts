@@ -38,6 +38,8 @@ export type IndexStatus = {
   // holds text of one still to be read (or it isn't known what it holds), so a
   // build now would lack it. `marks`: what it holds hasn't been read yet.
   wait?: { reading: number; short?: true } | 'marks' | 'start' | 'failed';
+  // Convex holds it in more pieces than this many, the most one search looks in of a computer's (convex/archiveSearch.ts MOST_LIVE).
+  many?: number;
   // The names of the first few of each, those that may be shown.
   // `refused`: Convex won't take its text yet. `unread`: its file couldn't be read.
   // `cut`: something removed from it couldn't be taken out of this computer's index (an older runner doesn't say).
@@ -130,7 +132,7 @@ function textLine(s: UploadStatus, now: number): string | undefined {
     starting: 'waiting for sync',
     tooOld: 'waiting for a newer Convex backend (it deploys with the next update)',
     held: `waiting${until ? ` until ${until}` : ''} for secret values still being read since the start`,
-    notAllowed: "waiting, the main Mac hasn't allowed this computer to upload",
+    notAllowed: "waiting, the main Mac hasn't said this computer shares its threads",
     over: `new text paused${until ? ` until ${until}` : ''} (${s.error ?? "at the archive storage limit or this computer's allowance"})`,
     stopped: 'threads from before paused, near the archive storage limit',
     error: `failing, will try again${until ? ` at ${until}` : ''}${s.error ? ` (${s.error})` : ''}`,
@@ -171,7 +173,7 @@ export function formatRecheck(s: IndexStatus | NoIndex): string {
 /** The lines of `tb status` and `tb archive limits`, in this computer's time. */
 export function formatIndex(s: IndexStatus | NoIndex, now = Date.now()): string {
   const head = '  search index in Convex:';
-  if ('none' in s) return `${head} none from this computer: ${s.none === 'tooOld' ? 'the Convex backend is too old for it (it deploys with the next update)' : "only the main Mac's goes up yet"}`;
+  if ('none' in s) return `${head} none from this computer: ${s.none === 'tooOld' ? 'the Convex backend is too old for it (it deploys with the next update)' : "the Convex backend takes only the main Mac's until its next update"}`;
   const p = s.progress;
   const reading = typeof s.wait === 'object' ? `still reading your threads in${s.wait.reading ? ` (${s.wait.reading} to go)` : ''}, nothing goes into it until that's done` : undefined;
   const many = s.text?.tooManyMarks && `Convex holds text of more threads than are read here (${s.text.tooManyMarks.toLocaleString('en-US')})`;
@@ -192,6 +194,7 @@ export function formatIndex(s: IndexStatus | NoIndex, now = Date.now()): string 
   const lines = [`${head} ${state}${next}; ${mib(s.sent.bytes)} sent since ${clock(s.sent.since, now)}, ${count(s.sent.puts, 'upload')} done`];
   if (p && (reading ?? marks)) lines.push(`    ${reading ?? `nothing goes up: ${many || `it ${marks}`}`}`);
   else if (many && !marks) lines.push(`    ${many}, so it may miss some`);
+  if (s.many) lines.push(`    it's in more than ${s.many} pieces, and a search looks only in the newest of them: older text may not be found until they've been joined, which goes on by itself`);
   if (p && s.wait === 'start') lines.push('    nothing goes up in the first few minutes after the runner starts');
   if (s.failing || (p && s.wait === 'failed')) lines.push(`    the last try failed, will try again${s.failing ? `: ${s.failing}` : ''}`);
   const text = s.text && textLine(s.text, now);

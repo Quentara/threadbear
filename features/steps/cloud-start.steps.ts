@@ -7,7 +7,7 @@ import type { ThreadbearWorld } from '../support/world.ts';
 
 type Card = { title: string; text: string; orgs: string[]; code: string | null; buttons: string[]; busy: string | null; error: string | null } | null;
 const card = (d: unknown): Card => (d as { cloudCard?: Card }).cloudCard ?? null;
-type Section = { state: string; facts: string[]; buttons: string[]; error: string | null } | null;
+type Section = { busy: boolean; state: string; facts: string[]; buttons: string[]; error: string | null } | null;
 const section = (d: unknown): Section => (d as { settingsWindow?: { cloud?: Section } | null }).settingsWindow?.cloud ?? null;
 
 const mock = (world: ThreadbearWorld, method: string, params: object = {}) => world.app.do({ cmd: 'mock', method, params });
@@ -39,13 +39,21 @@ When('I make {string} the default in Runs on', async function (this: ThreadbearW
   await this.app.do({ cmd: 'composer-menu', menu: 'runner', setDefault: name });
 });
 
+async function sendWithCard(world: ThreadbearWorld, text: string) {
+  await world.app.do({ cmd: 'send', text });
+  await world.until(`"${text}" open`, (d) => d.selection?.title === text && card(d) !== null, 20_000);
+}
+
 When('I send {string} on Cloud', async function (this: ThreadbearWorld, text: string) {
   await this.app.do({ cmd: 'new' });
   await this.until('the new-thread page', (d) => !d.selection && d.composer.draft === 'new');
   await runsOnUntil(this, 'no Cloud', (lines) => lines.some((l) => l.includes('Cloud')));
   await this.app.do({ cmd: 'composer-menu', menu: 'runner', click: 'Cloud' });
-  await this.app.do({ cmd: 'send', text });
-  await this.until(`"${text}" open`, (d) => d.selection?.title === text && card(d) !== null, 20_000);
+  await sendWithCard(this, text);
+});
+
+When('I send {string} from the new-thread box', async function (this: ThreadbearWorld, text: string) {
+  await sendWithCard(this, text);
 });
 
 Given('Cloud is {string}', async function (this: ThreadbearWorld, state: string) {
@@ -199,11 +207,19 @@ Then("Settings' Cloud mentions {string}", async function (this: ThreadbearWorld,
 });
 
 Then('Settings has no Cloud', async function (this: ThreadbearWorld) {
-  await this.until('no Cloud in Settings', (d) => section(d) === null);
+  await this.until('no Cloud in Settings', (d) => {
+    const settings = (d as { settingsWindow?: { tab: string; cloud: Section } | null }).settingsWindow;
+    return settings?.tab === 'runners' && settings.cloud === null;
+  });
+  const removals = (await calls(this)).filter((c) => c.method === 'cloudRunner.remove');
+  assert.deepEqual(removals.map((c) => c.params.gone === true), [false, true]);
 });
 
 // A dialog slides in, so a press that misses is made again.
 When('I click {string} in Settings', async function (this: ThreadbearWorld, title: string) {
+  // Cloud's buttons can have their new labels while the previous action
+  // is still reading back the state and all the buttons are disabled.
+  await this.until('Cloud controls enabled', (d) => section(d)?.busy !== true);
   for (const end = Date.now() + 10_000; ;) {
     const said = await this.app.do({ cmd: 'click', title, settings: true }).catch((e: Error) => `error ${e.message}`);
     if (!said.startsWith('error')) return;

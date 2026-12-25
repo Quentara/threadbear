@@ -135,6 +135,7 @@ import type { Needs } from './needs.ts';
 import { asksForAppRestart, MAX_AGE_MS as APP_RESTART_MAX_AGE_MS } from './app-restarts.ts';
 import type { ConnectorsStatus } from './connectors.ts';
 import type { TrustOffThread } from './trust-off-thread.ts';
+import { Scrubber } from './scrub.ts';
 import { PatchTrust, type ClaudeLook, type ClaudeVerdict, type PatchTrustStore } from './patch-trust.ts';
 import { claudeOptions, claudeSettingsWithoutCommands, type ClaudeOptions } from './claude-trust.ts';
 import {
@@ -159,7 +160,7 @@ import { newRuntime } from './runner/runtime.ts';
 import { FolderCache } from './folder-cache.ts';
 import { worktreesPart, type WorktreesPart } from './runner/worktrees.ts';
 import { networkPart, type NetworkPart } from './runner/network.ts';
-import { keptElsewhere, nowKept, poolsPart, type PoolsPart } from './runner/pools.ts';
+import { HANDOFF_SECRETS_MS, keptElsewhere, nowKept, poolsPart, type PoolsPart } from './runner/pools.ts';
 import { handoversPart, type HandoversPart } from './runner/handovers.ts';
 import { movesPart, type MovesPart } from './runner/moves.ts';
 import { movingFreezes, movingPacked, PACKED_REFUSAL, type ThreadMoving } from './moves.ts';
@@ -407,6 +408,9 @@ export type Turn = {
   // goes unread.
   mail?: HeldMail[];
   mailCarrier?: string;
+  // What the CLI that's gone never read (onExited), while the turn waits to
+  // go again on a fresh session: a Stop meanwhile saves it.
+  unreceived?: string[];
   // Opened by the runner for work the CLI started itself (a background
   // shell or async subagent finished, or a background subagent asked for
   // approval). There's no user.message.
@@ -957,6 +961,9 @@ export type RunnerDeps = {
   // The trust worker (trust-off-thread.ts) for the slow parts of reading a
   // folder's patches; without one they run on the main thread (tests).
   offThread?: TrustOffThread;
+  // Takes secrets out of what goes to another login (main.ts); without one,
+  // the shape rules alone (tests).
+  scrubber?: Scrubber;
   // The shell command actions run through, and how long they may take;
   // tests pass /bin/sh -c and a short limit.
   actionShell?: string[];
@@ -1250,6 +1257,8 @@ export class Runner {
   // when sync is on. Without it, or until it has a list, the pools are
   // runner.json's or the built-in ones.
   sharedPools?: SharedPools;
+  // What a handoff note is masked with (runner/pools.ts, handoffNote).
+  scrubber: Scrubber;
   ranDry = new Map<string, number>();
   // Each login's last wait on a spend limit that named no reset, so the
   // next one in a row is longer (pools.ts nextSpendLimitWait).
@@ -1277,6 +1286,8 @@ export class Runner {
   probing = false;
   reachable: Reachable;
   lastNetworkDisruptionAt?: number;
+  // For the quilt's squares (quilt.ts).
+  quiltMoment?: (what: import('./quilt.ts').QuiltMoment) => void;
   checkClockJump?: () => void;
   onPinnedPage?: (threadId: string, page: { path: string; title?: string }) => void;
   appRestartAsked?: (threadId: string) => void;
@@ -1314,6 +1325,7 @@ export class Runner {
       offThread: deps.offThread,
     });
     this.offThread = deps.offThread;
+    this.scrubber = deps.scrubber ?? new Scrubber({ env: {}, folders: false });
     this.actionShell = deps.actionShell;
     this.actionTimeoutMs = deps.actionTimeoutMs;
     this.landRun = deps.landRun;
@@ -2496,6 +2508,9 @@ export class Runner {
   // runner's own input doesn't count.
   private queueStarts(st: ThreadState): boolean {
     const { rec, rt } = st;
+    // A council the user or its agent asked for starts by itself once the
+    // runner has restarted (runner/council.ts, kickQueuedCouncil).
+    if (rec.councilNext) return true;
     if (!rec.queue.some((q) => !isAutomaticInput(q) && !q.waitForRoom)) return false;
     // Being started on Cloud (cloud-starts.ts).
     if (rec.cloudStart?.step === 'starting') return true;
@@ -2513,6 +2528,12 @@ export class Runner {
   onThreadActivity(fn: (a: ThreadActivity) => void): () => void {
     this.activity.add(fn);
     return () => this.activity.delete(fn);
+  }
+
+  // The user is bringing it back out of the archive. Not one just put there:
+  // that's an undo.
+  private tellQuiltRevived(rec: ThreadRecord): void {
+    if (rec.archivedAt && this.clock.now() - Date.parse(rec.archivedAt) >= 3_600_000) this.quiltMoment?.('revived');
   }
 
   tellActivity(a: ThreadActivity): void {
@@ -3188,7 +3209,10 @@ export class Runner {
       }
     }
     const mikeWrote = fromMike(text, opts);
-    if (mikeWrote) this.dropKeptWait(st);
+    if (mikeWrote) {
+      this.dropKeptWait(st);
+      this.tellQuiltRevived(rec);
+    }
     const localSlash = mikeWrote && Boolean(this.commandPlan(st, text));
     if (mikeWrote && !localSlash) {
       delete rec.labReviews;
@@ -3777,6 +3801,9 @@ export class Runner {
 
   async deliver(st: ThreadState, msg: QueuedSend, live?: LiveLook): Promise<void> {
     const { rec, rt } = st;
+    // The runner's own message, which starts a queued council and reaches no
+    // CLI: the council's own checks say whether it may (runner/council.ts).
+    if (this.isCouncilStart(msg)) return void (await this.queuedCouncilTurn(st));
     const off = this.offKeptPool(rec);
     if (off) throw new Error(keptElsewhere(off));
     // Deleted (which leaves rt.turn as it was) or interrupted meanwhile.
@@ -3877,6 +3904,15 @@ export class Runner {
       // The folder it went to may keep its threads on a pool.
       this.holdToKeptPool(st);
     }
+    // A handoff note quotes the thread's commands and their output, masked by
+    // what's secret in its folders. Looked at from now on for any new CLI, as
+    // one that can't resume gets a note too. One due already waits here, before
+    // the look below; one that comes of a move after this, further down.
+    const secretsWait = { left: HANDOFF_SECRETS_MS };
+    if (!rt.session && !this.handoffSecretsKnown(rec) && rec.handoff) {
+      await this.handoffSecretsRead(rec, secretsWait);
+      if (gone()) return;
+    }
     // For a new CLI: looked at here, after the waits above, and used only
     // if nothing below waits again before startSession (the worktree steps
     // drop it), so it's as fresh as looking there.
@@ -3938,6 +3974,25 @@ export class Runner {
       if (gone()) return;
       if (this.heldAtDispatch(st, msg)) return;
     }
+    if (runningSession(rt) && this.accountRemoved(rec.accountId)) {
+      if (rt.tasks.length > 0) throw this.createMissingLoginError(rec);
+      this.releaseSession(st);
+      while (rt.closing) await rt.closing;
+      if (gone()) return;
+    }
+    // A handoff note due since the wait above (a move this turn made, or one
+    // Mike did meanwhile) waits too, for what's left of the same time. Nothing
+    // waits after this, so the checks below are of the thread as it is when
+    // the note is written.
+    while (!rt.session && rec.handoff && !this.handoffSecretsKnown(rec)) {
+      const waited = await this.handoffSecretsRead(rec, secretsWait);
+      if (gone()) return;
+      if (!waited) break;
+      // Its look was taken before that wait: looked at again.
+      if (forStart) forStart = await look();
+      if (forStart === 'gone') return;
+      if (forStart && !looksCover(forStart, rec, true)) forStart = undefined;
+    }
     // Once more after the slot and look waits above, as nothing below waits.
     if (this.heldAtDispatch(st, msg)) return;
     // Moved to Codex since sendTo looked (a pool's failover in beforeTurn,
@@ -3953,12 +4008,6 @@ export class Runner {
     // Mike's, or into a turn held back (runner/outside.ts, mailMayGo).
     const held = this.heldMailFor(st, Boolean(command) || !this.mailMayGo(st, msg.byOwner));
     if (held.mail) text = `${held.mail}\n\n${text}`;
-    if (runningSession(rt) && this.accountRemoved(rec.accountId)) {
-      if (rt.tasks.length > 0) throw this.createMissingLoginError(rec);
-      this.releaseSession(st);
-      while (rt.closing) await rt.closing;
-      if (gone()) return;
-    }
     if (!rt.session) {
       const account = this.accounts.get(rec.accountId);
       if (!account) throw this.createMissingLoginError(rec);
@@ -5097,7 +5146,7 @@ export class Runner {
     const reviewEnded = !turn.local && outcome === 'completed' && !netHeld && this.awaitedReview(rec) &&
       !waitForFromTool(turn.endTurn) && !snoozeFromTool(turn.endTurn) && !runsFromTool(turn.endTurn);
     const done = (reviewEnded || (outcome === 'completed' && said?.needs === 'nothing' && !archive && !forApp &&
-      !snoozeFromTool(turn.endTurn) && !waitForFromTool(turn.endTurn) && !runsFromTool(turn.endTurn))) && !rec.queue.length &&
+      !snoozeFromTool(turn.endTurn) && !waitForFromTool(turn.endTurn) && !runsFromTool(turn.endTurn))) && !rec.queue.length && !rec.councilNext &&
       !rec.subagents?.some((a) => a.status === 'running') && !rt.tasks.length && !rt.approvals.size;
     // A job that ended mid-turn or just before: the CLI may open a turn to
     // read its result, so the finish waits for the wake grace to pass with
@@ -5172,7 +5221,7 @@ export class Runner {
       this.update({ threadId: rec.id, archived: true, archivedBy: 'threadbear', why: 'the thread it was reviewing moved on' });
     }
     // A council it asked for or sits on looks again (runner/council.ts).
-    if (rec.council || rec.councilOf) this.councilTurnEnded(st, outcome, turn.lastText, Boolean(turn.local));
+    if (rec.council || rec.councilOf || rec.councilNext) this.councilTurnEnded(st, outcome, turn.lastText, Boolean(turn.local));
     // However the turn ended: a look that read the thread while it ran, and
     // came back after what it said next, marked it looked at past that, and
     // the sweep passes over it, so a stopped or failed turn needs a look as
@@ -5682,128 +5731,30 @@ export class Runner {
       const inUse = Boolean(err && !rt.resumed && /Session ID \S+ is already in use/i.test(err.message));
       // Not for a turn someone has stopped: its message mustn't go after all.
       if (((notFound && rt.resumed) || inUse) && !rt.retriedFresh && !rt.turn.interruptRequested && !this.offKeptPool(rec)) {
-        this.cli(st, { kind: 'retryFresh' });
-        if (inUse) {
-          rec.sessionUsed = true;
-          // The old session goes on, not the fresh one the brief was for.
-          if (rec.instructionsTold !== undefined) rec.instructionsTold = INSTRUCTIONS_REWOUND;
-          // With what it had of the vault (Neon, 1 Dec).
-          const before = rt.vaultBeforeFresh;
-          if (before) {
-            if (before.told === undefined) delete rec.vaultTold;
-            else rec.vaultTold = before.told;
-            if (before.views === undefined) delete rec.vaultViews;
-            else rec.vaultViews = before.views;
-            if (before.newsAt === undefined) delete rec.vaultNewsAt;
-            else rec.vaultNewsAt = before.newsAt;
-            if (before.inFlight) rec.vaultInFlight = true;
-            else delete rec.vaultInFlight;
-          }
-        } else {
-          rec.sessionUsed = false;
-          rec.nativeSessionId = crypto.randomUUID();
-          rec.sessionCostTotal = 0;
-          delete rec.cliVersion;
+        const turn = rt.turn;
+        // Its handoff note is written once what's secret in its folders has been
+        // read (as deliver). Nothing has changed or been sent before that, so a
+        // turn stopped meanwhile, or a runner that is, ends it as at any time
+        // before its message goes, and the next look finds the same session gone.
+        if (!inUse && (rt.carried || rec.lastTurnCompletedSeq > 0) && !this.handoffSecretsKnown(rec, this.lostHandoff(st))) {
+          turn.unreceived = unreceived;
+          void this.handoffSecretsRead(rec, undefined, () => this.lostHandoff(st))
+            .then(() => {
+              // Ended or stopped meanwhile: its message must not go after all.
+              if (rt.deleted || rt.turn !== turn || rt.session) return;
+              if (!turn.interruptRequested && !turn.putBack && !this.offKeptPool(rec) && this.retryOnFresh(st, false)) return;
+              this.failAtExit(st, err, unreceived);
+              this.archiveWhenGone(st);
+            })
+            .catch((e: unknown) => {
+              this.log.error('could not start a fresh session', { threadId: rec.id, error: String(e) });
+              if (!rt.deleted && rt.turn === turn) this.failTurn(st, e instanceof Error ? e : String(e));
+            });
+          return;
         }
-        const account = this.accounts.get(rec.accountId);
-        if (account && rt.turn) {
-          if (!inUse) this.emit(st, { type: 'system.note', text: "Couldn't resume the earlier session, so this is a new one." }, rt.turn.turnId);
-          const turn = rt.turn;
-          const log = this.store.log(rec.id);
-          const msgs = log.read(Math.max(1, log.lastSeq - 200), log.lastSeq).filter((e) => e.type === 'user.message' && e.turnId === turn.turnId);
-          const first = msgs[0];
-          // Raised above a message's ceiling since it was first sent: held
-          // before anything kept for the next message is taken.
-          if (first && first.type === 'user.message' && this.heldAtDispatch(st, { ...first, turnId: turn.turnId, ceiling: turn.ceilings?.get(turn.turnId) })) return;
-          // Moved to Codex meanwhile (Gemini's third review): as deliver's last look.
-          if (first && first.type === 'user.message' && this.outsideAtDispatch(st, { turnId: turn.turnId, text: first.text, images: first.images, ...(turn.byOwner ? { byOwner: true as const } : {}), ...(turn.outside ? { outside: turn.outside } : {}) })) return;
-          if (first && first.type === 'user.message') {
-            // The fresh session starts knowing where the thread got to: a
-            // transcript carried to a new folder that wouldn't resume gets
-            // the move's note, any other thread with earlier turns the
-            // not-found one.
-            turn.deliveryKnown = false;
-            turn.startedMessages = undefined;
-            turn.foreignOutput = false;
-            // A compaction sent to the CLI that's gone didn't happen; the
-            // message goes as it is (runner/cold-compact.ts), and Mike's sent
-            // while it compacted go after it (Gemini's review).
-            const pre = turn.precompact;
-            if (turn.precompact) {
-              turn.precompact = undefined;
-              turn.noSteer = false;
-            }
-            const input = this.withInterruptedMessages(st, { turnId: turn.turnId, text: first.text, images: first.images, origin: first.origin, ...(first.notOwner ? { notOwner: true as const } : {}) }, this.forAgent(first));
-            if (turn.persistentOnce) this.applyPersistentOnce(st, input, turn.turnId);
-            const command = this.commandPlan(st, first.text);
-            let text = command ? first.text : input.text;
-            let images = input.images;
-            // A move's notice the message carried, or one still waiting
-            // for it (a compaction went first): the fresh session hears it
-            // too (Codex's review, 1 Dec 2026).
-            const { notice, told } = this.noticeFor(st, Boolean(command), turn.notice);
-            if (notice !== undefined) text = `${notice}\n\n${text}`;
-            // And the emails it carried, or ones still kept for it.
-            const held = this.heldMailFor(st, Boolean(command) || !this.mailMayGo(st, turn.byOwner), turn.mail);
-            if (held.mail) text = `${held.mail}\n\n${text}`;
-            // What it was told of presses went with the session that's gone:
-            // a new one hears all it was told, the old one going on only this
-            // turn's (Codex's second look).
-            const pressed = this.toldPressNews(rec, inUse ? 'turn' : 'all');
-            if (pressed && !command) text = `${pressed}\n\n${text}`;
-            const woke = this.toldWakeNews(rec, inUse ? 'turn' : 'all');
-            if (woke && !command) text = `${woke}\n\n${text}`;
-            const siblingReplayed = !command ? this.toldSiblingNotes(st, inUse ? 'turn' : 'all') : undefined;
-            if (siblingReplayed) {
-              text = `${siblingReplayed.text}\n\n${text}`;
-              if (siblingReplayed.ceiling !== 'full') {
-                const key = input.id ?? turn.turnId;
-                const prev = turn.mergedCeilings?.get(key);
-                (turn.mergedCeilings ??= new Map()).set(key, prev ? lowerMode(prev, siblingReplayed.ceiling) : siblingReplayed.ceiling);
-                this.noteTurnCeiling(st, siblingReplayed.ceiling);
-              }
-            }
-            const earlier = rec.lastTurnCompletedSeq > 0;
-            if (!inUse && (rt.carried || earlier) && !(command && /^\/clear\b/i.test(first.text.trim()))) {
-              rec.handoff = rt.carried ?? { fromCwd: rec.cwd, fromAccountId: rec.accountId, lost: true };
-              if (command) {
-                // The command must stay bare. Keep the missing session's
-                // context for the next ordinary send, rather than lose it.
-                rec.handoff.lost = true;
-                this.retellPressesFrom(rec, 0, true);
-              } else {
-                const handoff = this.handoffNote(st, account, text, images);
-                text = handoff.text;
-                images = handoff.images;
-                delete rec.handoff;
-              }
-            }
-            rt.carried = undefined;
-            this.startSession(st, account);
-            // With vault memory the session hasn't had: on "already in use"
-            // what the old session was told was put back just above.
-            if (command) rt.session!.send({ ...input, text, images });
-            else this.sendWithVaultNews(st, { ...input, text, images }, (m) => rt.session!.send(m));
-            told(input.id ?? turn.turnId);
-            held.told(input.id ?? turn.turnId);
-            // Messages sent into the turn before the CLI went go again, in
-            // order, matched to their ids when the counts agree.
-            if (msgs.length === turn.messages.length) {
-              msgs.slice(1).forEach((m, i) => {
-                if (m.type === 'user.message') {
-                  const input = this.withInterruptedMessages(st, { turnId: turn.messages[i + 1], text: m.text, images: m.images, origin: m.origin, ...(m.notOwner ? { notOwner: true as const } : {}) }, this.forAgent(m));
-                  rt.session!.send(input);
-                }
-              });
-            }
-            if (pre) this.steerQueuedMeanwhile(st, pre);
-            return;
-          }
-        }
+        if (this.retryOnFresh(st, inUse)) return;
       }
-      this.saveUnreadAtExit(st, unreceived);
-      const exitKind = err instanceof SessionUsageLimitError ? 'usageLimit' : err instanceof SessionNetworkError ? 'network' : undefined;
-      this.failTurn(st, err?.message || 'The CLI stopped unexpectedly.', exitKind);
+      this.failAtExit(st, err, unreceived);
     } else {
       if (unread.length && !this.nudgeUnreadShells(st, unread.length, ended.filter((t) => unread.includes(t.id)))) this.settlePendingFinish(st);
       this.markDirty(st);
@@ -5811,6 +5762,144 @@ export class Runner {
     // A CLI that exited by itself (not released) may have been all an
     // archive was waiting for.
     this.archiveWhenGone(st);
+  }
+
+  // The turn of a CLI that went by itself ends with why.
+  failAtExit(st: ThreadState, err?: Error, unreceived?: string[]): void {
+    this.saveUnreadAtExit(st, unreceived);
+    const exitKind = err instanceof SessionUsageLimitError ? 'usageLimit' : err instanceof SessionNetworkError ? 'network' : undefined;
+    this.failTurn(st, err?.message || 'The CLI stopped unexpectedly.', exitKind);
+  }
+
+  // The turn's message again, on a new CLI: a fresh session for one that
+  // couldn't be found, or with `inUse` the one that was there after all
+  // (onExited). Once, until a session says it's there. False if there's
+  // nothing to send it on or with.
+  retryOnFresh(st: ThreadState, inUse: boolean): boolean {
+    const { rec, rt } = st;
+    if (inUse) {
+      rec.sessionUsed = true;
+      // The old session goes on, not the fresh one the brief was for.
+      if (rec.instructionsTold !== undefined) rec.instructionsTold = INSTRUCTIONS_REWOUND;
+      // With what it had of the vault (Neon, 1 Dec).
+      const before = rt.vaultBeforeFresh;
+      if (before) {
+        if (before.told === undefined) delete rec.vaultTold;
+        else rec.vaultTold = before.told;
+        if (before.views === undefined) delete rec.vaultViews;
+        else rec.vaultViews = before.views;
+        if (before.newsAt === undefined) delete rec.vaultNewsAt;
+        else rec.vaultNewsAt = before.newsAt;
+        if (before.inFlight) rec.vaultInFlight = true;
+        else delete rec.vaultInFlight;
+      }
+    }
+    const account = this.accounts.get(rec.accountId);
+    if (account && rt.turn) {
+      const turn = rt.turn;
+      const log = this.store.log(rec.id);
+      const msgs = log.read(Math.max(1, log.lastSeq - 200), log.lastSeq).filter((e) => e.type === 'user.message' && e.turnId === turn.turnId);
+      const first = msgs[0];
+      // Raised above a message's ceiling since it was first sent: held
+      // before anything kept for the next message is taken.
+      if (first && first.type === 'user.message' && this.heldAtDispatch(st, { ...first, turnId: turn.turnId, ceiling: turn.ceilings?.get(turn.turnId) })) return true;
+      // Moved to Codex meanwhile (Gemini's third review): as deliver's last look.
+      if (first && first.type === 'user.message' && this.outsideAtDispatch(st, { turnId: turn.turnId, text: first.text, images: first.images, ...(turn.byOwner ? { byOwner: true as const } : {}), ...(turn.outside ? { outside: turn.outside } : {}) })) return true;
+      if (first && first.type === 'user.message') {
+        this.cli(st, { kind: 'retryFresh' });
+        // Not before the checks above: held there, the next turn has still to
+        // find the session gone, and be told where the thread got to.
+        if (!inUse) this.emit(st, { type: 'system.note', text: "Couldn't resume the earlier session, so this is a new one." }, turn.turnId);
+        // The fresh session starts knowing where the thread got to: a
+        // transcript carried to a new folder that wouldn't resume gets
+        // the move's note, any other thread with earlier turns the
+        // not-found one.
+        turn.unreceived = undefined;
+        turn.deliveryKnown = false;
+        turn.startedMessages = undefined;
+        turn.foreignOutput = false;
+        // A compaction sent to the CLI that's gone didn't happen; the
+        // message goes as it is (runner/cold-compact.ts), and Mike's sent
+        // while it compacted go after it (Gemini's review).
+        const pre = turn.precompact;
+        if (turn.precompact) {
+          turn.precompact = undefined;
+          turn.noSteer = false;
+        }
+        const input = this.withInterruptedMessages(st, { turnId: turn.turnId, text: first.text, images: first.images, origin: first.origin, ...(first.notOwner ? { notOwner: true as const } : {}) }, this.forAgent(first));
+        if (turn.persistentOnce) this.applyPersistentOnce(st, input, turn.turnId);
+        const command = this.commandPlan(st, first.text);
+        let text = command ? first.text : input.text;
+        let images = input.images;
+        // A move's notice the message carried, or one still waiting
+        // for it (a compaction went first): the fresh session hears it
+        // too (Codex's review, 1 Dec 2026).
+        const { notice, told } = this.noticeFor(st, Boolean(command), turn.notice);
+        if (notice !== undefined) text = `${notice}\n\n${text}`;
+        // And the emails it carried, or ones still kept for it.
+        const held = this.heldMailFor(st, Boolean(command) || !this.mailMayGo(st, turn.byOwner), turn.mail);
+        if (held.mail) text = `${held.mail}\n\n${text}`;
+        // What it was told of presses went with the session that's gone:
+        // a new one hears all it was told, the old one going on only this
+        // turn's (Codex's second look).
+        const pressed = this.toldPressNews(rec, inUse ? 'turn' : 'all');
+        if (pressed && !command) text = `${pressed}\n\n${text}`;
+        const woke = this.toldWakeNews(rec, inUse ? 'turn' : 'all');
+        if (woke && !command) text = `${woke}\n\n${text}`;
+        const siblingReplayed = !command ? this.toldSiblingNotes(st, inUse ? 'turn' : 'all') : undefined;
+        if (siblingReplayed) {
+          text = `${siblingReplayed.text}\n\n${text}`;
+          if (siblingReplayed.ceiling !== 'full') {
+            const key = input.id ?? turn.turnId;
+            const prev = turn.mergedCeilings?.get(key);
+            (turn.mergedCeilings ??= new Map()).set(key, prev ? lowerMode(prev, siblingReplayed.ceiling) : siblingReplayed.ceiling);
+            this.noteTurnCeiling(st, siblingReplayed.ceiling);
+          }
+        }
+        if (!inUse) {
+          rec.sessionUsed = false;
+          rec.nativeSessionId = crypto.randomUUID();
+          rec.sessionCostTotal = 0;
+          delete rec.cliVersion;
+        }
+        const earlier = rec.lastTurnCompletedSeq > 0;
+        if (!inUse && (rt.carried || earlier) && !(command && /^\/clear\b/i.test(first.text.trim()))) {
+          rec.handoff = this.lostHandoff(st);
+          if (command) {
+            // The command must stay bare. Keep the missing session's
+            // context for the next ordinary send, rather than lose it.
+            rec.handoff.lost = true;
+            this.retellPressesFrom(rec, 0, true);
+          } else {
+            const handoff = this.handoffNote(st, account, text, images);
+            text = handoff.text;
+            images = handoff.images;
+            delete rec.handoff;
+          }
+        }
+        rt.carried = undefined;
+        this.startSession(st, account);
+        // With vault memory the session hasn't had: on "already in use"
+        // what the old session was told was put back just above.
+        if (command) rt.session!.send({ ...input, text, images });
+        else this.sendWithVaultNews(st, { ...input, text, images }, (m) => rt.session!.send(m));
+        told(input.id ?? turn.turnId);
+        held.told(input.id ?? turn.turnId);
+        // Messages sent into the turn before the CLI went go again, in
+        // order, matched to their ids when the counts agree.
+        if (msgs.length === turn.messages.length) {
+          msgs.slice(1).forEach((m, i) => {
+            if (m.type === 'user.message') {
+              const input = this.withInterruptedMessages(st, { turnId: turn.messages[i + 1], text: m.text, images: m.images, origin: m.origin, ...(m.notOwner ? { notOwner: true as const } : {}) }, this.forAgent(m));
+              rt.session!.send(input);
+            }
+          });
+        }
+        if (pre) this.steerQueuedMeanwhile(st, pre);
+        return true;
+      }
+    }
+    return false;
   }
 
   // byMike: his Stop, in the app or on the phone. Everything else that stops
@@ -5824,6 +5913,9 @@ export class Runner {
     const closing = { stopped: opts.byMike === true };
     // Stop ends a council the thread is waiting on, as it would a turn.
     if (opts.byMike === true && !turn) this.stopCouncil(st, 'you stopped it');
+    // And one still queued for after a restart, whoever cut short the turn
+    // that asked for it.
+    if (opts.byMike === true || turn) this.dropQueuedCouncil(st, opts.byMike === true ? 'you stopped it' : 'the turn that asked for it was stopped');
     if (opts.byMike === true && rec.reviewOf && !rec.reviewHeldForMike) {
       rec.reviewHeldForMike = true;
       rec.queue = rec.queue.filter(q => !isReviewReminder(q));
@@ -6333,6 +6425,7 @@ export class Runner {
         if (params.verdict === 'shouldHaveShown' && rec.archivedAt) this.noteWrongHide(st);
         // Brought back out by hand: it stays out, however its next turn ends
         // (runner/quiet-inbox.ts).
+        if (who === 'mike') this.tellQuiltRevived(rec);
         this.park(st, { kind: 'unarchive' });
         // A wait on workflow runs goes on, and its looks stopped while archived.
         if (rec.waitingOnRuns) queueMicrotask(() => this.kickCiRuns(st));
@@ -6349,6 +6442,7 @@ export class Runner {
     }
     if (archiving) {
       this.abandonPendingReview(st, 'the thread it was reviewing was archived', { controlCeiling: params.controlCeiling });
+      this.dropQueuedCouncil(st, 'this thread was archived');
       this.reconcileWaits();
       this.recheckStarter(st);
       this.settleHeldSoon(rec.startedBy?.threadId);
@@ -6795,7 +6889,7 @@ export class Runner {
     const { rec, rt } = st;
     const turn = rt.turn;
     if (!turn || (!turn.interruptRequested && !forHandover) || turn.local || rt.editing) return;
-    const unreceived = new Set(result?.unreceived);
+    const unreceived = new Set([...(result?.unreceived ?? []), ...(turn.unreceived ?? [])]);
     // The notice in front of a message the CLI never read wasn't read
     // either (Codex takes one while it starts and drops it unread on Stop),
     // so it waits for the next message again, whatever becomes of that

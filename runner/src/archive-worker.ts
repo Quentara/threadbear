@@ -26,10 +26,11 @@ import { packFiles } from './archive-format.ts';
 import { buildDir, SegmentBuild, type BuildResult, type BuildStep } from './archive-build.ts';
 import { periodOf, samePeriod, stillPlanned, type Period } from './archive-periods.ts';
 import { lastPut, nextDue, SHARED, waits, type Last, type PeriodState } from './archive-schedule.ts';
-import { inPeriod, type LiveSegment } from './archive-put.ts';
+import { inPeriod, partListed, type LiveSegment } from './archive-put.ts';
 import { progressOf } from './archive-progress.ts';
 import type { ArchiveReply, ArchiveRequest, BuildDue, IndexState, Pieces } from './archive-search.ts';
 import { failWords, maskFailWords } from './archive-fail-words.ts';
+import { asked } from './worker-end.ts';
 
 const SLICE_MS = 50;
 // How long one look at the index may read rows for its proof (archive-proof.ts).
@@ -244,6 +245,8 @@ function stats() {
 }
 
 function fail(id: string, e: unknown): void {
+  // Not the thread's own: its read stopped as this worker is to go.
+  if (asked()) leave();
   const was = failed.get(id);
   const tries = (was?.tries ?? 0) + 1;
   const error = e instanceof Error ? e.message : String(e);
@@ -307,6 +310,7 @@ function applyWaiting(): string[] {
   const not: string[] = [];
   const done: string[] = [];
   for (const id of unapplied) {
+    if (asked()) leave();
     try {
       index!.applyCuts(id, cutsOf(id));
       done.push(id);
@@ -386,7 +390,7 @@ function open(req: Extract<ArchiveRequest, { kind: 'init' }>): void {
   threadsDir = req.threadsDir;
   // A rebuild carries its old rows' masked text a slice at a time, one a
   // message (excludeSome's openMore): until it's open, nothing else touches it.
-  index = new ArchiveIndex({ dbFile: req.dbFile, threadsDir: req.threadsDir, scrub, maskSpans, maskedBy, readOnly: role === 'query', sliced: true, warn: (log) => post({ log }) });
+  index = new ArchiveIndex({ dbFile: req.dbFile, threadsDir: req.threadsDir, scrub, maskSpans, maskedBy, readOnly: role === 'query', sliced: true, warn: (log) => post({ log }), asked });
   if (index.open) opened();
 }
 
@@ -431,13 +435,16 @@ function excludeSome(): unknown {
       longSaid = true;
       return { more: true, long: true };
     }
-    if (!index!.openMore(excludeMs)) return { more: true };
+    const open = index!.openMore(excludeMs);
+    if (asked()) leave();
+    if (!open) return { more: true };
     opened();
     if (excluding.length) return { more: true };
   }
   const end = Date.now() + excludeMs;
   // At least one a call, so each makes progress.
   for (let id = excluding.shift(); id !== undefined; id = Date.now() < end ? excluding.shift() : undefined) {
+    if (asked()) leave();
     try {
       index!.exclude(id);
     } catch (e) {
@@ -479,6 +486,7 @@ function answer(req: ArchiveRequest): unknown {
       for (const t of req.threads) setCuts(t.id, t.cuts, !hold.has(t.id));
       for (const id of index.ids()) {
         if (keep.has(id)) continue;
+        if (asked()) leave();
         index.drop(id);
         index.noteRefusal(id, undefined);
         looks.stop(id);
@@ -538,7 +546,13 @@ function answer(req: ArchiveRequest): unknown {
     case 'status':
       return stats();
     case 'uploadState':
-      return { threads: index.uploadState(), excluded: index.excludedIds(), uncleared: index.unclearedIds(), holdMs: index.holdLeft() };
+      // `named`: not while threads are still being read in, nor before Convex
+      // said what it holds of each: one of those not known yet would be missed.
+      return { threads: index.uploadState(), excluded: index.excludedIds(), uncleared: index.unclearedIds(), holdMs: index.holdLeft(), owing: index.owing(req.upTo), newest: index.newest(), ...(listed && !backfill.length && index.marksRead() ? { named: index.namedLeft() } : {}) };
+    case 'findNamed':
+      return index.findNamed(req.after, SLICE_MS);
+    case 'takeNamed':
+      return index.takeNamed(req.most, new Set(req.not));
     case 'refusal':
       index.noteRefusal(req.threadId, req.refusal);
       return undefined;
@@ -556,6 +570,8 @@ function answer(req: ArchiveRequest): unknown {
       // Step 1: every dirty period, or the one holding `at`, as laid out now:
       // only ever periods laid out now, whatever the layout was when their days were touched.
       return req.at !== undefined ? [periodOf(index.periods(), req.at)] : index.dirtyPeriods();
+    case 'lacksIn':
+      return index.lacksIn(req);
     case 'buildLayout':
       return index.periods();
     case 'buildDue': {
@@ -572,13 +588,17 @@ function answer(req: ArchiveRequest): unknown {
       const now = Date.now();
       if (req.look) {
         const { segments, more } = req.look.live;
+        index.fewer(req.look.live);
         index.dropsReach(segments);
         lastLive = more ? undefined : segments;
       }
       const { periods, all } = index.periodStates(req.look?.live.segments ?? lastLive ?? []);
       if (waits(all, now, newestDrop(periods), SHARED)) return {} satisfies BuildDue;
       if (!req.look) return { look: true } satisfies BuildDue;
-      const due = nextDue(periods, req.look, now, index.lastTried(now));
+      const next = (all: PeriodState[]) => nextDue(all, req.look!, now, index!.lastTried(now));
+      // Nothing due of what Convex lists, and one it lists only the newest part of: none of it can be put, so it's laid out smaller, and its newer pieces can.
+      const part = partListed(periods, req.look.live);
+      const due = next(periods) ?? (part && index.noteBig(part, true) ? next(index.periodStates(req.look.live.segments).periods) : undefined);
       return (due ? { due: { ...due, layout: index.periods() } } : {}) satisfies BuildDue;
     }
     case 'indexState': {
@@ -589,7 +609,7 @@ function answer(req: ArchiveRequest): unknown {
       // Convex holding more segments than it lists, or not asked yet what it holds: nothing's known of any thread.
       const asked = req.mine && req.look && !req.look.live.more && index.marksRead();
       const proof = asked ? index.proof(req.mine!, req.look!.live.segments, PROOF_MS, PROOF_LOOK_MS) : undefined;
-      return { ...(req.look ? { progress: progressOf(periods, req.look, now, index.builtAt(), req.going) } : {}), ...(wait ? { wait } : {}), leftOut: index.leftOut([...failed.keys()].filter((id) => !cutFailed.has(id)), [...cutFailed.keys()]), ...(proof ? { proof } : asked ? { unproved: true as const } : {}) } satisfies IndexState;
+      return { ...(req.look ? { progress: progressOf(periods, req.look, now, index.builtAt(), req.going) } : {}), ...(wait ? { wait } : {}), ...(req.look?.live.more ? { many: req.look.live.segments.length } : {}), leftOut: index.leftOut([...failed.keys()].filter((id) => !cutFailed.has(id)), [...cutFailed.keys()]), ...(proof ? { proof } : asked ? { unproved: true as const } : {}) } satisfies IndexState;
     }
     case 'buildNote': {
       // The schedule's tries. `begun`, before a build: a failure unless it's
@@ -626,7 +646,7 @@ function answer(req: ArchiveRequest): unknown {
       // given what it holds, or with no text; nor one it holds in parts, which
       // the schedule joins in its own time). None when it can't be cut.
       const p = { t0: req.t0, t1: req.t1 };
-      if (!index.noteBig(p)) return undefined;
+      if (!index.noteBig(p, req.many)) return undefined;
       if (before && samePeriod(before.p, p)) index.untry(p, before.was);
       const all = index.periodStates(req.live ?? []).periods.filter((q) => inPeriod(q.t0, p));
       const bare = (q: Period): Period => ({ t0: q.t0, t1: q.t1 });
@@ -652,7 +672,7 @@ function answer(req: ArchiveRequest): unknown {
       snapshot = s;
       heapPeak = 0;
       noteHeap();
-      return { buildSeq: s.buildSeq, periods: s.periods.length, left: s.left, needNums: [...new Set(s.periods.flatMap((p) => p.threads.filter((t) => t.num === undefined).map((t) => t.id)))] };
+      return { buildSeq: s.buildSeq, periods: s.periods.length, left: s.left, lacks: s.lacks, needNums: [...new Set(s.periods.flatMap((p) => p.threads.filter((t) => t.num === undefined).map((t) => t.id)))] };
     }
     case 'buildRun': {
       // Step 4's nums in, then step 5, a slice at a time (pump), answered as it ends.
@@ -778,7 +798,21 @@ function stopBuild(why: string): void {
   building = undefined;
 }
 
+// Between two messages or slices, never inside one (worker-end.ts): what
+// was posted and not begun is dropped, as it is when a worker's stopped.
+function leave(): never {
+  for (const end of [() => building?.build.stop(), () => index?.close()]) {
+    try {
+      end();
+    } catch {
+      // It goes all the same.
+    }
+  }
+  process.exit(0);
+}
+
 parentPort?.on('message', (req: ArchiveRequest) => {
+  if (asked()) leave();
   let reply: ArchiveReply | undefined;
   try {
     const value = answer(req);
