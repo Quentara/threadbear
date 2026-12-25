@@ -5808,7 +5808,12 @@ test('cloud idle waits for a take and its receipt, rechecks pending work and fen
 });
 
 test("the user's access change from the main Mac is applied; an agent's, the phone's, Plan first and Full access over an outside hold aren't", async () => {
-  const { h, sync, push, calls } = setupFull();
+  const base = makeHarness();
+  let slow = 0;
+  const { h, sync, push, calls } = setupFull({ hold: (fn) => {
+    if (fn === 'sync:takeCommand' && slow) base.clock.advance(slow);
+    return undefined;
+  } }, base);
   sync.start();
   await sync.flushNow();
   const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-main', permissionMode: 'ask' }).thread;
@@ -5833,6 +5838,11 @@ test("the user's access change from the main Mac is applied; an agent's, the pho
   assert.deepEqual([raised?.ok, JSON.parse(String(raised?.result)), mode()], [true, { permissionMode: 'full' }, 'full']);
   assert.equal((await send({ permissionMode: 'auto', from: 'mac' }))?.ok, true);
   assert.equal(mode(), 'auto');
+  // Taken in time, but told so after the main Mac may have given up.
+  slow = 5_001;
+  assert.match(String((await send({ permissionMode: 'full', from: 'mac' }))?.note), /too slow/);
+  assert.equal(mode(), 'auto');
+  slow = 0;
   h.runner.threads.get(t.id)!.rec.outside = { source: 'email', since: '2026-12-25T00:00:00.000Z' } as never;
   const held = await send({ permissionMode: 'full', from: 'mac' });
   assert.equal(held?.ok, false);

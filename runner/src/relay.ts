@@ -2027,6 +2027,7 @@ export class Relay {
       if ((kind === 'send' || kind === 'create') && mayHaveArrived(e)) {
         throw new RpcError(ErrorCode.other, `Convex didn't confirm that, so ${name} may still get it: look there before trying again (${why}).`, { mayHaveArrived: true });
       }
+      if (opts.late && mayHaveArrived(e)) throw new RpcError(ErrorCode.other, opts.late);
       throw new RpcError(ErrorCode.other, `Couldn't reach ${name} through Convex: ${why}`);
     }
     const subscribe = src.subscribe;
@@ -2212,7 +2213,7 @@ export class Relay {
     this.needsBackend(w, ACCESS_API, 'Changing its access');
     const change = { permissionMode: p.permissionMode };
     const before = this.accessTurn.get(threadId);
-    const turn = this.sendAccess(w, change, before);
+    const turn = this.sendAccess(threadId, w.runnerId, change, before);
     const settled = turn.then(() => undefined, () => undefined);
     this.accessTurn.set(threadId, settled);
     void settled.then(() => {
@@ -2221,10 +2222,10 @@ export class Relay {
     return await turn;
   }
 
-  /** One access change, once the one before it (`before`) has settled. */
-  private async sendAccess(w: Watch, change: { permissionMode: (typeof REMOTE_ACCESS_MODES)[number] }, before: Promise<unknown> | undefined): Promise<{ thread: Record<string, unknown> }> {
-    const { threadId } = w;
-    const name = this.runnerName(w.runnerId);
+  /** One access change, once the one before it (`before`) has settled. `to` is
+   * the runner it was picked for, wherever the thread is by then. */
+  private async sendAccess(threadId: string, to: string, change: { permissionMode: (typeof REMOTE_ACCESS_MODES)[number] }, before: Promise<unknown> | undefined): Promise<{ thread: Record<string, unknown> }> {
+    const name = this.runnerName(to);
     return await this.withMutation(threadId, async (stale) => {
       const tokens = this.beginOverrides(threadId, change);
       const late = `${name} hasn't answered, so its access may not have changed. Look again in a minute before picking it again.`;
@@ -2232,7 +2233,7 @@ export class Relay {
       try {
         await before;
         if (stale()) throw new RpcError(ErrorCode.threadNotFound, `Thread ${threadId} is no longer relayed.`);
-        done = await this.command(w.runnerId, threadId, 'update', change, { done: true, late, ms: ACCESS_WAIT_MS });
+        done = await this.command(to, threadId, 'update', change, { done: true, late, ms: ACCESS_WAIT_MS });
         // Queued with no live connection to hear back on.
         if (done.state !== 'done') throw new RpcError(ErrorCode.other, late);
       } catch (e) {
@@ -2244,8 +2245,10 @@ export class Relay {
       if (stale()) throw new RpcError(ErrorCode.threadNotFound, `Thread ${threadId} is no longer relayed.`);
       // What it has now, as that runner says.
       const now = (done.result as { permissionMode?: unknown } | null | undefined)?.permissionMode;
-      this.confirmOverrides(threadId, tokens, { permissionMode: isPermissionMode(now) ? now : change.permissionMode });
-      return { thread: this.publishSummary(threadId) };
+      const permissionMode = isPermissionMode(now) ? now : change.permissionMode;
+      this.confirmOverrides(threadId, tokens, { permissionMode });
+      // Not a later pick's, shown while it waits: the app goes back to this if that one fails.
+      return { thread: { ...this.publishSummary(threadId), permissionMode } };
     });
   }
 

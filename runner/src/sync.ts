@@ -607,6 +607,9 @@ const PARSE_VIEW_LINE = ':parseView';
 export const PR_STATES_API_VERSION = 175;
 // Those apps wait 20 seconds; past this gh would be asked for nobody.
 export const PR_STATES_STALE_MS = 60_000;
+// How long the answer to taking an access change may take: with the 15 s it has
+// to be taken in (convex/sync.ts), inside the 25 s the main Mac waits.
+const ACCESS_ANSWER_MS = 5_000;
 // gh can take seconds, so these wait in a line of their own too.
 const PR_STATES_LINE = ':prStates';
 // The heartbeat's `askTask`: this runner answers a task's Ask librarian box on
@@ -6926,6 +6929,7 @@ export class ConvexSync {
       return;
     }
     let taken: unknown;
+    const askedAt = this.deps.clock.now();
     const withAttempt = (this.backendApiVersion ?? 0) >= COMMAND_ATTEMPT_API_VERSION;
     const withVideos = (this.backendApiVersion ?? 0) >= PHONE_VIDEOS_API_VERSION && Array.isArray(c.args?.videos) && c.args.videos.length > 0;
     const attempt = withAttempt ? this.intake.ensureAttempt(c.commandId, () => crypto.randomUUID()) : undefined;
@@ -6946,16 +6950,19 @@ export class ConvexSync {
     this.intake.takeResolved(c.commandId, taken === true);
     if (taken === true) {
       this.deps.box?.taken?.(c.kind);
-      await this.runTaken(c);
+      await this.runTaken(c, this.deps.clock.now() - askedAt);
     }
   }
 
-  private async runTaken(c: Command): Promise<void> {
+  private async runTaken(c: Command, tookMs: number): Promise<void> {
     let resultThreadId: string | undefined;
     let result: unknown;
     let note: string | undefined;
     let ok = true;
     try {
+      // Taken in time, but the answer was slow: the main Mac may have given up
+      // by now and shown the old access again (relay.ts ACCESS_WAIT_MS).
+      if (c.kind === 'update' && c.args?.permissionMode !== undefined && tookMs > ACCESS_ANSWER_MS) throw new Error('Convex was too slow to say so, so its access is as it was. Pick it again.');
       ({ threadId: resultThreadId, result } = (await this.apply(c)) ?? {});
       this.applied++;
     } catch (e) {

@@ -2601,6 +2601,21 @@ test("the user's access change goes to another runner on its own, shows at once 
   assert.equal(shown(), 'full');
   states().at(-1)!.onUpdate({ state: 'done', result: { permissionMode: 'full' } });
   await two;
+  // The first of two works and the second doesn't: the app goes back to the first.
+  const worked = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'auto' });
+  const refusedNext = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full' });
+  refusedNext.catch(() => undefined);
+  await new Promise((r) => setImmediate(r));
+  states().at(-1)!.onUpdate({ state: 'done', result: { permissionMode: 'auto' } });
+  assert.equal(((await worked) as { thread: { permissionMode?: string } }).thread.permissionMode, 'auto');
+  await new Promise((r) => setImmediate(r));
+  states().at(-1)!.onUpdate({ state: 'failed', note: 'held' });
+  await assert.rejects(refusedNext, /held/);
+  assert.equal(shown(), 'auto');
+  const back = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full' });
+  await new Promise((r) => setImmediate(r));
+  states().at(-1)!.onUpdate({ state: 'done', result: { permissionMode: 'full' } });
+  await back;
   for (const runnerId of [undefined, null, 'studio']) await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, runnerId, permissionMode: 'ask' }), /not where it was shown/);
   const unanswered = h.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'ask' });
   unanswered.catch(() => undefined);
@@ -2608,6 +2623,20 @@ test("the user's access change goes to another runner on its own, shows at once 
   h.clock.advance(25_000);
   await assert.rejects(unanswered, /hasn't answered, so its access may not have changed/);
   assert.equal(shown(), 'full');
+  // Picked for one machine, and still sent there if the thread moves on while it waits.
+  const m = harness({ apiVersion: 187 });
+  const pick = (permissionMode: string) => { const p = m.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode }); p.catch(() => undefined); return p; };
+  void pick('auto');
+  void pick('full');
+  await new Promise((r) => setImmediate(r));
+  m.remote.runners.push({ ...m.remote.runners[0]!, id: 'studio', name: 'studio' });
+  m.remote.threads[0]!.runnerId = 'studio';
+  await m.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
+  m.subs.get('relay:commandState')!.at(-1)!.onUpdate({ state: 'done', result: { permissionMode: 'auto' } });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(m.calls.filter((c) => c.fn === 'relay:queueCommand').map((c) => c.args.runnerId), ['mac-mini', 'mac-mini']);
+  const lost = harness({ apiVersion: 187, queueFails: Object.assign(new Error('timed out'), { name: 'TimeoutError' }) });
+  await assert.rejects(lost.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full' }), /may not have changed/);
   // Queued with no live connection to hear back on: not taken as done.
   const deaf = harness({ apiVersion: 187, noSubscribe: true });
   await assert.rejects(deaf.relay.call(T, 'threads.update', { threadId: T, runnerId: 'mac-mini', permissionMode: 'full' }), /hasn't answered/);
