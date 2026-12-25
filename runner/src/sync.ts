@@ -46,7 +46,7 @@ import type { Live, PutAnswer, SegmentBackend } from './archive-put.ts';
 import type { ArchiveLimits } from './archive-limits.ts';
 import type { CloudAnswer } from './archive-compare.ts';
 import type { Cant, FarAnswer, FarBackend, FarText } from './archive-elsewhere.ts';
-import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, remoteCreateModeOf, sentByAgent } from './protocol.ts';
+import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, isRemoteAccessMode, remoteCreateModeOf, sentByAgent } from './protocol.ts';
 import { askRuleOf, literal, unliteral, type AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, CouncilProgress, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, MailReply, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { REMOTE_ALLOW_REFUSED, remoteAllowRefused, remoteCardShowsAll, summaryField } from './tools.ts';
@@ -283,7 +283,9 @@ const SPEND_LIMIT_API_VERSION = 139;
 // API 183: the heartbeat's `threadSearch` (THREAD_SEARCH_API_VERSION).
 // API 184: archive:liveSegments' `newest` (ARCHIVE_NEWEST_API_VERSION).
 // API 186: a council's models carry `pose` (COUNCIL_POSE_API_VERSION).
-export const BACKEND_API_VERSION = 186;
+// API 187: an `update` carries `permissionMode`, the user's access change from
+// the main Mac's app (relay.ts ACCESS_API).
+export const BACKEND_API_VERSION = 187;
 // An index segment's part (up to 8 MiB) is given the time it takes at a
 // slow uplink (1 Mbit/s: a phone hotspot, hotel wifi), never less than any
 // other POST: at 15 s a part needs 4.5 Mbit/s, so a slower link could never
@@ -1132,6 +1134,7 @@ export type CommandHost = {
     effort?: EffortLevel | null;
     carryOn?: boolean;
     byAgent?: boolean;
+    permissionMode?: PermissionMode; // the user's own pick in the main Mac's app (API 187)
   }): unknown;
   // Hibernate in Mike's words (threads.hibernateWhen): a `snooze: { said }` update from the main Mac.
   hibernateWhen?(p: { threadId: string; said: string }): unknown;
@@ -7243,6 +7246,23 @@ export class ConvexSync {
       }
       case 'update': {
         const id = needThread();
+        // Its access, picked by the user in the main Mac's app (API 187). The
+        // main Mac and the backend refuse an agent's too; checked again here,
+        // on the machine that would run with it.
+        if (a.permissionMode !== undefined) {
+          if (a.from !== 'mac' || a.by !== undefined) throw new Error("Only the user changes a thread's access, in the Threadbear app.");
+          if (!isRemoteAccessMode(a.permissionMode)) throw new Error("This runner doesn't know that access.");
+          // Full access lifts an outside-content hold (runner/outside.ts),
+          // which the other machine's app doesn't show. A thread still on
+          // the release being replaced can't be looked at: get throws, and
+          // nothing changes.
+          if (a.permissionMode === 'full' && this.deps.runner.get(id).outside) {
+            throw new Error('An email or other outside content is holding this thread back, and Full access would lift that. Switch it in the Threadbear app on the machine it runs on, where you can see why.');
+          }
+          const done = (await host.update({ threadId: id, permissionMode: a.permissionMode })) as { thread?: { permissionMode?: unknown } } | undefined;
+          const now = done?.thread?.permissionMode;
+          return { result: { permissionMode: isPermissionMode(now) ? now : a.permissionMode } };
+        }
         if (a.snooze && typeof a.snooze === 'object') {
           const s = a.snooze as { until?: string; untilRestart?: boolean; said?: string };
           if (typeof s.said === 'string') {

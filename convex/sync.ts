@@ -4426,8 +4426,9 @@ export const finishCommand = mutation({
     // a saved view read in words (API 159), PRs' states (API 175) or the
     // librarian's answer about a task (API 177).
     // And (API 77; effort from API 112) a login, model or effort change's:
-    // what that runner applied, which may not be what was asked for.
-    const settings = c.kind === 'update' && (c.args?.accountId !== undefined || c.args?.model !== undefined || c.args?.effort !== undefined);
+    // what that runner applied, which may not be what was asked for. An
+    // access change's too (API 187).
+    const settings = c.kind === 'update' && (c.args?.permissionMode !== undefined || c.args?.accountId !== undefined || c.args?.model !== undefined || c.args?.effort !== undefined);
     let kept = ok && (c.kind === 'call' || c.kind === 'slashCommands' || c.kind === 'designReviews' || c.kind === 'parseView' || c.kind === 'prStates' || c.kind === 'askTask' || settings) && result !== undefined && utf8Bytes(result) <= RESULT_MAX_BYTES ? cleanResult(result) : undefined;
     if (kept !== undefined && c.kind === 'designReviews') {
       try { if (!boundedReviewResult(JSON.parse(kept))) kept = undefined; }

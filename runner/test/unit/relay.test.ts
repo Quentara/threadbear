@@ -2550,3 +2550,40 @@ test("a watched remote thread's council stage bar reaches the app as it changes,
   watch.onUpdate({ ...idle });
   assert.equal(updates().at(-1)?.params.thread.council, undefined);
 });
+
+test("the user's access change goes to another runner on its own, shows at once and goes back if refused; an agent's never leaves", async () => {
+  const old = harness({ apiVersion: 186 });
+  await assert.rejects(old.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full' }), /once your Convex backend is updated/);
+  const h = harness({ apiVersion: 187 });
+  h.remote.threads.find((t) => t.threadId === T)!.permissionMode = 'ask';
+  const shown = () => h.relay.overlay(h.remote).threads.find((t) => t.threadId === T)!.permissionMode;
+  const queued = () => h.calls.filter((c) => c.fn === 'relay:queueCommand');
+  for (const mark of [{ byAgent: true }, { unconfine: false }, { agentThreadId: 'x' }]) {
+    for (const permissionMode of ['full', 'ask']) await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, permissionMode, ...mark }), /Only the user changes the access/);
+  }
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'plan' }), /Plan first/);
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'root' }), /permissionMode must be one of/);
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full', title: 'x' }), /on its own/);
+  assert.equal(queued().length, 0, 'none of those left this Mac');
+
+  const states = () => h.subs.get('relay:commandState')!;
+  const raise = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full' });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(queued().at(-1)!.args.args, { permissionMode: 'full' });
+  assert.equal(shown(), 'full', 'shown while it is on its way');
+  states().at(-1)!.onUpdate({ state: 'done', result: { permissionMode: 'full' } });
+  assert.equal(((await raise) as { thread: { permissionMode?: string } }).thread.permissionMode, 'full');
+  assert.equal(shown(), 'full', 'a row still saying ask is behind');
+  h.remote.threads.find((t) => t.threadId === T)!.permissionMode = 'full';
+  assert.equal(shown(), 'full');
+
+  for (const [note, says] of [['nothing to change', /works once Threadbear on .* is updated/], ['An email is holding this thread back', /An email is holding/]] as const) {
+    const refused = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'ask' });
+    refused.catch(() => undefined);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(shown(), 'ask');
+    states().at(-1)!.onUpdate({ state: 'failed', note });
+    await assert.rejects(refused, says);
+    assert.equal(shown(), 'full');
+  }
+});

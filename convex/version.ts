@@ -963,4 +963,8 @@
 //    before. An app sends it only to 185 or later.
 // 186: a council's models on a thread row (157) each carry `pose`, what its
 //    bear over the message box is doing. A runner sends it only to 186 or later.
-export const API_VERSION = 186;
+// 187: relay:queueCommand's `update` takes `permissionMode` ("full", "auto" or
+//    "ask"), alone and never with `by: "agent"`: the user changing another
+//    runner's thread's access in the main Mac's app. The command's `result`
+//    is { permissionMode }, what that runner applied. Sent only to 187 or later.
+export const API_VERSION = 187;

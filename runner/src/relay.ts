@@ -50,7 +50,7 @@ import type { RemoteThread, RemoteThreads } from './thread-index.ts';
 import type { Download, Post, Subscribe, Upload } from './sync.ts';
 import { picturesSaid, withoutCountLine } from './pictures.ts';
 import { mayHaveArrived } from './network-cause.ts';
-import { CARRY_ON_API_VERSION, CARRY_ON_GONE, CARRY_ON_TEXT_MAX, EFFORT_LEVELS, ErrorCode, MISSING_LOGIN_PREFIX, RpcError, isEffortLevel, isPermissionMode, remoteCreateMode, type Account, type AgentMark, type AskAnswer, type CouncilProgress, type DesignReview, type ImageRef, type LabReviewLedger, type MailReply, type ReviewDraft, type ReviewShot } from './protocol.ts';
+import { CARRY_ON_API_VERSION, CARRY_ON_GONE, CARRY_ON_TEXT_MAX, EFFORT_LEVELS, ErrorCode, MISSING_LOGIN_PREFIX, REMOTE_ACCESS_MODES, RpcError, isEffortLevel, isPermissionMode, isRemoteAccessMode, remoteCreateMode, type Account, type AgentMark, type AskAnswer, type CouncilProgress, type DesignReview, type ImageRef, type LabReviewLedger, type MailReply, type ReviewDraft, type ReviewShot } from './protocol.ts';
 import type { FromMac } from './runner/new-threads.ts';
 import { WAITING_FOR } from './wait-state.ts';
 import { PUT_AWAY, RelayOverrides, UNTIL_RESTART, type OverrideKey, type OverridePatch } from './relay-overrides.ts';
@@ -148,6 +148,9 @@ const SETTINGS_API = 77;
 // An effort change for a thread there (convex/relay.ts commandArgs,
 // convex/sync.ts finishCommand, version.ts 112).
 const EFFORT_API = 112;
+// The user's access change for a thread there (convex/relay.ts commandArgs,
+// version.ts 187).
+const ACCESS_API = 187;
 // From this one relay:queueCommand keeps an unarchive's `verdict:
 // "shouldHaveShown"` (Quiet inbox's "Should've shown me"); before it the
 // backend drops it, so it isn't sent, and the thread just comes back.
@@ -2180,6 +2183,43 @@ export class Relay {
     throw new RpcError(ErrorCode.other, `${what} isn't possible through Convex yet. Do it on ${name}.`);
   }
 
+  /**
+   * The user switching another runner's thread's access in the app. Never an
+   * agent's, whatever its own access: rpc-gate.ts marks every one a thread's
+   * key asks for, and it's refused here, by the backend and by that runner.
+   */
+  private async setAccess(w: Watch, p: Record<string, unknown>): Promise<{ thread: Record<string, unknown> }> {
+    const { threadId } = w;
+    const name = this.runnerName(w.runnerId);
+    if (p.byAgent === true || p.unconfine === false || p.agentThreadId !== undefined) {
+      throw new RpcError(ErrorCode.notAllowed, `Only the user changes the access of a thread on ${name}, from the menu under its message box.`);
+    }
+    if (p.permissionMode === 'plan') this.unsupported(w, 'Putting it on Plan first');
+    if (!isRemoteAccessMode(p.permissionMode)) throw new RpcError(ErrorCode.badParams, `permissionMode must be one of ${REMOTE_ACCESS_MODES.join(', ')}`);
+    if (Object.keys(p).some((k) => k !== 'threadId' && k !== 'permissionMode' && p[k] !== undefined)) {
+      throw new RpcError(ErrorCode.badParams, `Change ${name}'s thread's access on its own, not with anything else.`);
+    }
+    this.needsBackend(w, ACCESS_API, 'Changing its access');
+    const change = { permissionMode: p.permissionMode };
+    return await this.withMutation(threadId, async (stale) => {
+      const tokens = this.beginOverrides(threadId, change);
+      let done: { result?: unknown };
+      try {
+        done = await this.command(w.runnerId, threadId, 'update', change, { done: true });
+      } catch (e) {
+        if (!stale() && this.cancelOverrides(threadId, tokens)) this.publishSummary(threadId);
+        // What a runner from before API 187 says of a change it can't read.
+        if (e instanceof RpcError && e.message === 'nothing to change') throw new RpcError(ErrorCode.other, `Changing its access works once Threadbear on ${name} is updated.`);
+        throw e;
+      }
+      if (stale()) throw new RpcError(ErrorCode.threadNotFound, `Thread ${threadId} is no longer relayed.`);
+      // What it has now, as that runner says.
+      const now = (done.result as { permissionMode?: unknown } | null | undefined)?.permissionMode;
+      this.confirmOverrides(threadId, tokens, { permissionMode: isPermissionMode(now) ? now : change.permissionMode });
+      return { thread: this.publishSummary(threadId) };
+    });
+  }
+
   /** A thread method about another runner's thread (rpc.ts THREAD_METHODS). */
   async call(threadId: string, method: string, p: Record<string, unknown>): Promise<unknown> {
     const w = this.watch(threadId);
@@ -2322,6 +2362,7 @@ export class Relay {
         });
       }
       case 'threads.update': {
+        if (p.permissionMode !== undefined) return await this.setAccess(w, p);
         // Each command with what it changes on the row, for the reply.
         const now = new Date(this.deps.clock.now()).toISOString();
         const t = this.find(threadId);
@@ -2339,7 +2380,7 @@ export class Relay {
         }
         // A login, model or effort change (the composer's pickers, /effort,
         // the limit box's Continue now on): one command, on its own, as that
-        // runner's threads.update takes them together. A folder, pool or mode
+        // runner's threads.update takes them together. A folder or pool
         // change still isn't possible this way.
         const settings = ['accountId', 'model', 'effort', 'carryOn'] as const;
         // A local handover can name the agent's thread. The backend
@@ -2347,7 +2388,7 @@ export class Relay {
         const known = new Set(['threadId', 'title', 'archived', 'verdict', 'archivedBy', 'starred', 'snoozedUntil', ...settings, 'byAgent', 'agentThreadId', 'unconfine', 'why']);
         // The backend's snooze command has no "or if inbox empties" yet: the app offers it only for this Mac's threads.
         if (p.wakeOnEmptyInbox === true) this.unsupported(w, 'Waking it when the Inbox empties');
-        if (Object.keys(p).some((k) => !known.has(k) && p[k] !== undefined)) this.unsupported(w, 'Changing its folder, pool or mode');
+        if (Object.keys(p).some((k) => !known.has(k) && p[k] !== undefined)) this.unsupported(w, 'Changing its folder or pool');
         if (settings.some((k) => p[k] !== undefined)) {
           if (changes.length) throw new RpcError(ErrorCode.badParams, `Change ${this.runnerName(w.runnerId)}'s thread's login, model or effort on its own, not with anything else.`);
           if (p.effort !== undefined) {
