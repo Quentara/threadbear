@@ -1121,6 +1121,16 @@ test("an access change for another runner's thread is marked an agent's from any
   try {
     await app.call('threads.update', { threadId: 'far', permissionMode: 'full' });
     assert.deepEqual(relayed.splice(0), [{ threadId: 'far', permissionMode: 'full' }]);
+    // Shown on another machine, but here by the time the pick lands: its email hold stays.
+    const moved = h.runner.create({ text: 'moved', accountId: 'claude-3', permissionMode: 'ask' }).thread;
+    h.adapter.last.init();
+    h.adapter.last.result('completed');
+    await tick();
+    h.runner.threads.get(moved.id)!.rec.outside = { source: 'email', since: '2026-12-25T00:00:00.000Z' } as never;
+    await assert.rejects(app.call('threads.update', { threadId: moved.id, permissionMode: 'full', runnerId: 'mini' }), /isn't on the runner it shows/);
+    assert.ok(h.runner.get(moved.id).outside);
+    await app.call('threads.update', { threadId: moved.id, permissionMode: 'auto', runnerId: null });
+    assert.equal(h.runner.get(moved.id).permissionMode, 'auto');
     for (const own of ['full', 'auto', 'ask'] as const) {
       const me = h.runner.create({ text: own, accountId: 'claude-3', permissionMode: own }).thread;
       const agent = await RunnerClient.connect(url, threadKey(TOKEN, me.id), { threadId: me.id });

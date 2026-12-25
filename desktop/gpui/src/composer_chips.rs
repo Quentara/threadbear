@@ -235,6 +235,15 @@ impl Composer {
         if let Some(since) = lift_outside_since.filter(|s| !s.is_empty()) {
             params["liftOutsideSince"] = json!(since);
         }
+        // The machine it's shown on, so a thread that has just moved isn't
+        // changed on the one it moved to (rpc.ts, mustReachShown).
+        if let Some(thread) = self
+            .chip_data(cx)
+            .summary
+            .filter(|_| self.thread_id.is_some())
+        {
+            params["runnerId"] = json!(thread.runner_id);
+        }
         self.change_thread(
             move |t| {
                 t.permission_mode = mode.to_owned();
@@ -4026,6 +4035,9 @@ pub(crate) fn permission_modes(
     summary: &ThreadSummary,
     logins: &RunnerLogins,
 ) -> &'static [&'static str] {
+    if summary.is_remote() && summary.permission_mode == "unknown" {
+        return &[];
+    }
     permission_choices(
         logins.has_auto_mode(&summary.provider) || summary.permission_mode == "auto",
         summary.is_remote(),

@@ -607,6 +607,10 @@ const PARSE_VIEW_LINE = ':parseView';
 export const PR_STATES_API_VERSION = 175;
 // Those apps wait 20 seconds; past this gh would be asked for nobody.
 export const PR_STATES_STALE_MS = 60_000;
+// An access change is dropped once it's this old: the main Mac stopped waiting
+// at 20 s and showed the old access again, and a command stays two weeks, so a
+// runner back from being offline would have raised a thread nobody was looking at.
+const ACCESS_STALE_MS = 30_000;
 // gh can take seconds, so these wait in a line of their own too.
 const PR_STATES_LINE = ':prStates';
 // The heartbeat's `askTask`: this runner answers a task's Ask librarian box on
@@ -6875,6 +6879,9 @@ export class ConvexSync {
     }
   }
 
+  // When the last access change applied to each thread was picked, by the main Mac's clock.
+  private accessPicked = new Map<string, number>();
+
   // Each pending command once: takeCommand says no if another runner (or
   // an earlier update of the same list) already has it.
   private async takeCommands(commands: Command[]): Promise<void> {
@@ -7252,13 +7259,22 @@ export class ConvexSync {
         if (a.permissionMode !== undefined) {
           if (a.from !== 'mac' || a.by !== undefined) throw new Error("Only the user changes a thread's access, in the Threadbear app.");
           if (!isRemoteAccessMode(a.permissionMode)) throw new Error("This runner doesn't know that access.");
+          if (this.deps.clock.now() - c.createdAt > ACCESS_STALE_MS) throw new Error('That was picked a while ago, so its access was left as it is. Pick it again.');
+          if (typeof a.pickedAt !== 'number' || a.pickedAt <= (this.accessPicked.get(id) ?? 0)) throw new Error('A newer pick of its access came first.');
           // Full access lifts an outside-content hold (runner/outside.ts),
-          // which the other machine's app doesn't show. A thread still on
-          // the release being replaced can't be looked at: get throws, and
-          // nothing changes.
-          if (a.permissionMode === 'full' && this.deps.runner.get(id).outside) {
+          // which the other machine's app doesn't show. Nothing is awaited
+          // between this look and the change, so a hold can't slip between.
+          let held: boolean;
+          try {
+            held = Boolean(this.deps.runner.get(id).outside);
+          } catch {
+            // On the release being replaced: it can't be looked at from here.
+            throw new Error("Threadbear there is partway through updating. Pick its access again once this thread's turn is done.");
+          }
+          if (a.permissionMode === 'full' && held) {
             throw new Error('An email or other outside content is holding this thread back, and Full access would lift that. Switch it in the Threadbear app on the machine it runs on, where you can see why.');
           }
+          this.accessPicked.set(id, a.pickedAt);
           const done = (await host.update({ threadId: id, permissionMode: a.permissionMode })) as { thread?: { permissionMode?: unknown } } | undefined;
           const now = done?.thread?.permissionMode;
           return { result: { permissionMode: isPermissionMode(now) ? now : a.permissionMode } };

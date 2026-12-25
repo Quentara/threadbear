@@ -965,6 +965,8 @@
 //    bear over the message box is doing. A runner sends it only to 186 or later.
 // 187: relay:queueCommand's `update` takes `permissionMode` ("full", "auto" or
 //    "ask"), alone and never with `by: "agent"`: the user changing another
-//    runner's thread's access in the main Mac's app. The command's `result`
-//    is { permissionMode }, what that runner applied. Sent only to 187 or later.
+//    runner's thread's access in the main Mac's app. `pickedAt` goes with it,
+//    when they picked it (ms): that runner drops one older than the last it
+//    applied. The command's `result` is { permissionMode }, what that runner
+//    applied. Sent only to 187 or later.
 export const API_VERSION = 187;

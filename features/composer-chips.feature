@@ -25,7 +25,7 @@ Feature: The chips under the message box
     And the composer shows no outside hold
     And the "permission" menu shows "Full access" ticked
 
-  @composer.permission
+  @composer.permission @remote-threads
   Scenario: Another machine's thread has its access changed from here, but not to Plan first
     When I open the thread "Check the photo library backup"
     Then the "permission" menu has no row "[ ] Plan first"

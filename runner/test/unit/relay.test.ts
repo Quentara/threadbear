@@ -95,7 +95,7 @@ test('a tail past what is held asks for the gap; one that overlaps just merges',
 });
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
-type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean | 'missing' | Error; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; replyPicture?: () => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
+type HarnessOpts = { noSubscribe?: boolean; usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean | 'missing' | Error; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; replyPicture?: () => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
 function harness(opts: HarnessOpts = {}) {
   const calls: Call[] = [];
   const subs = new Map<string, { args: Record<string, unknown>; onUpdate: (v: unknown) => void; closed: boolean }[]>();
@@ -153,7 +153,7 @@ function harness(opts: HarnessOpts = {}) {
         if (fn === 'relay:remoteAccounts') return [{ runnerId: 'mac-mini', id: 'claude-main', provider: 'claude', title: 'Claude' }];
         return null;
       },
-      subscribe: (fn, args, onUpdate) => {
+      ...(opts.noSubscribe ? {} : { subscribe: (fn: string, args: Record<string, unknown>, onUpdate: (v: unknown) => void) => {
         const list = subs.get(fn) ?? [];
         const s = { args, onUpdate, closed: false };
         list.push(s);
@@ -161,7 +161,7 @@ function harness(opts: HarnessOpts = {}) {
         return () => {
           s.closed = true;
         };
-      },
+      } }),
     }),
     remote: () => remote,
     movingOf: (id) => moving.get(id),
@@ -2569,7 +2569,8 @@ test("the user's access change goes to another runner on its own, shows at once 
   const states = () => h.subs.get('relay:commandState')!;
   const raise = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full' });
   await new Promise((r) => setImmediate(r));
-  assert.deepEqual(queued().at(-1)!.args.args, { permissionMode: 'full' });
+  const first = queued().at(-1)!.args.args as { permissionMode: string; pickedAt: number };
+  assert.equal(first.permissionMode, 'full');
   assert.equal(shown(), 'full', 'shown while it is on its way');
   states().at(-1)!.onUpdate({ state: 'done', result: { permissionMode: 'full' } });
   assert.equal(((await raise) as { thread: { permissionMode?: string } }).thread.permissionMode, 'full');
@@ -2578,7 +2579,7 @@ test("the user's access change goes to another runner on its own, shows at once 
   assert.equal(shown(), 'full');
 
   for (const [note, says] of [['nothing to change', /works once Threadbear on .* is updated/], ['An email is holding this thread back', /An email is holding/]] as const) {
-    const refused = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'ask' });
+    const refused = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'ask', runnerId: 'mac-mini' });
     refused.catch(() => undefined);
     await new Promise((r) => setImmediate(r));
     assert.equal(shown(), 'ask');
@@ -2586,4 +2587,15 @@ test("the user's access change goes to another runner on its own, shows at once 
     await assert.rejects(refused, says);
     assert.equal(shown(), 'full');
   }
+  const picks = queued().map((c) => (c.args.args as { pickedAt: number }).pickedAt);
+  assert.ok(picks.every((at, i) => i === 0 || at > picks[i - 1]!), 'each pick is later than the last, even in one millisecond');
+  const unanswered = h.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'ask' });
+  unanswered.catch(() => undefined);
+  await new Promise((r) => setImmediate(r));
+  h.clock.advance(20_000);
+  await assert.rejects(unanswered, /hasn't answered, so its access may not have changed/);
+  assert.equal(shown(), 'full');
+  // Queued with no live connection to hear back on: not taken as done.
+  const deaf = harness({ apiVersion: 187, noSubscribe: true });
+  await assert.rejects(deaf.relay.call(T, 'threads.update', { threadId: T, permissionMode: 'full' }), /hasn't answered/);
 });

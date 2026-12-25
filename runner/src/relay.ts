@@ -1991,13 +1991,14 @@ export class Relay {
    * (or, with `done`, finished). A runner that's offline is said at once
    * rather than left to pick it up whenever it's back.
    */
-  private async command(runnerId: string, threadId: string | undefined, kind: string, args: Record<string, unknown>, opts: { done?: boolean; ms?: number; settleBy?: number; anyway?: boolean } = {}): Promise<{ state: string; note?: string; threadId?: string; result?: unknown; commandId?: string }> {
+  private async command(runnerId: string, threadId: string | undefined, kind: string, args: Record<string, unknown>, opts: { done?: boolean; ms?: number; settleBy?: number; anyway?: boolean; late?: string } = {}): Promise<{ state: string; note?: string; threadId?: string; result?: unknown; commandId?: string }> {
     // settleBy: a send carrying pictures, and when it must answer by
     // (REPLY_BUDGET_MS). That runner marks it taken before it fetches them,
     // and a fetch that fails then fails the command, so taken isn't enough
     // to say it went: it waits for done until then, and only then takes
     // taken as a yes. Still pending at TAKE_MS is queued, as for any send
     // (Codex's review, 8 Nov).
+    // late: what to say when it hasn't answered, for a command that lapses there.
     const name = this.runnerName(runnerId);
     // `anyway`: the caller has fresher word than the sidebar's list, which
     // stops updating while no app is open (login-share.ts).
@@ -2052,7 +2053,7 @@ export class Relay {
           timer = this.deps.clock.setTimeout(expire, left);
           return;
         }
-        end(() => (opts.done ? reject(new RpcError(ErrorCode.other, `${name} hasn't answered yet. It's waiting for it in Convex.`)) : resolve(taken ?? { state: 'pending' })));
+        end(() => (opts.done ? reject(new RpcError(ErrorCode.other, opts.late ?? `${name} hasn't answered yet. It's waiting for it in Convex.`)) : resolve(taken ?? { state: 'pending' })));
       };
       let timer = this.deps.clock.setTimeout(expire, ms);
       unsub = subscribe(
@@ -2183,6 +2184,8 @@ export class Relay {
     throw new RpcError(ErrorCode.other, `${what} isn't possible through Convex yet. Do it on ${name}.`);
   }
 
+  private accessPickedAt = 0;
+
   /**
    * The user switching another runner's thread's access in the app. Never an
    * agent's, whatever its own access: rpc-gate.ts marks every one a thread's
@@ -2196,16 +2199,23 @@ export class Relay {
     }
     if (p.permissionMode === 'plan') this.unsupported(w, 'Putting it on Plan first');
     if (!isRemoteAccessMode(p.permissionMode)) throw new RpcError(ErrorCode.badParams, `permissionMode must be one of ${REMOTE_ACCESS_MODES.join(', ')}`);
-    if (Object.keys(p).some((k) => k !== 'threadId' && k !== 'permissionMode' && p[k] !== undefined)) {
+    // runnerId: where the app showed it, checked in rpc.ts (mustReachShown).
+    if (Object.keys(p).some((k) => !['threadId', 'permissionMode', 'runnerId'].includes(k) && p[k] !== undefined)) {
       throw new RpcError(ErrorCode.badParams, `Change ${name}'s thread's access on its own, not with anything else.`);
     }
     this.needsBackend(w, ACCESS_API, 'Changing its access');
     const change = { permissionMode: p.permissionMode };
+    // Two quick picks can reach Convex in either order: that runner goes by this.
+    this.accessPickedAt = Math.max(this.accessPickedAt + 1, this.deps.clock.now());
+    const pickedAt = this.accessPickedAt;
     return await this.withMutation(threadId, async (stale) => {
       const tokens = this.beginOverrides(threadId, change);
-      let done: { result?: unknown };
+      const late = `${name} hasn't answered, so its access may not have changed. Look again in a minute before picking it again.`;
+      let done: { state: string; result?: unknown };
       try {
-        done = await this.command(w.runnerId, threadId, 'update', change, { done: true });
+        done = await this.command(w.runnerId, threadId, 'update', { ...change, pickedAt }, { done: true, late });
+        // Queued with no live connection to hear back on.
+        if (done.state !== 'done') throw new RpcError(ErrorCode.other, late);
       } catch (e) {
         if (!stale() && this.cancelOverrides(threadId, tokens)) this.publishSummary(threadId);
         // What a runner from before API 187 says of a change it can't read.

@@ -749,6 +749,9 @@ export class RpcServer {
           const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
           if (drain) conn.drainLink = true;
           if (drain && !conn.drainMutationGuard) throw new RpcError(ErrorCode.notAllowed, 'This older runner cannot change or stop other threads safely. Wait for its turn to finish and move to the new runner.');
+          // Only a kept turn's agent calls over this link, never the user, so
+          // it can't lift an email's hold or change another machine's thread.
+          if (drain && method === 'threads.update' && p.permissionMode !== undefined) return { ...p, byAgent: true };
         }
         if (['schedules.update', 'schedules.delete', 'schedules.run'].includes(method)) {
           const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
@@ -839,7 +842,11 @@ export class RpcServer {
     // edit that would reach another is refused rather than passed on
     // (Daybreak 113). Only here on the primary: a draining runner answers
     // -32030 for one it let go, which the primary acts on.
-    if (tid !== undefined && SHOWN_ON_METHODS.has(method) && !this.opts.onlyOwn) this.mustReachShown(tid, p.runnerId);
+    // An access change too: a thread that moved here since it was drawn would
+    // take a pick made for the other machine as one for here, which can lift
+    // an email's hold that the app never showed.
+    const mustBeShown = SHOWN_ON_METHODS.has(method) || (method === 'threads.update' && p.permissionMode !== undefined);
+    if (tid !== undefined && mustBeShown && !this.opts.onlyOwn) this.mustReachShown(tid, p.runnerId);
     if (tid !== undefined && THREAD_METHODS.has(method) && !r.has(tid)) {
       // A send passed on from here (to a draining runner or another Mac) is
       // checked against its sender first: neither of those knows this

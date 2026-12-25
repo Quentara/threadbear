@@ -107,7 +107,8 @@ test('an effort-only update command from the main Mac keeps its applied result o
 });
 
 test("commandArgs takes the user's access change alone, never an agent's or Plan first (API 187)", () => {
-  for (const permissionMode of ['full', 'auto', 'ask']) assert.deepEqual(commandArgs('update', { permissionMode }), { permissionMode });
+  for (const permissionMode of ['full', 'auto', 'ask']) assert.deepEqual(commandArgs('update', { permissionMode, pickedAt: 5 }), { permissionMode, pickedAt: 5 });
+  for (const pickedAt of [undefined, '5', NaN]) assert.throws(() => commandArgs('update', { permissionMode: 'full', pickedAt }), /when it was picked/);
   for (const permissionMode of ['plan', 'root', '', null, 1]) assert.throws(() => commandArgs('update', { permissionMode }), /permissionMode must be one of full, auto, ask/);
   for (const permissionMode of ['full', 'ask']) assert.throws(() => commandArgs('update', { permissionMode, by: 'agent' }), /only the user/);
   for (const extra of [{ title: 'x' }, { effort: 'high' }, { accountId: 'a' }, { archive: true }, { from: 'phone' }]) assert.throws(() => commandArgs('update', { permissionMode: 'full', ...extra }), /one thing/);
@@ -115,10 +116,10 @@ test("commandArgs takes the user's access change alone, never an agent's or Plan
 
 test("an access change is queued by the main Mac's key alone, and keeps what that runner applied", async () => {
   const b = await setup();
-  const ask = { runnerId: MINI, threadId: 'B', kind: 'update', args: { permissionMode: 'full' } };
+  const ask = { runnerId: MINI, threadId: 'B', kind: 'update', args: { permissionMode: 'full', pickedAt: 5 } };
   assert.equal(await outcome(call(b.ctx, relay.queueCommand, { key: MINI_KEY, ...ask })), 'forbidden');
   const cmd = await call(b.ctx, relay.queueCommand, { key: OWNER, ...ask });
-  assert.deepEqual(b.rows('commands').find((c) => c._id === cmd)!.args, { permissionMode: 'full', from: 'mac' });
+  assert.deepEqual(b.rows('commands').find((c) => c._id === cmd)!.args, { permissionMode: 'full', pickedAt: 5, from: 'mac' });
   await call(b.ctx, sync.takeCommand, { key: MINI_KEY, commandId: cmd });
   await call(b.ctx, sync.finishCommand, { key: MINI_KEY, commandId: cmd, ok: true, result: JSON.stringify({ permissionMode: 'full' }) });
   assert.deepEqual((await call(b.ctx, relay.commandState, { key: OWNER, commandId: cmd })).result, { permissionMode: 'full' });
