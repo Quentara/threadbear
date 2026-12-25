@@ -1036,7 +1036,11 @@ fn step(
             let id = app.read(cx).thread_id_from(text(cmd, "id"))?;
             app.update(cx, |t, cx| {
                 t.reveal_thread(&id, cx);
-                t.open(id.clone(), window, cx)
+                // `at`: the event to open it at, as search will.
+                match cmd["at"].as_i64() {
+                    Some(seq) => t.open_at(id.clone(), seq, window, cx),
+                    None => t.open(id.clone(), window, cx),
+                }
             });
             Ok(json!(format!("open ok {id}")))
         }
